@@ -43,7 +43,7 @@ Owner, 2026-12-18: work in code and measure. Never tune by trying one look at a 
 ## Who uses it
 
 - Constantinople's Mese slice: `sevres/tools/engine/city/bevy`, run with `--bench` and `--shoot DIR`.
-- Sèvres client: planned, see `sevres/docs/engine/PLAN.md`.
+- Sèvres native client (`ocak_strategy` feature): `sevres/apps/ocak`, run with `npm run play:ocak` or `--bench --shoot DIR`.
 
 ## License
 
