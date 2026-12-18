@@ -22,6 +22,19 @@ A product adds any other Bevy feature it needs by name.
 - Upgrade: `git fetch upstream --tags`, merge the release tag, keep `wgpu` equal to the Sèvres client's.
 - GitHub Actions stay off. Bevy's workflows are removed.
 
+## Judge by numbers
+
+Owner, 2026-12-18: work in code and measure. Never tune by trying one look at a time, and never judge by eye.
+
+- A product binary obeys the bench contract: `--bench` runs fixed views and prints `frame time average: X ms`,
+  `--shoot DIR` writes one PNG per view, and both exit on their own.
+- `python3 ocak/ab.py PRODUCT_DIR --a stock|REV --b REV [--runs 2] [--env K=V]` builds both engines, runs them
+  A B B A, and prints JSON: build time, binary size, frame times and each view's RMSE and changed pixels.
+- A view is the same when RMSE is under 2% and under 0.5% of pixels move past a 6% fuzz. Solari is stochastic,
+  so identical engines measure about 1% RMSE.
+- A blank shot voids its run: macOS stops drawing a covered or off-screen window, and the frame time then reads
+  falsely fast. Seen 2026-12-18: 17 ms black frames against 170 ms real ones. Next: an offscreen bench that needs no window.
+
 ## Who uses it
 
 - Constantinople's Mese slice: `sevres/tools/engine/city/bevy`, run with `--bench` and `--shoot DIR`.
