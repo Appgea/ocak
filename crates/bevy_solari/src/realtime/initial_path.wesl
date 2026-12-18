@@ -1,12 +1,12 @@
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
-import bevy_pbr::render::utils::{rand_f, rand_range_u};
+import bevy_pbr::render::utils::{rand_f, rand_range_u, rand_u};
 import bevy_render::maths::PI;
 import bevy_render::utils::octahedral_encode;
 import package::scene::brdf::{brdf_pdf, evaluate_and_sample_brdf, evaluate_brdf, EvaluateAndSampleBrdfResult, F_AB};
 import package::realtime::presample_light_tiles::unpack_resolved_light_sample;
 import package::realtime::bindings::{empty_reservoir, light_tile_resolved_samples, light_tile_samples, Reservoir, constants, view};
-import package::scene::sampling::{calculate_resolved_light_contribution, isinf, LightSample, NULL_LIGHT_ID, power_heuristic, trace_visibility, sample_environment_map_light};
-import package::scene::bindings::{light_sources, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, trace_ray};
+import package::scene::sampling::{calculate_resolved_light_contribution, isinf, LightSample, NULL_LIGHT_ID, power_heuristic, resolve_light_sample, trace_visibility, sample_environment_map_light};
+import package::scene::bindings::{light_sources, LIGHT_SOURCE_KIND_DIRECTIONAL, RAY_T_MAX, RAY_T_MIN, resolve_ray_hit_full, ResolvedMaterial, ResolvedRayHitFull, trace_ray};
 import package::realtime::world_cache_query::{get_cell_size, query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
 @if(DLSS_RR_GUIDE_BUFFERS)
@@ -266,6 +266,21 @@ struct DiSample {
 }
 
 fn sample_light_ris(ray_origin: vec3<f32>, normal: vec3<f32>, wo: vec3<f32>, material: ResolvedMaterial, F_ab: vec2<f32>, di_samples: u32, workgroup_id: vec2<u32>, bounce: u32, rng: ptr<function, u32>) -> DiSample {
+    if arrayLength(&light_sources) == 1u && light_sources[0].kind == LIGHT_SOURCE_KIND_DIRECTIONAL {
+        let light_sample = LightSample(0u, rand_u(rng));
+        let resolved_light_sample = resolve_light_sample(light_sample, light_sources[0]);
+        let light_contribution = calculate_resolved_light_contribution(resolved_light_sample, ray_origin, normal);
+        if dot(normal, light_contribution.wi) < 0.0001 {
+            return DiSample(0.0, light_sample, light_contribution.wi, vec3(0.0), light_contribution.inverse_solid_angle_pdf, false);
+        }
+        let brdf_radiance = evaluate_brdf(wo, light_contribution.wi, normal, material, F_ab) * light_contribution.radiance;
+        var unbiased_contribution_weight = 0.0;
+        if luminance(brdf_radiance) > 0.0 {
+            unbiased_contribution_weight = light_contribution.inverse_pdf * trace_visibility(ray_origin, resolved_light_sample.world_position);
+        }
+        return DiSample(unbiased_contribution_weight, light_sample, light_contribution.wi, brdf_radiance, light_contribution.inverse_solid_angle_pdf, false);
+    }
+
     var workgroup_rng = (workgroup_id.x * 5782582u) + workgroup_id.y + bounce;
     let light_tile_start = rand_range_u(128u, &workgroup_rng) * 1024u;
 

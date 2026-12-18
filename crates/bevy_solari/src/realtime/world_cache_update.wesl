@@ -1,9 +1,9 @@
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
-import bevy_pbr::render::utils::{rand_f, rand_range_u, sample_cosine_hemisphere};
+import bevy_pbr::render::utils::{rand_f, rand_range_u, rand_u, sample_cosine_hemisphere};
 import bevy_render::maths::PI;
 import package::realtime::presample_light_tiles::unpack_resolved_light_sample;
-import package::scene::sampling::{calculate_resolved_light_contribution, trace_visibility, sample_environment_map_light};
-import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN};
+import package::scene::sampling::{calculate_resolved_light_contribution, LightSample, resolve_light_sample, trace_visibility, sample_environment_map_light};
+import package::scene::bindings::{light_sources, LIGHT_SOURCE_KIND_DIRECTIONAL, trace_ray, resolve_ray_hit_minimal, RAY_T_MIN};
 import package::realtime::world_cache_query::query_world_cache;
 import package::realtime::bindings::{
     light_tile_resolved_samples,
@@ -42,10 +42,10 @@ fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
     let ray_direction = sample_cosine_hemisphere(geometry_data.world_normal, &rng);
     let ray = trace_ray(geometry_data.world_position + (geometry_data.world_normal * RAY_T_MIN), ray_direction, RAY_T_MIN, constants.world_cache_max_gi_ray_distance, RAY_FLAG_NONE);
     if ray.kind != RAY_QUERY_INTERSECTION_NONE {
-        let ray_hit = resolve_ray_hit_full(ray);
+        let ray_hit = resolve_ray_hit_minimal(ray);
         let cell_life = atomicLoad(&world_cache.life[cell_index]);
         let radiance = query_world_cache(ray_hit.world_position, ray_hit.geometric_world_normal, view.world_position, ray.t, cell_life, &rng);
-        world_cache.active_cells_new_radiance[active_cell_id.x] += ray_hit.material.base_color * radiance;
+        world_cache.active_cells_new_radiance[active_cell_id.x] += ray_hit.base_color * radiance;
     } else {
         // The ray is cut short at world_cache_max_gi_ray_distance to save on traversal costs. 
         // A miss here may actually have been a surface further away if we kept tracing, and not actually have been a miss.
@@ -84,6 +84,18 @@ fn blend_new_samples(@builtin(global_invocation_id) active_cell_id: vec3<u32>) {
 }
 
 fn sample_random_light_ris(world_position: vec3<f32>, world_normal: vec3<f32>, workgroup_id: vec2<u32>, rng: ptr<function, u32>) -> vec3<f32> {
+    if arrayLength(&light_sources) == 1u && light_sources[0].kind == LIGHT_SOURCE_KIND_DIRECTIONAL {
+        let resolved_light_sample = resolve_light_sample(LightSample(0u, rand_u(rng)), light_sources[0]);
+        let light_contribution = calculate_resolved_light_contribution(resolved_light_sample, world_position, world_normal);
+        let cos_theta = saturate(dot(light_contribution.wi, world_normal));
+        if cos_theta <= 0.0 {
+            return vec3(0.0);
+        }
+        let contribution = light_contribution.radiance * cos_theta;
+        let vis = trace_visibility(world_position + (world_normal * RAY_T_MIN), resolved_light_sample.world_position);
+        return contribution * (light_contribution.inverse_pdf * vis);
+    }
+
     var workgroup_rng = (workgroup_id.x * 5782582u) + workgroup_id.y;
     let light_tile_start = rand_range_u(128u, &workgroup_rng) * 1024u;
 

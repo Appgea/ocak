@@ -104,7 +104,7 @@ const RAY_T_MAX = 100000.0f;
 const RAY_NO_CULL = 0xFFu;
 
 fn trace_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
-    let ray = RayDesc(ray_flag, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
+    let ray = RayDesc(ray_flag | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
     var rq: ray_query;
     rayQueryInitialize(&rq, tlas, ray);
     rayQueryProceed(&rq);
@@ -112,7 +112,7 @@ fn trace_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ra
 }
 
 fn trace_ray_previous_frame(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
-    let ray = RayDesc(ray_flag, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
+    let ray = RayDesc(ray_flag | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
     var rq: ray_query;
     rayQueryInitialize(&rq, previous_frame_tlas, ray);
     rayQueryProceed(&rq);
@@ -120,7 +120,11 @@ fn trace_ray_previous_frame(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray
 }
 
 fn sample_texture(id: u32, uv: vec2<f32>) -> vec3<f32> {
-    return textureSampleLevel(textures[id], samplers[id], uv, 0.0).rgb; // TODO: Mipmap
+    return textureSampleLevel(textures[id], samplers[id], uv, 0.0).rgb;
+}
+
+fn sample_texture_lod(id: u32, uv: vec2<f32>, lod: f32) -> vec3<f32> {
+    return textureSampleLevel(textures[id], samplers[id], uv, lod).rgb;
 }
 
 struct ResolvedMaterial {
@@ -144,17 +148,17 @@ struct ResolvedRayHitFull {
     material: ResolvedMaterial,
 }
 
-fn resolve_material(material: Material, uv: vec2<f32>) -> ResolvedMaterial {
+fn resolve_material_lod(material: Material, uv: vec2<f32>, lod: f32) -> ResolvedMaterial {
     var m: ResolvedMaterial;
 
     m.base_color = material.base_color.rgb;
     if material.base_color_texture_id != TEXTURE_MAP_NONE {
-        m.base_color *= sample_texture(material.base_color_texture_id, uv);
+        m.base_color *= sample_texture_lod(material.base_color_texture_id, uv, lod);
     }
 
     m.emissive = material.emissive.rgb;
     if material.emissive_texture_id != TEXTURE_MAP_NONE {
-        m.emissive *= sample_texture(material.emissive_texture_id, uv);
+        m.emissive *= sample_texture_lod(material.emissive_texture_id, uv, lod);
     }
 
     m.reflectance = material.reflectance;
@@ -162,7 +166,7 @@ fn resolve_material(material: Material, uv: vec2<f32>) -> ResolvedMaterial {
     m.perceptual_roughness = material.perceptual_roughness;
     m.metallic = material.metallic;
     if material.metallic_roughness_texture_id != TEXTURE_MAP_NONE {
-        let metallic_roughness = sample_texture(material.metallic_roughness_texture_id, uv);
+        let metallic_roughness = sample_texture_lod(material.metallic_roughness_texture_id, uv, lod);
         m.perceptual_roughness *= metallic_roughness.g;
         m.metallic *= metallic_roughness.b;
     }
@@ -172,9 +176,48 @@ fn resolve_material(material: Material, uv: vec2<f32>) -> ResolvedMaterial {
     return m;
 }
 
+struct ResolvedRayHitMinimal {
+    world_position: vec3<f32>,
+    geometric_world_normal: vec3<f32>,
+    base_color: vec3<f32>,
+    is_emissive: bool,
+}
+
+fn resolve_ray_hit_minimal(ray_hit: RayIntersection) -> ResolvedRayHitMinimal {
+    let barycentrics = vec3(1.0 - ray_hit.barycentrics.x - ray_hit.barycentrics.y, ray_hit.barycentrics);
+    let instance_id = ray_hit.instance_custom_data;
+    let triangle_id = ray_hit.primitive_index;
+    let material = materials[material_ids[instance_id]];
+    let transform = affine3_to_square(transforms[instance_id]);
+    let instance_geometry_ids = geometry_ids[instance_id];
+    let index_buffer = &index_buffers[instance_geometry_ids.index_buffer_id].indices;
+    let vertex_buffer = &vertex_buffers[instance_geometry_ids.vertex_buffer_id].vertices;
+    let indices_i = (triangle_id * 3u) + vec3(0u, 1u, 2u) + instance_geometry_ids.index_buffer_offset;
+    let indices = vec3((*index_buffer)[indices_i.x], (*index_buffer)[indices_i.y], (*index_buffer)[indices_i.z]) + instance_geometry_ids.vertex_buffer_offset;
+    let p0 = (*vertex_buffer)[indices.x];
+    let p1 = (*vertex_buffer)[indices.y];
+    let p2 = (*vertex_buffer)[indices.z];
+    let local_pos = mat3x3(p0.a.xyz, p1.a.xyz, p2.a.xyz) * barycentrics;
+    let world_position = (transform * vec4(local_pos, 1.0)).xyz;
+    let transform_3x3 = mat3x3(transform[0].xyz, transform[1].xyz, transform[2].xyz);
+    let cofactor = mat3x3(cross(transform_3x3[1], transform_3x3[2]), cross(transform_3x3[2], transform_3x3[0]), cross(transform_3x3[0], transform_3x3[1]));
+    let determinant = dot(transform_3x3[0], cofactor[0]);
+    let determinant_sign = select(sign(determinant), 1.0, determinant == 0.0);
+    let local_normal = mat3x3(vec3(p0.a.w, p0.b.xy), vec3(p1.a.w, p1.b.xy), vec3(p2.a.w, p2.b.xy)) * barycentrics;
+    let geometric_world_normal = normalize(determinant_sign * (cofactor * local_normal));
+    var base_color = material.base_color.rgb;
+    if material.base_color_texture_id != TEXTURE_MAP_NONE {
+        let uv = mat3x2(p0.b.zw, p1.b.zw, p2.b.zw) * barycentrics;
+        let lod = clamp(log2(max(ray_hit.t, 1.0)), 0.0, 4.0);
+        base_color *= sample_texture_lod(material.base_color_texture_id, uv, lod);
+    }
+    return ResolvedRayHitMinimal(world_position, geometric_world_normal, base_color, any(material.emissive > vec3(0.0)));
+}
+
 fn resolve_ray_hit_full(ray_hit: RayIntersection) -> ResolvedRayHitFull {
     let barycentrics = vec3(1.0 - ray_hit.barycentrics.x - ray_hit.barycentrics.y, ray_hit.barycentrics);
-    return resolve_triangle_data_full(ray_hit.instance_custom_data, ray_hit.primitive_index, barycentrics);
+    let lod = clamp(log2(max(ray_hit.t, 1.0)), 0.0, 4.0);
+    return resolve_triangle_data_full_lod(ray_hit.instance_custom_data, ray_hit.primitive_index, barycentrics, lod, false);
 }
 
 fn load_vertices(instance_geometry_ids: InstanceGeometryIds, triangle_id: u32) -> array<Vertex, 3> {
@@ -200,11 +243,14 @@ fn transform_positions(transform: mat4x4<f32>, vertices: array<Vertex, 3>) -> ar
 }
 
 fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: vec3<f32>) -> ResolvedRayHitFull {
+    return resolve_triangle_data_full_lod(instance_id, triangle_id, barycentrics, 0.0, true);
+}
+
+fn resolve_triangle_data_full_lod(instance_id: u32, triangle_id: u32, barycentrics: vec3<f32>, lod: f32, force_area: bool) -> ResolvedRayHitFull {
     let material_id = material_ids[instance_id];
     let material = materials[material_id];
 
     let transform = affine3_to_square(transforms[instance_id]);
-    let previous_frame_transform = affine3_to_square(previous_frame_transforms[instance_id]);
 
     let instance_geometry_ids = geometry_ids[instance_id];
     let vertices = load_vertices(instance_geometry_ids, triangle_id);
@@ -212,8 +258,12 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     let world_vertices = transform_positions(transform, vertices);
     let world_position = mat3x3(world_vertices[0], world_vertices[1], world_vertices[2]) * barycentrics;
 
-    let previous_frame_world_vertices = transform_positions(previous_frame_transform, vertices);
-    let previous_frame_world_position = mat3x3(previous_frame_world_vertices[0], previous_frame_world_vertices[1], previous_frame_world_vertices[2]) * barycentrics;
+    var previous_frame_world_position = vec3(0.0);
+    @if(DLSS_RR_GUIDE_BUFFERS) {
+        let previous_frame_transform = affine3_to_square(previous_frame_transforms[instance_id]);
+        let previous_frame_world_vertices = transform_positions(previous_frame_transform, vertices);
+        previous_frame_world_position = mat3x3(previous_frame_world_vertices[0], previous_frame_world_vertices[1], previous_frame_world_vertices[2]) * barycentrics;
+    }
 
     let uv = mat3x2(vertices[0].uv, vertices[1].uv, vertices[2].uv) * barycentrics;
 
@@ -226,7 +276,7 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     let local_tangent = mat3x3(vertices[0].tangent.xyz, vertices[1].tangent.xyz, vertices[2].tangent.xyz) * barycentrics;
     let world_tangent = vec4(normalize(transform_3x3 * local_tangent), vertices[0].tangent.w * determinant_sign);
 
-    let local_normal = mat3x3(vertices[0].normal, vertices[1].normal, vertices[2].normal) * barycentrics; // TODO: Use barycentric lerp, ray_hit.object_to_world, cross product geo normal
+    let local_normal = mat3x3(vertices[0].normal, vertices[1].normal, vertices[2].normal) * barycentrics;
     var world_normal = normalize(determinant_sign * (cofactor * local_normal));
 
     let geometric_world_normal = world_normal;
@@ -235,16 +285,19 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
         let T = TBN[0];
         let B = TBN[1];
         let N = TBN[2];
-        var Nt = sample_texture(material.normal_map_texture_id, uv) * 2.0 - 1.0;
-        Nt.z = sqrt(max(1.0 - dot(Nt.xy, Nt.xy), 0.0)); // Reconstruct Z to support two-channel normal maps
+        var Nt = sample_texture_lod(material.normal_map_texture_id, uv, lod) * 2.0 - 1.0;
+        Nt.z = sqrt(max(1.0 - dot(Nt.xy, Nt.xy), 0.0));
         world_normal = normalize(Nt.x * T + Nt.y * B + Nt.z * N);
     }
 
-    let triangle_edge0 = world_vertices[0] - world_vertices[1];
-    let triangle_edge1 = world_vertices[0] - world_vertices[2];
-    let triangle_area = length(cross(triangle_edge0, triangle_edge1)) / 2.0;
+    var triangle_area = 0.0;
+    if force_area || any(material.emissive > vec3(0.0)) {
+        let triangle_edge0 = world_vertices[0] - world_vertices[1];
+        let triangle_edge1 = world_vertices[0] - world_vertices[2];
+        triangle_area = length(cross(triangle_edge0, triangle_edge1)) / 2.0;
+    }
 
-    let resolved_material = resolve_material(material, uv);
+    let resolved_material = resolve_material_lod(material, uv, lod);
 
     return ResolvedRayHitFull(
         world_position,

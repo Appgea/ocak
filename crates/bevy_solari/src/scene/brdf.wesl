@@ -101,6 +101,9 @@ fn evaluate_brdf(
     material: ResolvedMaterial,
     F_ab: vec2<f32>,
 ) -> vec3<f32> {
+    if dot(world_normal, wi) < 0.0001 || dot(world_normal, wo) < 0.0001 {
+        return vec3(0.0);
+    }
     return evaluate_diffuse_brdf(wo, wi, world_normal, material, F_ab) + evaluate_specular_brdf(wo, wi, world_normal, material, F_ab);
 }
 

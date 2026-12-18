@@ -211,13 +211,10 @@ fn merge_reservoirs(
     let other_NdotV = max(dot(other_world_normal, other_wo), 0.0001);
     let other_F_ab = F_AB(other_material.perceptual_roughness, other_NdotV);
 
-    // Contributions for resampling and MIS
     var other_sample_at_canonical = reservoir_contribution(other_reservoir, other_resolved, canonical_world_position, canonical_world_normal, canonical_wo, canonical_material, canonical_F_ab);
     var canonical_sample_at_other = reservoir_contribution(canonical_reservoir, canonical_resolved, other_world_position, other_world_normal, other_wo, other_material, other_F_ab);
     let other_sample_at_other = reservoir_contribution(other_reservoir, other_resolved, other_world_position, other_world_normal, other_wo, other_material, other_F_ab);
 
-    // Jacobians for resampling and MIS. Light samples don't need a reprojection jacobian,
-    // since calculate_resolved_light_contribution already accounts for the shading point's geometry.
     var other_sample_at_canonical_jacobian = 1.0;
     if other_reservoir.light_sample.light_id == NULL_LIGHT_ID {
         other_sample_at_canonical_jacobian = jacobian(
@@ -237,7 +234,6 @@ fn merge_reservoirs(
         );
     }
 
-    // Don't merge samples with huge jacobians, as it explodes the variance
     if other_sample_at_canonical_jacobian < 0.125 || other_sample_at_canonical_jacobian > 8.0 {
         other_sample_at_canonical_jacobian = 0.0;
     }
@@ -245,12 +241,11 @@ fn merge_reservoirs(
         canonical_sample_at_other_jacobian = 0.0;
     }
 
-    // Visibility for the cross-domain targets
-    if other_sample_at_canonical.target_function > 0.0 && other_sample_at_canonical_jacobian > 0.0 {
+    if other_reservoir.unbiased_contribution_weight > 0.0 && other_sample_at_canonical.target_function > 0.0 && other_sample_at_canonical_jacobian > 0.0 {
         let visibility = trace_visibility(canonical_world_position + canonical_world_normal * RAY_T_MIN, other_sample_at_canonical.sample_world_position);
         other_sample_at_canonical.target_function *= visibility;
     }
-    if canonical_sample_at_other.target_function > 0.0 && canonical_sample_at_other_jacobian > 0.0 {
+    if canonical_reservoir.unbiased_contribution_weight > 0.0 && canonical_sample_at_other.target_function > 0.0 && canonical_sample_at_other_jacobian > 0.0 {
         @if(SPATIAL_MERGE)
         let visibility = trace_visibility(other_world_position + other_world_normal * RAY_T_MIN, canonical_sample_at_other.sample_world_position);
         @else
