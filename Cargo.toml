@@ -152,6 +152,22 @@ ui = [
   "bevy_ui_widgets",
 ]
 
+# COLLECTION: Ocak, Appgea's engine. Native 3D with raytraced light, glTF, text and HUD. No 2D sprites, audio, picking, gamepads, X11, Wayland or WebGL2: a product adds what it needs.
+ocak = [
+  "default_app",
+  "std",
+  "multi_threaded",
+  "bevy_winit",
+  "default_font",
+  "3d_bevy_render",
+  "ui_api",
+  "ui_bevy_render",
+  "scene",
+  "bevy_solari",
+  "jpeg",
+  "hdr",
+]
+
 # COLLECTION: Enable this feature during development to improve the development experience. This adds features like asset hot-reloading and debugging tools. This should not be enabled for published apps!
 dev = [
   "debug",            # TODO: rename this to something more specific ... this is a "debug ECS names" feature
