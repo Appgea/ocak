@@ -33,7 +33,9 @@ Owner, 2026-12-18: work in code and measure. Never tune by trying one look at a 
 - A view is the same when RMSE is under 2% and under 0.5% of pixels move past a 6% fuzz. Solari is stochastic,
   so identical engines measure about 1% RMSE.
 - A blank shot voids its run: macOS stops drawing a covered or off-screen window, and the frame time then reads
-  falsely fast. Seen 2026-12-18: 17 ms black frames against 170 ms real ones. Next: an offscreen bench that needs no window.
+  falsely fast. Seen 2026-12-18: 17 ms black frames against 170 ms real ones.
+  So a bench renders its camera to an offscreen `Image` and shoots with `Screenshot::image`, as Mese does.
+- Frame time is loop time and moves with other GPU work on the machine. Next: GPU timestamps per pass.
 
 ## Who uses it
 
