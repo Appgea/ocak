@@ -29,13 +29,16 @@ Owner, 2026-12-18: work in code and measure. Never tune by trying one look at a 
 - A product binary obeys the bench contract: `--bench` runs fixed views and prints `frame time average: X ms`,
   `--shoot DIR` writes one PNG per view, and both exit on their own.
 - `python3 ocak/ab.py PRODUCT_DIR --a stock|REV --b REV [--runs 2] [--env K=V]` builds both engines, runs them
-  A B B A, and prints JSON: build time, binary size, frame times and each view's RMSE and changed pixels.
+  A B B A, and prints JSON: build time, binary size, frame times, hardware GPU frame and per-pass medians, and each
+  view's RMSE and changed pixels.
 - A view is the same when RMSE is under 2% and under 0.5% of pixels move past a 6% fuzz. Solari is stochastic,
   so identical engines measure about 1% RMSE.
 - A blank shot voids its run: macOS stops drawing a covered or off-screen window, and the frame time then reads
   falsely fast. Seen 2026-12-18: 17 ms black frames against 170 ms real ones.
   So a bench renders its camera to an offscreen `Image` and shoots with `Screenshot::image`, as Mese does.
-- Frame time is loop time and moves with other GPU work on the machine. Next: GPU timestamps per pass.
+- Metal per-pass GPU timestamps use pass-boundary `RenderPassTimestampWrites` and `ComputePassTimestampWrites` with
+  a 4-frame `QuerySet` pool and TBDR overlap clamping (`render/gpu_frame/elapsed_gpu`). Loop time drifts up to 45%
+  under shared GPU load; GPU timestamps stay steady within ~5%.
 
 ## Who uses it
 
