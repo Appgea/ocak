@@ -18,6 +18,7 @@ pub struct BevyManifest {
 }
 
 const BEVY: &str = "bevy";
+const OCAK: &str = "ocak";
 
 impl BevyManifest {
     /// Calls `f` with a global shared instance of the [`BevyManifest`] struct.
@@ -89,6 +90,8 @@ impl BevyManifest {
                 return Some(Self::parse_str(&rust_name));
             } else if deps.get(BEVY).is_some() {
                 BEVY
+            } else if deps.get(OCAK).is_some() {
+                OCAK
             } else {
                 // Note: to support bevy crate aliases, we could do scanning here to find a crate with a "package" name that
                 // matches our request, but that would then mean we are scanning every dependency (and dev dependency) for every
