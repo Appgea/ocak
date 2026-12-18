@@ -289,102 +289,176 @@ pub fn solari_lighting(
         });
     }
 
-    let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some("solari_lighting"),
-        timestamp_writes: None,
-    });
-
     let dx = solari_lighting_resources.view_size.x.div_ceil(8);
     let dy = solari_lighting_resources.view_size.y.div_ceil(8);
+    let dyn_offsets = [
+        view_uniform_offset.offset,
+        previous_view_uniform_offset.offset,
+    ];
 
-    pass.set_bind_group(0, scene_bind_group, &[]);
-    pass.set_bind_group(
-        1,
-        &bind_group,
-        &[
-            view_uniform_offset.offset,
-            previous_view_uniform_offset.offset,
-        ],
-    );
+    if let Some(rec) = diagnostics.filter(|d| !d.supports_timestamps_inside_passes()) {
+        let mut timed = |label: &'static str, bg1: &bevy_render::render_resource::BindGroup, f: &mut dyn FnMut(&mut bevy_render::render_resource::ComputePass<'_>)| {
+            let ts = rec.pass_timestamps(label);
+            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: ts.as_ref().map(|t| t.compute_pass()),
+            });
+            pass.set_bind_group(0, scene_bind_group, &[]);
+            pass.set_bind_group(1, bg1, &dyn_offsets);
+            f(&mut pass);
+        };
 
-    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-    if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
-        pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
-        pass.set_pipeline(resolve_dlss_rr_textures_pipeline);
-        pass.dispatch_workgroups(dx, dy, 1);
-    }
+        #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+        if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
+            timed("solari_lighting/resolve_dlss_rr", &bind_group, &mut |pass| {
+                pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+                pass.set_pipeline(resolve_dlss_rr_textures_pipeline);
+                pass.dispatch_workgroups(dx, dy, 1);
+            });
+        }
 
-    let d = diagnostics.time_span(&mut pass, "solari_lighting/presample_light_tiles");
-    pass.set_pipeline(presample_light_tiles_pipeline);
-    pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
-    d.end(&mut pass);
+        timed("solari_lighting/presample_light_tiles", &bind_group, &mut |pass| {
+            pass.set_pipeline(presample_light_tiles_pipeline);
+            pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
+        });
 
-    let d = diagnostics.time_span(&mut pass, "solari_lighting/world_cache");
+        timed("solari_lighting/world_cache_compact", &bind_group, &mut |pass| {
+            pass.set_bind_group(2, &bind_group_world_cache_active_cells_dispatch, &[]);
+            pass.set_pipeline(decay_world_cache_pipeline);
+            pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+            pass.set_pipeline(compact_world_cache_single_block_pipeline);
+            pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+            pass.set_pipeline(compact_world_cache_blocks_pipeline);
+            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_pipeline(compact_world_cache_write_active_cells_pipeline);
+            pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+        });
 
-    pass.set_bind_group(2, &bind_group_world_cache_active_cells_dispatch, &[]);
+        timed("solari_lighting/world_cache_di", &bind_group, &mut |pass| {
+            pass.set_pipeline(sample_di_for_world_cache_pipeline);
+            pass.dispatch_workgroups_indirect(
+                &solari_lighting_resources.world_cache_active_cells_dispatch,
+                0,
+            );
+        });
 
-    pass.set_pipeline(decay_world_cache_pipeline);
-    pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+        timed("solari_lighting/world_cache_gi", &bind_group, &mut |pass| {
+            pass.set_pipeline(sample_gi_for_world_cache_pipeline);
+            pass.dispatch_workgroups_indirect(
+                &solari_lighting_resources.world_cache_active_cells_dispatch,
+                0,
+            );
+        });
 
-    pass.set_pipeline(compact_world_cache_single_block_pipeline);
-    pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+        timed("solari_lighting/world_cache_blend", &bind_group, &mut |pass| {
+            pass.set_pipeline(blend_new_world_cache_samples_pipeline);
+            pass.dispatch_workgroups_indirect(
+                &solari_lighting_resources.world_cache_active_cells_dispatch,
+                0,
+            );
+        });
 
-    pass.set_pipeline(compact_world_cache_blocks_pipeline);
-    pass.dispatch_workgroups(1, 1, 1);
+        let lighting_bg1 = bind_group_restir.as_ref().unwrap_or(&bind_group);
+        timed("solari_lighting/initial", lighting_bg1, &mut |pass| {
+            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+            if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
+                pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+            }
+            pass.set_pipeline(initial_pipeline);
+            pass.dispatch_workgroups(dx, dy, 1);
+        });
 
-    pass.set_pipeline(compact_world_cache_write_active_cells_pipeline);
-    pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+        if let Some(spatial_and_shade_pipeline) = spatial_and_shade_pipeline {
+            timed("solari_lighting/spatial_and_shade", lighting_bg1, &mut |pass| {
+                #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+                if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
+                    pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+                }
+                pass.set_pipeline(spatial_and_shade_pipeline);
+                pass.dispatch_workgroups(dx, dy, 1);
+            });
+        }
+    } else {
+        let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("solari_lighting"),
+            timestamp_writes: None,
+        });
 
-    pass.set_bind_group(2, None, &[]);
+        pass.set_bind_group(0, scene_bind_group, &[]);
+        pass.set_bind_group(1, &bind_group, &dyn_offsets);
 
-    pass.set_pipeline(sample_di_for_world_cache_pipeline);
-    pass.dispatch_workgroups_indirect(
-        &solari_lighting_resources.world_cache_active_cells_dispatch,
-        0,
-    );
+        #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+        if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
+            pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+            pass.set_pipeline(resolve_dlss_rr_textures_pipeline);
+            pass.dispatch_workgroups(dx, dy, 1);
+        }
 
-    pass.set_pipeline(sample_gi_for_world_cache_pipeline);
-    pass.dispatch_workgroups_indirect(
-        &solari_lighting_resources.world_cache_active_cells_dispatch,
-        0,
-    );
+        let d = diagnostics.time_span(&mut pass, "solari_lighting/presample_light_tiles");
+        pass.set_pipeline(presample_light_tiles_pipeline);
+        pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
+        d.end(&mut pass);
 
-    pass.set_pipeline(blend_new_world_cache_samples_pipeline);
-    pass.dispatch_workgroups_indirect(
-        &solari_lighting_resources.world_cache_active_cells_dispatch,
-        0,
-    );
+        let d = diagnostics.time_span(&mut pass, "solari_lighting/world_cache");
 
-    d.end(&mut pass);
+        pass.set_bind_group(2, &bind_group_world_cache_active_cells_dispatch, &[]);
 
-    let d = diagnostics.time_span(&mut pass, "solari_lighting/lighting");
+        pass.set_pipeline(decay_world_cache_pipeline);
+        pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
 
-    if let Some(bind_group_restir) = &bind_group_restir {
-        pass.set_bind_group(
-            1,
-            bind_group_restir,
-            &[
-                view_uniform_offset.offset,
-                previous_view_uniform_offset.offset,
-            ],
+        pass.set_pipeline(compact_world_cache_single_block_pipeline);
+        pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+
+        pass.set_pipeline(compact_world_cache_blocks_pipeline);
+        pass.dispatch_workgroups(1, 1, 1);
+
+        pass.set_pipeline(compact_world_cache_write_active_cells_pipeline);
+        pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+
+        pass.set_bind_group(2, None, &[]);
+
+        pass.set_pipeline(sample_di_for_world_cache_pipeline);
+        pass.dispatch_workgroups_indirect(
+            &solari_lighting_resources.world_cache_active_cells_dispatch,
+            0,
         );
-    }
 
-    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-    if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
-        pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
-    }
-    pass.set_pipeline(initial_pipeline);
-    pass.dispatch_workgroups(dx, dy, 1);
+        pass.set_pipeline(sample_gi_for_world_cache_pipeline);
+        pass.dispatch_workgroups_indirect(
+            &solari_lighting_resources.world_cache_active_cells_dispatch,
+            0,
+        );
 
-    if let Some(spatial_and_shade_pipeline) = spatial_and_shade_pipeline {
-        pass.set_pipeline(spatial_and_shade_pipeline);
+        pass.set_pipeline(blend_new_world_cache_samples_pipeline);
+        pass.dispatch_workgroups_indirect(
+            &solari_lighting_resources.world_cache_active_cells_dispatch,
+            0,
+        );
+
+        d.end(&mut pass);
+
+        let d = diagnostics.time_span(&mut pass, "solari_lighting/lighting");
+
+        if let Some(bind_group_restir) = &bind_group_restir {
+            pass.set_bind_group(1, bind_group_restir, &dyn_offsets);
+        }
+
+        #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+        if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
+            pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+        }
+        pass.set_pipeline(initial_pipeline);
         pass.dispatch_workgroups(dx, dy, 1);
+
+        if let Some(spatial_and_shade_pipeline) = spatial_and_shade_pipeline {
+            pass.set_pipeline(spatial_and_shade_pipeline);
+            pass.dispatch_workgroups(dx, dy, 1);
+        }
+
+        d.end(&mut pass);
+
+        drop(pass);
     }
-
-    d.end(&mut pass);
-
-    drop(pass);
 
     // Active cell count readback.
     diagnostics.record_u32(

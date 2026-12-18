@@ -102,6 +102,11 @@ pub fn tonemapping(
         }
     };
 
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let pass_ts = diagnostics
+        .filter(|d| !d.supports_timestamps_inside_passes())
+        .and_then(|d| d.render_pass_timestamps("tonemapping"));
     let pass_descriptor = RenderPassDescriptor {
         label: Some("tonemapping"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -114,13 +119,11 @@ pub fn tonemapping(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: pass_ts.as_ref().map(|t| t.render_pass()),
         occlusion_query_set: None,
         multiview_mask: None,
     };
 
-    let diagnostics = ctx.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "tonemapping");
 
     {

@@ -59,7 +59,7 @@ def build(crate: Path, target: Path) -> dict:
     return {'exe': str(exe), 'build_s': round(time.time() - t, 1), 'bytes': exe.stat().st_size}
 
 
-def run(exe: str, cwd: Path, shots: Path, env: dict, args: list) -> float:
+def run(exe: str, cwd: Path, shots: Path, env: dict, args: list) -> dict:
     if shots.exists():
         shutil.rmtree(shots)
     r = subprocess.run([exe, '--bench', '--shoot', str(shots), *args], cwd=cwd, env={**os.environ, **env},
@@ -75,7 +75,9 @@ def run(exe: str, cwd: Path, shots: Path, env: dict, args: list) -> float:
                                   capture_output=True, text=True).stdout or 0)
         if sd < BLANK_SD:
             sys.exit(f'{exe} drew a blank {p.name}, so its frame time is void:\n' + r.stderr[-3000:])
-    return float(m.group(1))
+    gm = re.search(r'gpu frame: ([\d.]+) ms', r.stdout)
+    passes = {k: float(v) for k, v in re.findall(r'^gpu pass ([^:]+): ([\d.]+) ms$', r.stdout, re.M) if k != 'total'}
+    return {'frame_ms': float(m.group(1)), 'gpu_ms': float(gm.group(1)) if gm else None, 'passes': passes}
 
 
 def diff(a: Path, b: Path) -> dict:
@@ -116,15 +118,30 @@ def main() -> None:
             on_ocak(product, crate, engine)
         sides[side] = {'engine': engine, **build(crate, work / f'target-{engine[:12]}')}
     order = ['A', 'B', 'B', 'A'] * ((o.runs + 1) // 2)
-    times = {'A': [], 'B': []}
-    for i, side in enumerate(order):
-        times[side].append(run(sides[side]['exe'], product, work / f'shots-{side}', env, rest))
+    samples = {'A': [], 'B': []}
+    for side in order:
+        samples[side].append(run(sides[side]['exe'], product, work / f'shots-{side}', env, rest))
     for side in sides:
-        sides[side]['frame_ms'] = times[side]
-        sides[side]['frame_ms_median'] = round(statistics.median(times[side]), 2)
+        ms = [s['frame_ms'] for s in samples[side]]
+        sides[side]['frame_ms'] = ms
+        sides[side]['frame_ms_median'] = round(statistics.median(ms), 2)
+        gms = [s['gpu_ms'] for s in samples[side] if s['gpu_ms'] is not None]
+        if gms:
+            sides[side]['gpu_ms'] = gms
+            sides[side]['gpu_ms_median'] = round(statistics.median(gms), 2)
+        pkeys = sorted({k for s in samples[side] for k in s['passes']})
+        if pkeys:
+            sides[side]['gpu_passes_median'] = {
+                k: round(statistics.median(s['passes'][k] for s in samples[side] if k in s['passes']), 2)
+                for k in pkeys
+            }
     a, b = sides['A']['frame_ms_median'], sides['B']['frame_ms_median']
-    print(json.dumps({'product': str(product), 'A': sides['A'], 'B': sides['B'],
-                      'frame_change': round((b - a) / a, 4), 'images': diff(work / 'shots-A', work / 'shots-B')}, indent=1))
+    out = {'product': str(product), 'A': sides['A'], 'B': sides['B'],
+           'frame_change': round((b - a) / a, 4), 'images': diff(work / 'shots-A', work / 'shots-B')}
+    if 'gpu_ms_median' in sides['A'] and 'gpu_ms_median' in sides['B']:
+        ga, gb = sides['A']['gpu_ms_median'], sides['B']['gpu_ms_median']
+        out['gpu_change'] = round((gb - ga) / ga, 4)
+    print(json.dumps(out, indent=1))
 
 
 if __name__ == '__main__':

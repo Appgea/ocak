@@ -64,11 +64,16 @@ pub fn upscaling(
         return;
     };
 
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let pass_ts = diagnostics
+        .filter(|d| !d.supports_timestamps_inside_passes())
+        .and_then(|d| d.render_pass_timestamps("upscaling"));
     let pass_descriptor = RenderPassDescriptor {
         label: Some("upscaling"),
         color_attachments: &[Some(out_attachment)],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: pass_ts.as_ref().map(|t| t.render_pass()),
         occlusion_query_set: None,
         multiview_mask: None,
     };
@@ -81,8 +86,6 @@ pub fn upscaling(
         return;
     };
 
-    let diagnostics = ctx.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "upscaling");
 
     {

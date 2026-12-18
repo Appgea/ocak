@@ -394,12 +394,15 @@ fn setup_tlas_instances(
 
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
+    let pass_ts = diagnostics
+        .filter(|d| !d.supports_timestamps_inside_passes())
+        .and_then(|d| d.pass_timestamps("setup_tlas_instances"));
     let command_encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(command_encoder, "setup_tlas_instances");
     {
         let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("setup_tlas_instances"),
-            timestamp_writes: None,
+            timestamp_writes: pass_ts.as_ref().map(|t| t.compute_pass()),
         });
         pass.set_pipeline(compute_pipeline);
         pass.set_bind_group(0, bind_group, &[]);

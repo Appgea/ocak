@@ -268,6 +268,18 @@ impl<'w, 's> RenderContext<'w, 's> {
     ) -> TrackedRenderPass<'a> {
         self.ensure_device();
 
+        let pass_ts = if descriptor.timestamp_writes.is_none() {
+            self.diagnostics_recorder
+                .as_deref()
+                .filter(|d| !d.supports_timestamps_inside_passes())
+                .and_then(|d| {
+                    let label = descriptor.label?;
+                    d.render_pass_timestamps(label.to_string())
+                })
+        } else {
+            None
+        };
+
         let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
             self.render_device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -275,7 +287,15 @@ impl<'w, 's> RenderContext<'w, 's> {
                 })
         });
 
-        let render_pass = command_encoder.begin_render_pass(&descriptor);
+        let render_pass = if let Some(ts) = &pass_ts {
+            let descriptor = RenderPassDescriptor {
+                timestamp_writes: Some(ts.render_pass()),
+                ..descriptor
+            };
+            command_encoder.begin_render_pass(&descriptor)
+        } else {
+            command_encoder.begin_render_pass(&descriptor)
+        };
         TrackedRenderPass::new(&self.render_device, render_pass)
     }
 

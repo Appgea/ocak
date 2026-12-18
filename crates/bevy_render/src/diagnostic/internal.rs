@@ -23,6 +23,7 @@ use super::RecordDiagnostics;
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
 const MAX_TIMESTAMP_QUERIES: u32 = 256;
 const MAX_PIPELINE_STATISTICS: u32 = 128;
+const MAX_QUERY_FRAMES: usize = 4;
 
 const TIMESTAMP_SIZE: u64 = 8;
 const PIPELINE_STATISTICS_SIZE: u64 = 40;
@@ -30,6 +31,7 @@ const PIPELINE_STATISTICS_SIZE: u64 = 40;
 struct DiagnosticsRecorderInternal {
     timestamp_period_ns: f32,
     features: Features,
+    allocated_query_frames: usize,
     current_frame: Mutex<FrameData>,
     submitted_frames: Vec<FrameData>,
     finished_frames: Vec<FrameData>,
@@ -38,6 +40,30 @@ struct DiagnosticsRecorderInternal {
 }
 
 wgpu_wrapper!(struct WgpuDiagnosticsRecorderInternal(DiagnosticsRecorderInternal));
+
+pub struct PassTimestamps {
+    query_set: QuerySet,
+    begin: u32,
+    end: u32,
+}
+
+impl PassTimestamps {
+    pub fn render_pass(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: Some(self.begin),
+            end_of_pass_write_index: Some(self.end),
+        }
+    }
+
+    pub fn compute_pass(&self) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: Some(self.begin),
+            end_of_pass_write_index: Some(self.end),
+        }
+    }
+}
 
 /// Records diagnostics into [`QuerySet`]'s keeping track of the mapping between
 /// spans and indices to the corresponding entries in the [`QuerySet`].
@@ -58,16 +84,20 @@ impl DiagnosticsRecorder {
             super::tracy_gpu::new_tracy_gpu_context(adapter_info, device, queue);
         let _ = adapter_info; // Prevent unused variable warnings when tracing-tracy is not enabled
 
+        let initial_frame = FrameData::new(
+            device,
+            features,
+            #[cfg(feature = "tracing-tracy")]
+            tracy_gpu_context.clone(),
+        );
+        let allocated_query_frames = usize::from(initial_frame.has_gpu_queries());
+
         DiagnosticsRecorder(WgpuDiagnosticsRecorderInternal::new(
             DiagnosticsRecorderInternal {
                 timestamp_period_ns: queue.get_timestamp_period(),
                 features,
-                current_frame: Mutex::new(FrameData::new(
-                    device,
-                    features,
-                    #[cfg(feature = "tracing-tracy")]
-                    tracy_gpu_context.clone(),
-                )),
+                allocated_query_frames,
+                current_frame: Mutex::new(initial_frame),
                 submitted_frames: Vec::new(),
                 finished_frames: Vec::new(),
                 #[cfg(feature = "tracing-tracy")]
@@ -82,6 +112,31 @@ impl DiagnosticsRecorder {
 
     fn current_frame_lock(&self) -> impl DerefMut<Target = FrameData> + '_ {
         self.0.current_frame.lock().expect("lock poisoned")
+    }
+
+    pub fn supports_timestamps_inside_passes(&self) -> bool {
+        !cfg!(target_os = "macos")
+            && self
+                .0
+                .features
+                .contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+            && self
+                .0
+                .features
+                .contains(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    }
+
+    pub fn pass_timestamps(&self, name: impl Into<Cow<'static, str>>) -> Option<PassTimestamps> {
+        self.current_frame_lock()
+            .pass_timestamps(name.into(), PassKind::Compute)
+    }
+
+    pub fn render_pass_timestamps(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+    ) -> Option<PassTimestamps> {
+        self.current_frame_lock()
+            .pass_timestamps(name.into(), PassKind::Render)
     }
 
     /// Begins recording diagnostics for a new frame.
@@ -123,18 +178,36 @@ impl DiagnosticsRecorder {
         let tracy_gpu_context = self.0.tracy_gpu_context.clone();
 
         let internal = &mut self.0;
-        internal
-            .current_frame
-            .get_mut()
-            .expect("lock poisoned")
-            .finish(callback);
+        let (submitted_gpu, has_queries) = {
+            let current = internal.current_frame.get_mut().expect("lock poisoned");
+            (current.finish(callback), current.has_gpu_queries())
+        };
+        if !submitted_gpu {
+            if !has_queries
+                && let Some(frame) = internal.finished_frames.pop()
+            {
+                *internal.current_frame.get_mut().expect("lock poisoned") = frame;
+            }
+            return;
+        }
 
-        // reuse one of the finished frames, if we can
         let new_frame = match internal.finished_frames.pop() {
             Some(frame) => frame,
+            None if internal.allocated_query_frames < MAX_QUERY_FRAMES => {
+                let frame = FrameData::new(
+                    device,
+                    internal.features,
+                    #[cfg(feature = "tracing-tracy")]
+                    tracy_gpu_context,
+                );
+                if frame.has_gpu_queries() {
+                    internal.allocated_query_frames += 1;
+                }
+                frame
+            }
             None => FrameData::new(
                 device,
-                internal.features,
+                Features::empty(),
                 #[cfg(feature = "tracing-tracy")]
                 tracy_gpu_context,
             ),
@@ -292,10 +365,10 @@ impl FrameData {
             device: wgpu_device.clone(),
             timestamps_query_set,
             num_timestamps: 0,
-            supports_timestamps_inside_passes: features
-                .contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES),
-            supports_timestamps_inside_encoders: features
-                .contains(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            supports_timestamps_inside_passes: !cfg!(target_os = "macos")
+                && features.contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES),
+            supports_timestamps_inside_encoders: !cfg!(target_os = "macos")
+                && features.contains(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             pipeline_statistics_query_set,
             num_pipeline_statistics: 0,
             buffer_size,
@@ -313,12 +386,47 @@ impl FrameData {
         }
     }
 
+    fn has_gpu_queries(&self) -> bool {
+        self.timestamps_query_set.is_some() || self.pipeline_statistics_query_set.is_some()
+    }
+
     fn begin(&mut self) {
         self.num_timestamps = 0;
         self.num_pipeline_statistics = 0;
         self.path_components.clear();
         self.open_spans.clear();
         self.closed_spans.clear();
+    }
+
+    fn pass_timestamps(
+        &mut self,
+        name: Cow<'static, str>,
+        pass_kind: PassKind,
+    ) -> Option<PassTimestamps> {
+        let set = self.timestamps_query_set.as_ref()?;
+        if self.num_timestamps + 2 > MAX_TIMESTAMP_QUERIES {
+            return None;
+        }
+        let begin = self.num_timestamps;
+        let end = begin + 1;
+        self.num_timestamps += 2;
+        let idx = self.path_components.len();
+        self.path_components.push(name);
+        self.closed_spans.push(SpanRecord {
+            thread_id: thread::current().id(),
+            path_range: idx..idx + 1,
+            pass_kind: Some(pass_kind),
+            begin_timestamp_index: Some(begin),
+            end_timestamp_index: Some(end),
+            begin_instant: None,
+            end_instant: None,
+            pipeline_statistics_index: None,
+        });
+        Some(PassTimestamps {
+            query_set: set.clone(),
+            begin,
+            end,
+        })
     }
 
     fn write_timestamp(
@@ -482,6 +590,9 @@ impl FrameData {
     }
 
     fn resolve(&mut self, encoder: &mut CommandEncoder) {
+        if self.num_timestamps == 0 && self.num_pipeline_statistics == 0 {
+            return;
+        }
         let Some(resolve_buffer) = &self.resolve_buffer else {
             return;
         };
@@ -520,10 +631,9 @@ impl FrameData {
         )
     }
 
-    fn finish(&mut self, callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static) {
-        let Some(read_buffer) = &self.read_buffer else {
-            // we still have cpu timings, so let's use them
-
+    fn finish(&mut self, callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static) -> bool {
+        let has_gpu_work = self.num_timestamps > 0 || self.num_pipeline_statistics > 0;
+        let Some(read_buffer) = self.read_buffer.as_ref().filter(|_| has_gpu_work) else {
             let mut diagnostics = Vec::new();
 
             for span in &self.closed_spans {
@@ -536,24 +646,28 @@ impl FrameData {
                 }
             }
 
-            for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
-                let buffer = buffer.get_mapped_range(..).unwrap();
-                diagnostics.push(RenderDiagnostic {
-                    path: DiagnosticPath::from_components(
-                        core::iter::once("render")
-                            .chain(core::iter::once(diagnostic_path.as_ref())),
-                    ),
-                    suffix: "",
-                    value: if is_f32 {
-                        f32::from_le_bytes((*buffer).try_into().unwrap()) as f64
-                    } else {
-                        u32::from_le_bytes((*buffer).try_into().unwrap()) as f64
-                    },
-                });
+            if self.value_buffers.iter().all(|(b, _, _)| b.get_mapped_range(..).is_ok()) {
+                for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
+                    let buffer = buffer.get_mapped_range(..).unwrap();
+                    diagnostics.push(RenderDiagnostic {
+                        path: DiagnosticPath::from_components(
+                            core::iter::once("render")
+                                .chain(core::iter::once(diagnostic_path.as_ref())),
+                        ),
+                        suffix: "",
+                        value: if is_f32 {
+                            f32::from_le_bytes((*buffer).try_into().unwrap()) as f64
+                        } else {
+                            u32::from_le_bytes((*buffer).try_into().unwrap()) as f64
+                        },
+                    });
+                }
+            } else {
+                self.value_buffers.clear();
             }
 
             callback(RenderDiagnostics(diagnostics));
-            return;
+            return false;
         };
 
         self.callback = Some(Box::new(callback));
@@ -567,6 +681,7 @@ impl FrameData {
 
             is_mapped.store(true, Ordering::Release);
         });
+        true
     }
 
     // returns true if the frame is considered finished, false otherwise
@@ -601,8 +716,11 @@ impl FrameData {
             .collect::<Vec<u64>>();
 
         let mut diagnostics = Vec::new();
+        let mut gpu_spans: Vec<(usize, u64, u64)> = Vec::new();
+        let mut frame_min_begin = u64::MAX;
+        let mut frame_max_end = 0u64;
 
-        for span in &self.closed_spans {
+        for (span_idx, span) in self.closed_spans.iter().enumerate() {
             if let (Some(begin), Some(end)) = (span.begin_instant, span.end_instant) {
                 diagnostics.push(RenderDiagnostic {
                     path: self.diagnostic_path(&span.path_range, "elapsed_cpu"),
@@ -613,30 +731,13 @@ impl FrameData {
 
             if let (Some(begin), Some(end)) = (span.begin_timestamp_index, span.end_timestamp_index)
             {
-                let begin = timestamps[begin as usize] as f64;
-                let end = timestamps[end as usize] as f64;
-                let value = (end - begin) * (timestamp_period_ns as f64) / 1e6;
-
-                #[cfg(feature = "tracing-tracy")]
-                {
-                    // Calling span_alloc() and end_zone() here instead of in open_span() and close_span() means that tracy does not know where each GPU command was recorded on the CPU timeline.
-                    // Unfortunately we must do it this way, because tracy does not play nicely with multithreaded command recording. The start/end pairs would get all mixed up.
-                    // The GPU spans themselves are still accurate though, and it's probably safe to assume that each GPU span in frame N belongs to the corresponding CPU render node span from frame N-1.
-                    if let Some(tracy_gpu_context) = &self.tracy_gpu_context {
-                        let name = &self.path_components[span.path_range.clone()].join("/");
-                        let mut tracy_gpu_span =
-                            tracy_gpu_context.span_alloc(name, "", "", 0).unwrap();
-                        tracy_gpu_span.end_zone();
-                        tracy_gpu_span.upload_timestamp_start(begin as i64);
-                        tracy_gpu_span.upload_timestamp_end(end as i64);
-                    }
+                let begin_raw = timestamps[begin as usize];
+                let end_raw = timestamps[end as usize];
+                if begin_raw != u64::MAX && end_raw != u64::MAX && end_raw >= begin_raw {
+                    frame_min_begin = frame_min_begin.min(begin_raw);
+                    frame_max_end = frame_max_end.max(end_raw);
+                    gpu_spans.push((span_idx, begin_raw, end_raw));
                 }
-
-                diagnostics.push(RenderDiagnostic {
-                    path: self.diagnostic_path(&span.path_range, "elapsed_gpu"),
-                    suffix: "ms",
-                    value,
-                });
             }
 
             if let Some(index) = span.pipeline_statistics_index {
@@ -676,6 +777,47 @@ impl FrameData {
                     });
                 }
             }
+        }
+
+        gpu_spans.sort_by_key(|&(_, begin, end)| (end, begin));
+        let mut prev_end = 0u64;
+        for (span_idx, begin_raw, end_raw) in gpu_spans {
+            let span = &self.closed_spans[span_idx];
+            let eff_begin = if span.pass_kind == Some(PassKind::Render)
+                && span.begin_instant.is_none()
+                && begin_raw < prev_end
+            {
+                prev_end
+            } else {
+                begin_raw
+            };
+            let value = end_raw.saturating_sub(eff_begin) as f64 * (timestamp_period_ns as f64) / 1e6;
+            prev_end = prev_end.max(end_raw);
+
+            #[cfg(feature = "tracing-tracy")]
+            {
+                if let Some(tracy_gpu_context) = &self.tracy_gpu_context {
+                    let name = &self.path_components[span.path_range.clone()].join("/");
+                    let mut tracy_gpu_span =
+                        tracy_gpu_context.span_alloc(name, "", "", 0).unwrap();
+                    tracy_gpu_span.end_zone();
+                    tracy_gpu_span.upload_timestamp_start(begin_raw as i64);
+                    tracy_gpu_span.upload_timestamp_end(end_raw as i64);
+                }
+            }
+
+            diagnostics.push(RenderDiagnostic {
+                path: self.diagnostic_path(&span.path_range, "elapsed_gpu"),
+                suffix: "ms",
+                value,
+            });
+        }
+        if frame_min_begin < frame_max_end {
+            diagnostics.push(RenderDiagnostic {
+                path: DiagnosticPath::from_components(["render", "gpu_frame", "elapsed_gpu"]),
+                suffix: "ms",
+                value: (frame_max_end - frame_min_begin) as f64 * (timestamp_period_ns as f64) / 1e6,
+            });
         }
 
         for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
