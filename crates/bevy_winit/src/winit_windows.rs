@@ -35,6 +35,9 @@ pub struct WinitWindows {
     pub entity_to_winit: EntityHashMap<WindowId>,
     /// Maps `winit` window identifiers to entities.
     pub winit_to_entity: HashMap<WindowId, Entity>,
+    // Retain windows on the event-loop thread through extraction and the
+    // following pipelined render update, including on the very last frame.
+    pub(crate) retiring: [Vec<WindowWrapper<WinitWindow>>; 2],
     // Many `winit` window functions (e.g. `set_window_icon`) can only be called on the main thread.
     // If they're called on other threads, the program might hang. This marker indicates that this
     // type is not thread-safe and will be `!Send` and `!Sync`.
@@ -48,6 +51,7 @@ impl WinitWindows {
             windows: HashMap::new(),
             entity_to_winit: EntityHashMap::new(),
             winit_to_entity: HashMap::new(),
+            retiring: [Vec::new(), Vec::new()],
             _not_send_sync: core::marker::PhantomData,
         }
     }
