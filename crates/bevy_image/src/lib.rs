@@ -18,6 +18,8 @@ compile_error!(
 
 mod image;
 pub use self::image::*;
+mod material_mips;
+pub use material_mips::MaterialMip;
 #[cfg(feature = "serialize")]
 mod serialized_image;
 #[cfg(feature = "serialize")]
