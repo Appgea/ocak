@@ -913,7 +913,11 @@ fn setup_camera(
             ..Bloom::NATURAL
         },
         // Solari: these three are required.
-        SolariLighting::default(),
+        SolariLighting {
+            denoise: knob("SHOWCASE_DENOISE", 1.0) > 0.5,
+            restir: knob("SHOWCASE_RESTIR", 0.0) > 0.5,
+            ..default()
+        },
         CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
         Msaa::Off,
         TemporalAntiAliasing::default(),
