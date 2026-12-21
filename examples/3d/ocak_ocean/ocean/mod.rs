@@ -92,13 +92,13 @@ impl Default for OceanSettings {
             planet_radius: 6_360_000.0,
             max_distance: 60_000.0,
             grid_cells: UVec2::new(480, 270),
-            foam_threshold: 0.45,
-            foam_gain: 5.0,
+            foam_threshold: 0.7,
+            foam_gain: 4.0,
             foam_decay: 0.7,
             foam_strength: 1.0,
             foam_brightness: 1.0,
             foam_detail_scale: 0.35,
-            shore_foam_width: 1.6,
+            shore_foam_width: 2.6,
             sea_floor: false,
             deep_color: Vec3::new(0.008, 0.045, 0.06),
             shallow_color: Vec3::new(0.12, 0.42, 0.40),
@@ -111,7 +111,7 @@ impl Default for OceanSettings {
 }
 
 impl OceanSettings {
-    fn key(&self) -> SpectrumKey {
+    pub fn key(&self) -> SpectrumKey {
         SpectrumKey {
             seed: self.seed,
             wind_speed: self.wind_speed,
@@ -161,6 +161,13 @@ impl Ocean {
             self.time = t;
         }
     }
+}
+
+/// The two simulation textures, for tools and tests (readback). Layer = cascade.
+#[derive(Resource, Clone)]
+pub struct OceanTextures {
+    pub disp: Handle<Image>,
+    pub slope: Handle<Image>,
 }
 
 #[derive(Resource)]
@@ -235,6 +242,10 @@ fn setup_ocean(
         cpu: OceanCpu::new(data.clone(), &[128, 64], settings.choppiness),
         time: f32::NAN,
         sea_level: settings.sea_level,
+    });
+    commands.insert_resource(OceanTextures {
+        disp: disp.clone(),
+        slope: slope.clone(),
     });
     commands.insert_resource(OceanState {
         data,

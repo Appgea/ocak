@@ -24,7 +24,7 @@ use bevy::{
     core_pipeline::tonemapping::Tonemapping,
     diagnostic::DiagnosticsStore,
     light::{
-        atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+        atmosphere::{Falloff, PhaseFunction, ScatteringMedium, ScatteringTerm}, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
         CascadeShadowConfigBuilder, SunDisk,
     },
     mesh::{Indices, PrimitiveTopology},
@@ -32,6 +32,7 @@ use bevy::{
     post_process::bloom::Bloom,
     prelude::*,
     render::{
+        gpu_readback::{ReadbackComplete, ReadbackOnce},
         diagnostic::RenderDiagnosticsPlugin,
         render_resource::{TextureFormat, TextureUsages},
         view::screenshot::{save_to_disk, Screenshot},
@@ -39,7 +40,7 @@ use bevy::{
     window::WindowResolution,
 };
 use boat::{spawn_boat, step_boat, Boat};
-use ocean::{Ocean, OceanPlugin, OceanSeaFloor, OceanSettings};
+use ocean::{Ocean, OceanPlugin, OceanSeaFloor, OceanSettings, OceanTextures};
 
 /// Seconds of sea time per frame in bench and shoot runs, so every run sees the same waves.
 const DT: f32 = 1.0 / 30.0;
@@ -59,8 +60,8 @@ struct Scene {
     sun_azimuth: f32,
     /// Fraction of full sunlight that reaches the sea (overcast < 1).
     sun_strength: f32,
-    /// Atmosphere thickness multiplier: haze and overcast.
-    haze: f32,
+    /// Cloud deck thickness: grey scattering added to the air. 0 = clear, 0.003 = heavy overcast.
+    cloud: f32,
     ev100: f32,
     camera: Vec3,
     /// Yaw degrees (0 = looking along -Z, 90 = -X... see `look`), pitch degrees.
@@ -84,7 +85,7 @@ fn scenes() -> Vec<Scene> {
         sun_elevation: 40.0,
         sun_azimuth: 120.0,
         sun_strength: 1.0,
-        haze: 1.0,
+        cloud: 0.0,
         ev100: 13.0,
         camera: Vec3::new(0.0, 6.0, 0.0),
         yaw: 90.0,
@@ -115,9 +116,8 @@ fn scenes() -> Vec<Scene> {
             choppiness: 1.25,
             sun_elevation: 24.0,
             sun_azimuth: 100.0,
-            sun_strength: 0.1,
-            haze: 4.0,
-            ev100: 10.8,
+            cloud: 0.0009,
+            ev100: 12.0,
             camera: Vec3::new(0.0, 10.0, 0.0),
             yaw: 70.0,
             pitch: -9.0,
@@ -162,8 +162,8 @@ fn scenes() -> Vec<Scene> {
             sun_elevation: 38.0,
             sun_azimuth: 90.0,
             ev100: 13.0,
-            camera: Vec3::new(-30.0, 14.0, 80.0),
-            yaw: 75.0,
+            camera: Vec3::new(-10.0, 9.0, 170.0),
+            yaw: 80.0,
             pitch: -12.0,
             island: true,
             ..base.clone()
@@ -177,7 +177,7 @@ fn scenes() -> Vec<Scene> {
             sun_elevation: 14.0,
             sun_azimuth: 230.0,
             ev100: 12.6,
-            haze: 1.5,
+            cloud: 0.00012,
             camera: Vec3::new(0.0, 7.5, 0.0),
             yaw: 212.0,
             pitch: -5.0,
@@ -196,6 +196,8 @@ enum Mode {
     Play,
     Bench,
     Shoot,
+    /// Compare the CPU sea with the GPU sea and print the error.
+    Verify,
 }
 
 #[derive(Resource)]
@@ -235,7 +237,9 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let mode = if flag("--bench") {
+    let mode = if flag("--verify") {
+        Mode::Verify
+    } else if flag("--bench") {
         Mode::Bench
     } else if value("--shoot").is_some() {
         Mode::Shoot
@@ -452,6 +456,20 @@ fn setup(
     commands.entity(b).insert((BoatSlot, Visibility::Hidden));
 }
 
+/// Earth's air plus a grey, forward-scattering cloud deck. Thick cloud hides the sun and greys the sky.
+fn medium_for(cloud: f32) -> ScatteringMedium {
+    let mut terms = ScatteringMedium::earth(256, 256).terms.to_vec();
+    if cloud > 0.0 {
+        terms.push(ScatteringTerm {
+            absorption: Vec3::splat(cloud * 0.03),
+            scattering: Vec3::splat(cloud),
+            falloff: Falloff::Exponential { scale: 2.0 / 60.0 },
+            phase: PhaseFunction::Mie { asymmetry: 0.3 },
+        });
+    }
+    ScatteringMedium::new(256, 256, terms).with_label("ocean_air")
+}
+
 fn apply_scene(
     s: &Scene,
     settings: &mut OceanSettings,
@@ -477,7 +495,7 @@ fn apply_scene(
     cam.0.translation = s.camera;
     cam.0.rotation = look(s.yaw, s.pitch);
     cam.1.ev100 = s.ev100;
-    atmo.medium = media_assets.add(ScatteringMedium::earth(256, 256).with_density_multiplier(s.haze));
+    atmo.medium = media_assets.add(medium_for(s.cloud));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,6 +513,7 @@ fn drive(
     mut boat: Single<(&mut Visibility, &mut Transform, &mut Boat), (With<BoatSlot>, Without<MainCamera>, Without<Sun>)>,
     mut ocean_vis: Query<(&Name, &mut Visibility), (Without<IslandRoot>, Without<BoatSlot>)>,
     mut exit: MessageWriter<AppExit>,
+    textures: Res<OceanTextures>,
 ) {
     if run.done {
         return;
@@ -506,6 +525,7 @@ fn drive(
         Mode::Play => u32::MAX,
         Mode::Shoot => 130,
         Mode::Bench => 200,
+        Mode::Verify => u32::MAX,
     };
     if run.frame == 0 {
         apply_scene(
@@ -535,7 +555,14 @@ fn drive(
         }
         println!("scene {} ({}/{})", s.name, run.index + 1, run.scenes.len());
     }
-    if run.mode != Mode::Play {
+    if run.mode == Mode::Verify {
+        settings.time = s.t0;
+        if run.frame == 90 {
+            commands
+                .spawn(ReadbackOnce::texture(textures.disp.clone()))
+                .observe(verify_callback);
+        }
+    } else if run.mode != Mode::Play {
         settings.time = s.t0 + run.frame as f32 * DT;
     } else if !run.paused {
         settings.time += time.delta_secs();
@@ -543,7 +570,7 @@ fn drive(
     // The camera in boat scenes looks at the boat from a fixed spot beside its path.
     if s.boat && run.mode != Mode::Play {
         let target = boat.1.translation + Vec3::Y * 1.5;
-        let pos = boat.1.translation + Vec3::new(13.0, 0.0, 15.0);
+        let pos = boat.1.translation + Vec3::new(9.0, 0.0, 11.0);
         cam_tf.translation = Vec3::new(pos.x, s.camera.y, pos.z);
         cam_tf.look_at(target, Vec3::Y);
     }
@@ -587,6 +614,96 @@ fn drive(
             exit.write(AppExit::Success);
         }
     }
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let man = (h & 0x3ff) as f32;
+    if exp == 0 {
+        sign * man * 2f32.powi(-24)
+    } else {
+        sign * (1.0 + man / 1024.0) * 2f32.powi(exp - 15)
+    }
+}
+
+/// Reads the GPU displacement texture back and compares it with the CPU sea.
+fn verify_callback(
+    event: On<ReadbackComplete>,
+    mut ocean: ResMut<Ocean>,
+    settings: Res<OceanSettings>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    const N: usize = ocean::spectrum::N;
+    let bytes = &event.data;
+    println!("readback: {} bytes", bytes.len());
+    let px = |layer: usize, x: usize, y: usize| -> Vec3 {
+        let i = ((layer * N + y) * N + x) * 8;
+        let h = |k: usize| f16_to_f32(u16::from_le_bytes([bytes[i + k * 2], bytes[i + k * 2 + 1]]));
+        Vec3::new(h(0), h(1), h(2))
+    };
+    let sample = |p: Vec2| -> Vec3 {
+        let mut sum = Vec3::ZERO;
+        for c in 0..3 {
+            let u = p / settings.lengths[c] * N as f32;
+            let (fx, fy) = (u.x.floor(), u.y.floor());
+            let (tx, ty) = (u.x - fx, u.y - fy);
+            let ix = |v: f32| (v as i64).rem_euclid(N as i64) as usize;
+            let a = px(c, ix(fx), ix(fy)).lerp(px(c, ix(fx + 1.0), ix(fy)), tx);
+            let b = px(c, ix(fx), ix(fy + 1.0)).lerp(px(c, ix(fx + 1.0), ix(fy + 1.0)), tx);
+            sum += a.lerp(b, ty);
+        }
+        sum
+    };
+    let gpu_height = |x: f32, z: f32| -> f32 {
+        let target = Vec2::new(x, z);
+        let mut p = target;
+        for _ in 0..6 {
+            let d = sample(p);
+            p = target - Vec2::new(d.x, d.z);
+        }
+        sample(p).y
+    };
+    // Height statistics straight from the texture.
+    let mut var = 0.0f64;
+    for c in 0..3 {
+        let (mut s, mut s2) = (0.0f64, 0.0f64);
+        for y in 0..N {
+            for x in 0..N {
+                let h = px(c, x, y).y as f64;
+                s += h;
+                s2 += h * h;
+            }
+        }
+        let n = (N * N) as f64;
+        var += s2 / n - (s / n) * (s / n);
+    }
+    let hs_gpu = 4.0 * var.sqrt();
+    let hs_formula = ocean::spectrum::significant_height(&settings.key());
+    println!("significant wave height: texture {hs_gpu:.3} m, JONSWAP formula {hs_formula:.3} m");
+
+    let t = settings.time;
+    let (mut sum2, mut max_err, mut n) = (0.0f64, 0.0f32, 0);
+    let mut rng = 12345u32;
+    let mut next = || {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        (rng >> 8) as f32 / (1u32 << 24) as f32
+    };
+    for _ in 0..4000 {
+        let (x, z) = (next() * 1000.0 - 500.0, next() * 1000.0 - 500.0);
+        let g = gpu_height(x, z);
+        let c = ocean.height_at(x, z, t) - settings.sea_level;
+        let e = (g - c).abs();
+        sum2 += (e * e) as f64;
+        max_err = max_err.max(e);
+        n += 1;
+    }
+    println!(
+        "CPU vs GPU height over {n} points: rms error {:.4} m, max error {:.4} m",
+        (sum2 / n as f64).sqrt(),
+        max_err
+    );
+    exit.write(AppExit::Success);
 }
 
 fn report(run: &Run) {

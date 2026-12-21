@@ -137,7 +137,7 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     let dist = length(vec3<f32>(rest.x - cam.x, -h, rest.y - cam.z));
     let f = view.clip_from_view[1][1];
     let stretch = clamp(1.0 / max(abs(dir.y), 0.05), 1.0, 6.0);
-    let cell = dist * ocean.grid.x * warp_scale / f * stretch;
+    let cell = dist * ocean.grid.x * warp_scale * v.uv.x / f * stretch;
 
     var d = vec3<f32>(0.0);
     for (var c = 0; c < 3; c++) {

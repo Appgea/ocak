@@ -97,7 +97,17 @@ pub fn projected_grid(cells: UVec2) -> Mesh {
         }
     }
     let cy = rows.len() - 1;
-    let uvs: Vec<[f32; 2]> = positions.iter().map(|p| [p[0], p[1]]).collect();
+    // UV x: how much coarser than the main rows this row is. The shader blurs waves to match.
+    let main_step = (1.0 + 2.0 * margin) / (cells.y as f32);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(positions.len());
+    for (ri, _) in rows.iter().enumerate() {
+        let below = if ri == 0 { rows[1] - rows[0] } else { rows[ri] - rows[ri - 1] };
+        let above = if ri + 1 < rows.len() { rows[ri + 1] - rows[ri] } else { below };
+        let spacing = below.max(above) / main_step;
+        for _ in 0..=cx {
+            uvs.push([spacing.max(1.0), 0.0]);
+        }
+    }
     let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
     let mut indices = Vec::with_capacity(cx * cy * 6);
     for y in 0..cy {

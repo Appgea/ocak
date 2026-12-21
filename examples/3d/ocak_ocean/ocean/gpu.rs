@@ -65,7 +65,7 @@ pub fn make_textures(images: &mut Assets<Image>) -> (Handle<Image>, Handle<Image
         );
         image.texture_descriptor.mip_level_count = MIP_LEVELS;
         image.texture_descriptor.usage =
-            TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
+            TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC;
         image.texture_view_descriptor = Some(TextureViewDescriptor {
             dimension: Some(TextureViewDimension::D2Array),
             ..default()
