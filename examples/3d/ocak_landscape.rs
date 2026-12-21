@@ -1065,6 +1065,9 @@ fn main() {
             Update,
             (stream_terrain, stream_grass, drive_views, wave_the_sun).chain(),
         );
+    if app.world().resource::<Options>().bench {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.run();
 }
 
@@ -1593,6 +1596,8 @@ struct Driver {
     phase: Phase,
     frames: u32,
     measured: Vec<(f32, u32)>,
+    gpu_samples: HashMap<String, Vec<f64>>,
+    gpu_medians: HashMap<String, Vec<f64>>,
     sum_ms: f64,
     count: u32,
     last: Instant,
@@ -1617,6 +1622,8 @@ impl Driver {
             phase: Phase::Settle,
             frames: 0,
             measured: Vec::new(),
+            gpu_samples: HashMap::new(),
+            gpu_medians: HashMap::new(),
             sum_ms: 0.0,
             count: 0,
             last: Instant::now(),
@@ -1668,6 +1675,7 @@ fn drive_views(
     streaming: Res<Streaming>,
     hf: Res<Heightfield>,
     target: Option<Res<OffscreenTarget>>,
+    diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut camera: Query<(&mut Transform, &mut Exposure), (With<LandscapeCamera>, Without<Sun>)>,
     mut sun: Query<&mut Transform, With<Sun>>,
     mut exit: MessageWriter<AppExit>,
@@ -1767,7 +1775,24 @@ fn drive_views(
         Phase::Measure => {
             driver.sum_ms += dt;
             driver.count += 1;
+            // GPU timestamps: `render/<pass path>/elapsed_gpu`, in ms.
+            for diag in diagnostics.iter() {
+                let path = diag.path().as_str();
+                if let Some(name) = path
+                    .strip_prefix("render/")
+                    .and_then(|r| r.strip_suffix("/elapsed_gpu"))
+                    && let Some(v) = diag.value()
+                {
+                    driver.gpu_samples.entry(name.to_string()).or_default().push(v);
+                }
+            }
             if driver.frames >= 240 {
+                let samples = std::mem::take(&mut driver.gpu_samples);
+                for (name, mut v) in samples {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let median = v[v.len() / 2];
+                    driver.gpu_medians.entry(name).or_default().push(median);
+                }
                 let avg = (driver.sum_ms / driver.count.max(1) as f64) as f32;
                 println!("view {}: {avg:.2} ms", view.name);
                 let count = driver.count;
@@ -1794,6 +1819,19 @@ fn finish(driver: &mut Driver, options: &Options, exit: &mut MessageWriter<AppEx
             "frame time average: {:.2} ms",
             total / driver.measured.len() as f32
         );
+        // Median GPU time per pass per view, averaged over views. Steady under shared GPU load.
+        let mut names: Vec<_> = driver.gpu_medians.keys().cloned().collect();
+        names.sort();
+        let mean = |v: &Vec<f64>| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        if let Some(frame) = driver.gpu_medians.get("gpu_frame") {
+            println!("gpu frame: {:.2} ms", mean(frame));
+        }
+        for name in names.iter().filter(|n| *n != "gpu_frame") {
+            let m = mean(&driver.gpu_medians[name]);
+            if m > 0.02 {
+                println!("gpu pass {name}: {m:.2} ms");
+            }
+        }
     }
     println!(
         "total run: {:.1} s",
