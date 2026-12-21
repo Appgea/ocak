@@ -11,13 +11,16 @@ $env:CARGO_BUILD_JOBS = "6"
 $env:RUSTC_WRAPPER = "sccache"
 python -m pip install numpy scipy
 python -B ocak/bake_locomotion.py
-cargo run -p ocak_game --example ocak_starter -- --motion
+$env:CARGO_PROFILE_DEV_DEBUG = "0"
+$env:CARGO_PROFILE_DEV_INCREMENTAL = "false"
+cargo build -j 1 --config profile.dev.package.bevy_pbr.opt-level=0 -p ocak_game --example ocak_starter
+& ./target/debug/examples/ocak_starter.exe --motion
 ```
 
 Choose New Game. Use WASD to move, Shift to sprint, Space to jump and the mouse to orbit the character. Reverse direction while sprinting to pivot.
 
 ```powershell
-cargo run -p ocak_game --example ocak_starter -- --motion --bench --size 768x432 --shoot docs/swarm/shots/ocak-animation2
+& ./target/debug/examples/ocak_starter.exe --motion --bench --size 768x432 --shoot docs/swarm/shots/ocak-animation2
 cargo run --release -p ocak_motion --bin ocak_motion_cpu -- --motion
 ```
 
@@ -37,8 +40,12 @@ The flat-ground test accelerated from rest to 3.6 m/s, then to 6.4 m/s, then bra
 
 These five offline images use the solved joint transforms from that test and the baked mannequin skin. They show [idle](shots/ocak-animation2/solver-030.png), [acceleration](shots/ocak-animation2/solver-110.png), [sprint](shots/ocak-animation2/solver-180.png), [braking](shots/ocak-animation2/solver-254.png) and [stopped](shots/ocak-animation2/solver-380.png).
 
+A separate CPU run drove the character at 1.6 m/s over level ground, a 22% slope and six 9 cm steps. Horizontal toe drift rounded to 0.000 cm in each section, across 69, 15 and 27 firm-contact samples respectively. The CPU course uses analytic surface heights.
+
+## Game-kit replay
+
+The first daylight replay completed 1,075 frames. Peak horizontal toe drift rounded to 0.000 cm over 401 firm-contact samples, including 55 during speed changes and four on stairs. Save/load restored the same position. Visual review caught a sprint capture beyond the slope and an idle capture before the character was visible.
+
 ## Unfinished
 
-The Windows compiler exited with code 0xffffffff while building the graphical starter, including the inherited physics starter in isolation. Runtime daylight, shadows, stair contact, U-turn quality and repeatable replay hashes still need verification. The best next step is to run the graphical replay twice and compare the stage metrics, images and hashes.
-
-A separate CPU run drove the multi-clip character at 1.6 m/s over level ground, a 22% slope and six 9 cm steps. Horizontal toe drift rounded to 0.000 cm in each section, across 69, 15 and 27 firm-contact samples respectively. The CPU course uses analytic surface heights. Game-kit collision and rendered contact still need their own replay.
+Partial plants and the instant of release are outside the skate metric. Four firm stair samples in the first game-kit run are too few to judge every step. The best next step is to measure drift through heel lift and toe release on a longer staircase. The library includes strafes, but the live controller faces its travel direction.
