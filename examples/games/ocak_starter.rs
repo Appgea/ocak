@@ -407,7 +407,7 @@ fn motion_steps() -> Vec<Step> {
     use Step::*;
     vec![
         WaitReal(5.0), Press(MenuConfirm), Wait(60), Shoot("01-idle"),
-        go(-6.0, 5.0), go(-6.0, 0.6), Shoot("02-stairs"),
+        go(-6.0, 5.0), go(-6.0, 0.6), Wait(150), Shoot("02-stairs"),
         go(-6.0, -4.5),
         Go(Walk { to: Vec2::new(-6.0, -9.0), sprint: true,
             jump_at: Some(Vec2::new(-6.0, -6.1)), shot_after_jump: Some(("03-jump", 14)) }),
