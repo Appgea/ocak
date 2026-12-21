@@ -736,17 +736,17 @@ fn ground_dressing(
 fn cloud_mesh(seed: u32, width: f32) -> Mesh {
     let mut rng = Rng(seed.wrapping_mul(2654435761).wrapping_add(7));
     let mut out: Option<Mesh> = None;
-    let lumps = 26;
+    let lumps = 48;
     for i in 0..lumps {
         let t = i as f32 / lumps as f32;
-        // Bigger lumps in the middle, small puffs at the rim; heaped up in the center.
+        // Bigger lumps in the middle, small puffs at the rim; a long, low heap.
         let ax = rng.range(-1.0, 1.0);
-        let az = rng.range(-0.7, 0.7);
+        let az = rng.range(-0.45, 0.45);
         let r2 = ax * ax + az * az;
-        let size = width * rng.range(0.16, 0.3) * (1.0 - 0.5 * r2.min(1.0));
+        let size = width * rng.range(0.07, 0.17) * (1.0 - 0.55 * r2.min(1.0));
         let center = Vec3::new(
-            ax * width * 0.5,
-            (1.0 - r2.min(1.0)) * width * 0.16 * rng.range(0.4, 1.0) + size * 0.3,
+            ax * width * 0.8,
+            (1.0 - r2.min(1.0)) * width * 0.1 * rng.range(0.3, 1.0) + size * 0.3,
             az * width * 0.5,
         );
         let mut m = Sphere::new(1.0).mesh().ico(4).unwrap();
@@ -774,7 +774,7 @@ fn cloud_mesh(seed: u32, width: f32) -> Mesh {
 
 fn clouds(s: &mut Scene, materials: &mut Assets<StandardMaterial>) {
     let mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.92, 0.92, 0.94),
+        base_color: Color::srgb(0.9, 0.84, 0.78),
         perceptual_roughness: 1.0,
         reflectance: 0.1,
         ..default()
@@ -783,27 +783,31 @@ fn clouds(s: &mut Scene, materials: &mut Assets<StandardMaterial>) {
     // The sun is at azimuth 33. Keep every cloud well away from it: a cloud on the sun line
     // shades the whole yard.
     for (k, (az, dist, h, w)) in [
-        (-100.0_f32, 5200.0_f32, 1500.0_f32, 1500.0_f32),
-        (-80.0, 7000.0, 2100.0, 2000.0),
-        (-125.0, 6500.0, 1900.0, 1700.0),
-        (-60.0, 5000.0, 1200.0, 1100.0),
-        (-148.0, 7500.0, 2400.0, 2300.0),
-        (-30.0, 7200.0, 1900.0, 1700.0),
-        (-170.0, 6000.0, 1700.0, 1500.0),
-        (110.0, 6500.0, 2200.0, 1900.0),
-        (5.0, 8000.0, 2300.0, 1800.0),
-        (-110.0, 9500.0, 2900.0, 2800.0),
+        (-100.0_f32, 4200.0_f32, 900.0_f32, 520.0_f32),
+        (-78.0, 5200.0, 1300.0, 700.0),
+        (-122.0, 4800.0, 1000.0, 600.0),
+        (-62.0, 3800.0, 650.0, 380.0),
+        (-148.0, 5600.0, 1500.0, 800.0),
+        (-30.0, 5400.0, 1200.0, 640.0),
+        (-170.0, 4600.0, 1000.0, 560.0),
+        (110.0, 4800.0, 1300.0, 700.0),
+        (5.0, 6000.0, 1400.0, 700.0),
+        (-108.0, 7500.0, 1800.0, 1000.0),
     ]
     .into_iter()
     .enumerate()
     {
         let a = az.to_radians();
-        let mesh = cloud_mesh(k as u32 + 3, w);
-        s.put(
-            mesh,
-            &mat,
+        // 1.7 times farther and bigger: same size on screen, more air in front.
+        let (dist, h, w) = (dist * 1.7, h * 1.7, w * 1.7);
+        // Raster only (no RaytracingMesh3d): Solari still lights these pixels from the sky and
+        // sun, but the cloud does not shadow itself or the ground, so no speckle.
+        let mesh = s.meshes.add(cloud_mesh(k as u32 + 3, w));
+        s.commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mat.clone()),
             Transform::from_xyz(a.cos() * dist, h, a.sin() * dist).with_rotation(Quat::from_rotation_y(k as f32 * 1.7)),
-        );
+        ));
     }
 }
 
@@ -1192,7 +1196,8 @@ fn setup_scene(
             40.0 * far,
         );
     }
-    if knob("CLOUDS", 1.0) > 0.5 {
+    // Off by default: the geometry clouds still read as toy puffs. SHOWCASE_CLOUDS=1 to see them.
+    if knob("CLOUDS", 0.0) > 0.5 {
         clouds(&mut s, &mut materials);
     }
     // CC0 glTF props from the Khronos sample assets (see ocak/showcase_assets.py).
