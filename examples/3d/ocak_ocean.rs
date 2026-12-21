@@ -99,10 +99,10 @@ fn scenes() -> Vec<Scene> {
             name: "calm_noon",
             wind: 4.5,
             fetch: 40_000.0,
-            sun_elevation: 62.0,
-            sun_azimuth: 200.0,
+            sun_elevation: 55.0,
+            sun_azimuth: 40.0,
             camera: Vec3::new(0.0, 6.5, 0.0),
-            yaw: 100.0,
+            yaw: 15.0,
             pitch: -7.0,
             ..base.clone()
         },
@@ -114,12 +114,12 @@ fn scenes() -> Vec<Scene> {
             fetch: 450_000.0,
             choppiness: 1.25,
             sun_elevation: 24.0,
-            sun_azimuth: 250.0,
+            sun_azimuth: 100.0,
             sun_strength: 0.1,
             haze: 4.0,
             ev100: 10.8,
             camera: Vec3::new(0.0, 10.0, 0.0),
-            yaw: 160.0,
+            yaw: 70.0,
             pitch: -9.0,
             foam_strength: 1.5,
             deep: Vec3::new(0.012, 0.03, 0.035),
@@ -135,7 +135,7 @@ fn scenes() -> Vec<Scene> {
             sun_azimuth: 250.0,
             ev100: 12.2,
             camera: Vec3::new(0.0, 4.0, 0.0),
-            yaw: 250.0,
+            yaw: 240.0,
             pitch: 1.5,
             ..base.clone()
         },
@@ -163,7 +163,7 @@ fn scenes() -> Vec<Scene> {
             sun_azimuth: 90.0,
             ev100: 13.0,
             camera: Vec3::new(-30.0, 14.0, 80.0),
-            yaw: 185.0,
+            yaw: 75.0,
             pitch: -12.0,
             island: true,
             ..base.clone()
@@ -179,16 +179,16 @@ fn scenes() -> Vec<Scene> {
             ev100: 12.6,
             haze: 1.5,
             camera: Vec3::new(0.0, 7.5, 0.0),
-            yaw: 215.0,
+            yaw: 212.0,
             pitch: -5.0,
             ..base.clone()
         },
     ]
 }
 
-/// Yaw 0 looks along -Z, yaw 90 along +X.
+/// Yaw is an azimuth like the sun's: 0 looks along +X, 90 along +Z.
 fn look(yaw: f32, pitch: f32) -> Quat {
-    Quat::from_rotation_y(-yaw.to_radians()) * Quat::from_rotation_x(pitch.to_radians())
+    Quat::from_rotation_y(-(yaw + 90.0).to_radians()) * Quat::from_rotation_x(pitch.to_radians())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -327,7 +327,7 @@ fn island_height(x: f32, z: f32) -> f32 {
             * 0.5
     };
     let shape = 26.0 * (-(r / 105.0).powi(2)).exp();
-    (shape + 3.5 * n(1.0) + 1.2 * n(3.1) - 9.0 - r * 0.012).max(-60.0)
+    (shape + 3.5 * n(1.0) + 1.2 * n(3.1) - 9.0 - r * 0.045).max(-60.0)
 }
 
 fn island_mesh() -> Mesh {
@@ -468,6 +468,7 @@ fn apply_scene(
     settings.choppiness = s.choppiness;
     settings.foam_strength = s.foam_strength;
     settings.deep_color = s.deep;
+    settings.sea_floor = s.island;
     let e = s.sun_elevation.to_radians();
     let a = s.sun_azimuth.to_radians();
     let to_sun = Vec3::new(e.cos() * a.cos(), e.sin(), e.cos() * a.sin());

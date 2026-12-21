@@ -135,6 +135,10 @@ fn hull_mesh() -> Mesh {
         let b = a + n - 1;
         idx.extend_from_slice(&[a, a + n, b, b, a + n, b + n]);
     }
+    // Close the transom at the stern.
+    for j in 1..n - 1 {
+        idx.extend_from_slice(&[0, j + 1, j]);
+    }
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
@@ -171,8 +175,8 @@ pub fn spawn_boat(
     });
     let hull = meshes.add(hull_mesh());
     let cabin = meshes.add(Cuboid::new(1.3, 0.75, 1.9));
-    let mast = meshes.add(Cylinder::new(0.07, 6.5));
-    let sail = meshes.add(Cuboid::new(0.03, 5.0, 2.8));
+    let mast = meshes.add(Cylinder::new(0.06, 5.2));
+    let sail = meshes.add(Cuboid::new(0.03, 3.8, 2.1));
     commands
         .spawn((
             Name::new("Boat"),
@@ -190,12 +194,12 @@ pub fn spawn_boat(
             p.spawn((
                 Mesh3d(mast),
                 MeshMaterial3d(dark),
-                Transform::from_xyz(0.0, 3.8, -0.8),
+                Transform::from_xyz(0.0, 3.0, -0.8),
             ));
             p.spawn((
                 Mesh3d(sail),
                 MeshMaterial3d(white),
-                Transform::from_xyz(0.0, 3.6, 0.55).with_rotation(Quat::from_rotation_y(0.12)),
+                Transform::from_xyz(0.0, 3.0, 0.2).with_rotation(Quat::from_rotation_y(0.12)),
             ));
         })
         .id()

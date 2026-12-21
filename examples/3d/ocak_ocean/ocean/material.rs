@@ -25,7 +25,17 @@ pub struct OceanShaderParams {
     pub bed: Vec4,
     pub misc: Vec4,
     pub wind: Vec4,
+    pub grid: Vec4,
 }
+
+/// Extra grid on the sides, so waves that lean in do not open gaps.
+pub const MARGIN_X: f32 = 0.3;
+pub const MARGIN_Y: f32 = 0.08;
+/// How far below the screen bottom the coarse extra rows go.
+pub const EXTRA_REACH: f32 = 1.6;
+/// Lowest and highest grid row in ndc.
+pub const NDC_LO: f32 = 2.0 * (-MARGIN_Y - EXTRA_REACH) - 1.0;
+pub const NDC_HI: f32 = 2.0 * (1.0 + MARGIN_Y) - 1.0;
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 pub struct OceanExt {
@@ -64,16 +74,29 @@ impl MaterialExtension for OceanExt {
 
 /// A flat grid of points in `[-margin, 1 + margin]` on both axes. The vertex shader reads
 /// them as screen positions. `cells` is the cell count on each axis.
-pub fn projected_grid(cells: UVec2, margin: f32) -> Mesh {
+pub fn projected_grid(cells: UVec2) -> Mesh {
+    let margin = MARGIN_Y;
+    let margin_x = MARGIN_X;
+    // Waves lift the water toward the camera, so the bottom needs a coarse extra band that
+    // reaches down to the water right under the camera.
+    const EXTRA_ROWS: usize = 24;
     let (cx, cy) = (cells.x as usize, cells.y as usize);
-    let mut positions = Vec::with_capacity((cx + 1) * (cy + 1));
+    let mut positions = Vec::with_capacity((cx + 1) * (cy + 1 + EXTRA_ROWS));
+    let mut rows: Vec<f32> = Vec::new();
+    for e in 0..EXTRA_ROWS {
+        let t = e as f32 / EXTRA_ROWS as f32; // 0 = lowest
+        rows.push(-margin - EXTRA_REACH * (1.0 - t).powf(1.8));
+    }
     for y in 0..=cy {
+        rows.push(-margin + (1.0 + 2.0 * margin) * y as f32 / cy as f32);
+    }
+    for &v in &rows {
         for x in 0..=cx {
-            let u = -margin + (1.0 + 2.0 * margin) * x as f32 / cx as f32;
-            let v = -margin + (1.0 + 2.0 * margin) * y as f32 / cy as f32;
+            let u = -margin_x + (1.0 + 2.0 * margin_x) * x as f32 / cx as f32;
             positions.push([u, v, 0.0]);
         }
     }
+    let cy = rows.len() - 1;
     let uvs: Vec<[f32; 2]> = positions.iter().map(|p| [p[0], p[1]]).collect();
     let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
     let mut indices = Vec::with_capacity(cx * cy * 6);
@@ -81,7 +104,7 @@ pub fn projected_grid(cells: UVec2, margin: f32) -> Mesh {
         for x in 0..cx {
             let i = (y * (cx + 1) + x) as u32;
             let w = (cx + 1) as u32;
-            indices.extend_from_slice(&[i, i + w, i + 1, i + 1, i + w, i + w + 1]);
+            indices.extend_from_slice(&[i, i + 1, i + w, i + 1, i + w + 1, i + w]);
         }
     }
     Mesh::new(

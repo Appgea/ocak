@@ -31,6 +31,8 @@ struct OceanParams {
     misc: vec4<f32>,
     // xy: wind direction (unit), z: foam strength, w: smallest roughness.
     wind: vec4<f32>,
+    // x: grid step in ndc, y: lowest grid ndc y, z: highest grid ndc y, w: horizon squeeze power.
+    grid: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ocean: OceanParams;
@@ -66,10 +68,37 @@ fn shallow_damping(depth: f32) -> f32 {
 fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let v = decompress_vertex(vertex_no_morph, vertex_no_morph.instance_index);
-    let ndc = v.position.xy * 2.0 - 1.0;
+    var ndc = v.position.xy * 2.0 - 1.0;
+    let cam = view.world_from_view[3].xyz;
+
+    // Squeeze grid rows toward the horizon. Rows there cover kilometres of sea each.
+    var warp_scale = 1.0;
+    let fwd = -view.world_from_view[2].xyz;
+    let hl = length(fwd.xz);
+    if hl > 0.02 {
+        let hf = vec3<f32>(fwd.x / hl, 0.0, fwd.z / hl);
+        let hp = view.clip_from_world * vec4<f32>(cam + hf * 1000.0, 1.0);
+        let hn = hp.y / hp.w;
+        let lo = ocean.grid.y;
+        let hi = ocean.grid.z;
+        let p = ocean.grid.w;
+        if hp.w > 0.0 && hn > lo + 0.05 && hn < hi - 0.05 {
+            let x = ndc.y - hn;
+            if x < 0.0 {
+                let big = hn - lo;
+                let r = -x / big;
+                ndc.y = hn - big * pow(r, p);
+                warp_scale = p * pow(r, p - 1.0);
+            } else {
+                let big = hi - hn;
+                let r = x / big;
+                ndc.y = hn + big * pow(r, p);
+                warp_scale = p * pow(r, p - 1.0);
+            }
+        }
+    }
 
     // Ray through this screen point.
-    let cam = view.world_from_view[3].xyz;
     let near4 = view.world_from_clip * vec4<f32>(ndc, 1.0, 1.0);
     let dir = normalize(near4.xyz / near4.w - cam);
 
@@ -108,7 +137,7 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     let dist = length(vec3<f32>(rest.x - cam.x, -h, rest.y - cam.z));
     let f = view.clip_from_view[1][1];
     let stretch = clamp(1.0 / max(abs(dir.y), 0.05), 1.0, 6.0);
-    let cell = dist * ocean.view.z / f * stretch;
+    let cell = dist * ocean.grid.x * warp_scale / f * stretch;
 
     var d = vec3<f32>(0.0);
     for (var c = 0; c < 3; c++) {
@@ -169,6 +198,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if !is_front {
         N = -N;
     }
+    // A reflection that points under the horizon would see the planet's ground in the sky map.
+    // Real waves would reflect other waves there. Lean the normal up until it reflects the sky.
+    let refl = reflect(-V, N);
+    N = normalize(N + vec3<f32>(0.0, 1.0, 0.0) * clamp(0.1 - refl.y, 0.0, 1.0) * 2.5 * select(0.0, 1.0, is_front));
 
     // Roughness from the lost slope variance (Bruneton 2010, Toksvig style). GGX alpha squared.
     let alpha2 = ocean.wind.w * ocean.wind.w + 0.5 * lost * damp;
@@ -179,7 +212,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let fd = textureSample(foam_tex, foam_samp, rest * ocean.misc.z + drift);
     let fd2 = textureSample(foam_tex, foam_samp, rest * ocean.misc.z * 0.31 - drift * 0.5 + 0.37);
     let detail = fd.r * 0.6 + fd2.g * 0.4;
-    var foam_amt = smoothstep(0.25, 0.9, foam * ocean.wind.z + (detail - 0.5) * 0.6 * foam);
+    // Where the simulation says foam, the detail texture decides which bubbles show.
+    let cover = clamp(foam * ocean.wind.z, 0.0, 1.5);
+    let thr = 1.0 - cover * 1.15;
+    var foam_amt = smoothstep(thr, thr + 0.22, detail) * smoothstep(0.02, 0.2, cover);
     // Shore foam, where the water is thin.
     let shore_w = max(ocean.misc.y, 0.01);
     let shore = (1.0 - smoothstep(0.0, shore_w, depth)) * select(0.0, 1.0, ocean.misc.x > 0.5);

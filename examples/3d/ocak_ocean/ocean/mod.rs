@@ -62,6 +62,8 @@ pub struct OceanSettings {
     pub foam_brightness: f32,
     pub foam_detail_scale: f32,
     pub shore_foam_width: f32,
+    /// Use the `OceanSeaFloor` map, if there is one.
+    pub sea_floor: bool,
 
     pub deep_color: Vec3,
     pub shallow_color: Vec3,
@@ -89,14 +91,15 @@ impl Default for OceanSettings {
             sea_level: 0.0,
             planet_radius: 6_360_000.0,
             max_distance: 60_000.0,
-            grid_cells: UVec2::new(420, 260),
-            foam_threshold: 0.8,
+            grid_cells: UVec2::new(480, 270),
+            foam_threshold: 0.45,
             foam_gain: 5.0,
             foam_decay: 0.7,
             foam_strength: 1.0,
             foam_brightness: 1.0,
             foam_detail_scale: 0.35,
             shore_foam_width: 1.6,
+            sea_floor: false,
             deep_color: Vec3::new(0.008, 0.045, 0.06),
             shallow_color: Vec3::new(0.12, 0.42, 0.40),
             absorption: Vec3::new(0.45, 0.075, 0.04),
@@ -201,7 +204,7 @@ fn setup_ocean(
         Some(f) => f.image.clone(),
         None => images.add(material::bed_texture(2, Vec2::ZERO, Vec2::ONE, |_, _| -1000.0)),
     };
-    let mesh = meshes.add(material::projected_grid(settings.grid_cells, 0.08));
+    let mesh = meshes.add(material::projected_grid(settings.grid_cells));
     let base = StandardMaterial {
         base_color: Color::srgb(0.02, 0.08, 0.1),
         perceptual_roughness: 0.1,
@@ -290,10 +293,10 @@ fn update_material(
     let swh = spectrum::significant_height(&state.key).max(0.2);
     let wind = s.wind_dir_deg.to_radians();
     let (bed_origin, bed_extent, bed_on) = match &sea_floor {
-        Some(f) => (f.origin, f.extent, 1.0),
+        Some(f) => (f.origin, f.extent, if s.sea_floor { 1.0 } else { 0.0 }),
         None => (Vec2::ZERO, Vec2::ONE, 0.0),
     };
-    let ndc_step = 2.0 * (1.0 + 0.16) / s.grid_cells.y as f32;
+    let ndc_step = 2.0 * (1.0 + 2.0 * material::MARGIN_Y) / s.grid_cells.y as f32;
     mat.extension.params = OceanShaderParams {
         lengths: Vec4::new(s.lengths[0], s.lengths[1], s.lengths[2], s.planet_radius),
         view: Vec4::new(s.sea_level, s.max_distance, ndc_step, s.time),
@@ -303,6 +306,7 @@ fn update_material(
         bed: Vec4::new(bed_origin.x, bed_origin.y, bed_extent.x, bed_extent.y),
         misc: Vec4::new(bed_on, s.shore_foam_width, s.foam_detail_scale, s.sss_power),
         wind: Vec4::new(wind.cos(), wind.sin(), s.foam_strength, s.min_roughness),
+        grid: Vec4::new(ndc_step, material::NDC_LO, material::NDC_HI, 1.8),
     };
     let _ = &state.foam;
 }
