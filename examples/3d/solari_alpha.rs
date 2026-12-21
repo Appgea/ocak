@@ -42,10 +42,14 @@ fn main() {
             _ => panic!("unknown option {arg}"),
         }
     }
+    let synchronous_pipeline_compilation = opts.bench || opts.shoot.is_some();
     App::new()
         .insert_resource(opts)
         .add_plugins((
-            DefaultPlugins,
+            DefaultPlugins.set(bevy::render::RenderPlugin {
+                synchronous_pipeline_compilation,
+                ..default()
+            }),
             SolariPlugins,
             PathtracingPlugin,
             RenderDiagnosticsPlugin,
