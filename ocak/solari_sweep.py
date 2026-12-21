@@ -18,6 +18,7 @@ PRESETS = {
     "cache16": ["--cache-samples", "16"],
     "taa": ["--taa"],
     "restir-taa": ["--restir", "--taa"],
+    "bounce2-taa": ["--bounces", "2", "--taa"],
     "cache16-taa": ["--cache-samples", "16", "--taa"],
 }
 
@@ -100,7 +101,7 @@ def main():
                     rmse, ssim = metrics(ref, candidate)
                     log = (folder / f"{scene}.log").read_text(encoding="utf-8")
                     times = {key: float(ms) for key, ms in re.findall(
-                        r"^gpu (\S+) ([.\d]+) ms", log, re.M)}
+                        r"^gpu (.+?) ([.\d]+) ms", log, re.M)}
                     passes = [v for k, v in times.items() if "/solari_lighting/" in k]
                     if not passes:
                         raise RuntimeError(f"No Solari GPU measurements in {folder / (scene + '.log')}")
