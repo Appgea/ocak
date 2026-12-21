@@ -26,6 +26,7 @@ imported_assets
 examples/large_scenes/bistro/assets/*
 examples/large_scenes/caldera_hotel/assets/*
 examples/asset/saved_assets
+assets/ocak_showcase/
 
 # Bevy Examples
 example_showcase_config.ron

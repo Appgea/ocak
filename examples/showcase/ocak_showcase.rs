@@ -1,0 +1,855 @@
+//! Ocak showcase: a golden-hour villa, outdoors to indoors.
+//!
+//! Physically based sun and sky (atmosphere), Solari raytraced global illumination,
+//! CC0 PBR materials (ambientCG), volumetric light shafts, AgX tonemapping, subtle bloom.
+//!
+//! Setup (downloads about 40 MB of CC0 textures, not committed):
+//!
+//! ```text
+//! python ocak/showcase_assets.py
+//! ```
+//!
+//! Run:
+//!
+//! ```text
+//! cargo run --release --example ocak_showcase --no-default-features --features ocak,png,free_camera
+//! ```
+//!
+//! Flags:
+//! - none: interactive. Keys 1-6 jump to the six views, free camera with WASD + mouse.
+//! - `--bench`: renders the six views offscreen and prints `frame time average: X ms`, then exits.
+//! - `--shoot DIR`: writes one PNG per view into `DIR`, then exits.
+//! - `--views a,b,c`: only these view names. `--size WxH`: render size, default 1920x1080.
+//! - `--warmup N`: warm-up frames per view (Solari needs time to converge).
+
+use std::{
+    f32::consts::PI,
+    path::PathBuf,
+};
+
+use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
+    camera::{CameraMainTextureUsages, Exposure, RenderTarget},
+    camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
+    core_pipeline::tonemapping::Tonemapping,
+    diagnostic::{DiagnosticPath, DiagnosticsStore},
+    image::{
+        ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler,
+        ImageSamplerDescriptor,
+    },
+    light::{
+        atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+        CascadeShadowConfigBuilder, FogVolume, SunDisk, VolumetricFog, VolumetricLight,
+    },
+    mesh::{Indices, VertexAttributeValues},
+    pbr::AtmosphereSettings,
+    post_process::bloom::Bloom,
+    prelude::*,
+    render::{
+        diagnostic::RenderDiagnosticsPlugin,
+        render_resource::{TextureFormat, TextureUsages},
+        view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
+    },
+    solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
+    window::PresentMode,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------------------------
+
+struct ViewDef {
+    name: &'static str,
+    eye: Vec3,
+    target: Vec3,
+    fov_deg: f32,
+    /// Exposure value at ISO 100.
+    ev100: f32,
+}
+
+const VIEWS: [ViewDef; 6] = [
+    ViewDef {
+        name: "01_hero",
+        eye: Vec3::new(-6.0, 1.7, 15.0),
+        target: Vec3::new(0.5, 2.0, -1.0),
+        fov_deg: 42.0,
+        ev100: 13.5,
+    },
+    ViewDef {
+        name: "02_doorway",
+        eye: Vec3::new(1.0, 1.5, 5.0),
+        target: Vec3::new(-0.5, 1.2, -4.0),
+        fov_deg: 55.0,
+        ev100: 12.5,
+    },
+    ViewDef {
+        name: "03_interior",
+        eye: Vec3::new(-3.4, 1.4, -5.3),
+        target: Vec3::new(2.5, 0.9, -2.0),
+        fov_deg: 62.0,
+        ev100: 12.0,
+    },
+    ViewDef {
+        name: "04_materials",
+        eye: Vec3::new(5.4, 1.15, 5.6),
+        target: Vec3::new(3.2, 0.8, 2.6),
+        fov_deg: 50.0,
+        ev100: 13.5,
+    },
+    ViewDef {
+        name: "05_terrace_low",
+        eye: Vec3::new(-7.5, 0.55, 5.5),
+        target: Vec3::new(2.0, 1.4, 0.0),
+        fov_deg: 55.0,
+        ev100: 13.5,
+    },
+    ViewDef {
+        name: "06_sunward",
+        eye: Vec3::new(-2.0, 1.6, 6.0),
+        target: Vec3::new(12.0, 2.2, 7.5),
+        fov_deg: 60.0,
+        ev100: 14.5,
+    },
+];
+
+/// Direction from the scene toward the sun. Low, from the right and slightly toward the viewer.
+const SUN_DIR: Vec3 = Vec3::new(0.93, 0.19, 0.30);
+
+// ---------------------------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Resource, Clone)]
+struct Args {
+    bench: bool,
+    shoot: Option<PathBuf>,
+    views: Vec<usize>,
+    size: UVec2,
+    warmup: u32,
+    first_warmup: u32,
+    measure: u32,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        bench: false,
+        shoot: None,
+        views: (0..VIEWS.len()).collect(),
+        size: UVec2::new(1920, 1080),
+        warmup: 90,
+        first_warmup: 200,
+        measure: 90,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--bench" => a.bench = true,
+            "--shoot" => a.shoot = it.next().map(PathBuf::from),
+            "--views" => {
+                let list = it.next().unwrap_or_default();
+                a.views = list
+                    .split(',')
+                    .filter_map(|n| VIEWS.iter().position(|v| v.name.contains(n)))
+                    .collect();
+            }
+            "--size" => {
+                let s = it.next().unwrap_or_default();
+                if let Some((w, h)) = s.split_once('x') {
+                    a.size = UVec2::new(w.parse().unwrap_or(1920), h.parse().unwrap_or(1080));
+                }
+            }
+            "--warmup" => {
+                a.warmup = it.next().and_then(|s| s.parse().ok()).unwrap_or(a.warmup);
+                a.first_warmup = a.warmup * 2;
+            }
+            _ => {}
+        }
+    }
+    a
+}
+
+fn main() {
+    let args = parse_args();
+    let offscreen = args.bench || args.shoot.is_some();
+
+    let mut app = App::new();
+    app.insert_resource(args.clone())
+        .insert_resource(GlobalAmbientLight::NONE)
+        .insert_resource(ClearColor(Color::BLACK))
+        .add_plugins((
+            DefaultPlugins.set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Ocak showcase".into(),
+                    resolution: if offscreen {
+                        (640, 360).into()
+                    } else {
+                        (1600, 900).into()
+                    },
+                    present_mode: PresentMode::AutoNoVsync,
+                    ..default()
+                }),
+                ..default()
+            }),
+            SolariPlugins,
+            RenderDiagnosticsPlugin,
+        ))
+        .add_systems(Startup, (setup_scene, setup_camera).chain());
+
+    if offscreen {
+        app.add_systems(Update, drive_views);
+    } else {
+        app.add_plugins(FreeCameraPlugin)
+            .add_systems(Update, jump_to_view);
+    }
+    app.run();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Meshes and materials
+// ---------------------------------------------------------------------------------------------
+
+/// Solari wants UVs, tangents and 32-bit indices.
+fn finish(mut m: Mesh) -> Mesh {
+    if !m.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
+        m.generate_tangents().unwrap();
+    }
+    if let Some(Indices::U16(i)) = m.indices() {
+        let v: Vec<u32> = i.iter().map(|&x| x as u32).collect();
+        m.insert_indices(Indices::U32(v));
+    }
+    m
+}
+
+/// A box whose UVs follow world position, so a texture runs on across abutting boxes.
+/// `tile` is the size in meters of one texture repeat.
+fn box_mesh(size: Vec3, center: Vec3, tile: f32) -> Mesh {
+    let mut m: Mesh = Cuboid::new(size.x, size.y, size.z).into();
+    let (Some(VertexAttributeValues::Float32x3(pos)), Some(VertexAttributeValues::Float32x3(nor))) = (
+        m.attribute(Mesh::ATTRIBUTE_POSITION).cloned(),
+        m.attribute(Mesh::ATTRIBUTE_NORMAL).cloned(),
+    ) else {
+        unreachable!()
+    };
+    let uv: Vec<[f32; 2]> = pos
+        .iter()
+        .zip(&nor)
+        .map(|(p, n)| {
+            let w = Vec3::from(*p) + center;
+            let (u, v) = if n[0].abs() > 0.5 {
+                (w.z, -w.y)
+            } else if n[1].abs() > 0.5 {
+                (w.x, w.z)
+            } else {
+                (w.x, -w.y)
+            };
+            [u / tile, v / tile]
+        })
+        .collect();
+    m.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+    finish(m)
+}
+
+struct Pbr {
+    color: Handle<Image>,
+    normal: Handle<Image>,
+    orm: Handle<Image>,
+}
+
+fn load_pbr(asset_server: &AssetServer, name: &str) -> Pbr {
+    let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        address_mode_w: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 16,
+        ..default()
+    });
+    let load = |file: &str, srgb: bool| {
+        let sampler = sampler.clone();
+        asset_server
+            .load_builder()
+            .with_settings(move |s: &mut ImageLoaderSettings| {
+                s.is_srgb = srgb;
+                s.sampler = sampler.clone();
+            })
+            .load(format!("ocak_showcase/{name}/{file}.jpg"))
+    };
+    Pbr {
+        color: load("color", true),
+        normal: load("normal", false),
+        orm: load("orm", false),
+    }
+}
+
+fn textured(
+    materials: &mut Assets<StandardMaterial>,
+    pbr: &Pbr,
+    tint: Color,
+    roughness_scale: f32,
+) -> Handle<StandardMaterial> {
+    materials.add(StandardMaterial {
+        base_color: tint,
+        base_color_texture: Some(pbr.color.clone()),
+        normal_map_texture: Some(pbr.normal.clone()),
+        metallic_roughness_texture: Some(pbr.orm.clone()),
+        occlusion_texture: Some(pbr.orm.clone()),
+        perceptual_roughness: roughness_scale,
+        metallic: 1.0,
+        reflectance: 0.5,
+        ..default()
+    })
+}
+
+struct Mats {
+    plaster: Handle<StandardMaterial>,
+    floor: Handle<StandardMaterial>,
+    grass: Handle<StandardMaterial>,
+    paving: Handle<StandardMaterial>,
+    rock: Handle<StandardMaterial>,
+    roof: Handle<StandardMaterial>,
+    wood: Handle<StandardMaterial>,
+    dark_wood: Handle<StandardMaterial>,
+    rust: Handle<StandardMaterial>,
+    dirt: Handle<StandardMaterial>,
+    fabric: Handle<StandardMaterial>,
+    white: Handle<StandardMaterial>,
+}
+
+struct Scene<'a, 'w, 's> {
+    commands: &'a mut Commands<'w, 's>,
+    meshes: &'a mut Assets<Mesh>,
+}
+
+impl Scene<'_, '_, '_> {
+    fn put(&mut self, mesh: Mesh, mat: &Handle<StandardMaterial>, t: Transform) -> Entity {
+        let h = self.meshes.add(mesh);
+        self.commands
+            .spawn((
+                Mesh3d(h.clone()),
+                RaytracingMesh3d(h),
+                MeshMaterial3d(mat.clone()),
+                t,
+            ))
+            .id()
+    }
+
+    /// Axis-aligned box from min to max corner with world-space UVs.
+    fn block(&mut self, min: Vec3, max: Vec3, mat: &Handle<StandardMaterial>, tile: f32) {
+        let size = max - min;
+        let center = (min + max) * 0.5;
+        self.put(
+            box_mesh(size, center, tile),
+            mat,
+            Transform::from_translation(center),
+        );
+    }
+
+    fn sphere(&mut self, c: Vec3, r: f32, mat: &Handle<StandardMaterial>) {
+        let m = finish(Sphere::new(r).mesh().uv(96, 48));
+        self.put(m, mat, Transform::from_translation(c));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scene
+// ---------------------------------------------------------------------------------------------
+
+const WALL_TOP: f32 = 3.2;
+const T: f32 = 0.3; // wall thickness
+
+fn setup_scene(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    asset_server: Res<AssetServer>,
+) {
+    let tex = |n: &str| load_pbr(&asset_server, n);
+    let m = Mats {
+        plaster: textured(&mut materials, &tex("plaster"), Color::srgb(1.0, 0.93, 0.82), 1.0),
+        floor: textured(&mut materials, &tex("floor"), Color::srgb(0.95, 0.80, 0.62), 1.0),
+        grass: textured(&mut materials, &tex("grass"), Color::srgb(0.85, 0.9, 0.7), 1.0),
+        paving: textured(&mut materials, &tex("paving"), Color::srgb(1.0, 0.95, 0.88), 1.0),
+        rock: textured(&mut materials, &tex("rock"), Color::srgb(0.95, 0.92, 0.85), 1.0),
+        roof: textured(&mut materials, &tex("roof"), Color::srgb(1.4, 1.3, 1.25), 1.0),
+        wood: textured(&mut materials, &tex("wood"), Color::srgb(0.9, 0.68, 0.45), 1.0),
+        dark_wood: textured(&mut materials, &tex("wood"), Color::srgb(0.38, 0.24, 0.14), 1.0),
+        rust: textured(&mut materials, &tex("brass"), Color::WHITE, 1.0),
+        dirt: textured(&mut materials, &tex("dirt"), Color::srgb(0.9, 0.85, 0.75), 1.0),
+        fabric: textured(&mut materials, &tex("fabric"), Color::srgb(0.9, 0.55, 0.45), 1.0),
+        white: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.9, 0.88, 0.84),
+            perceptual_roughness: 0.35,
+            ..default()
+        }),
+    };
+    let mut s = Scene {
+        commands: &mut commands,
+        meshes: &mut meshes,
+    };
+
+    // ---- Sun, sky ----
+    let sun_dir = SUN_DIR.normalize();
+    s.commands.spawn((
+        DirectionalLight {
+            // The atmosphere tints the sun for the sky and fog; Solari needs the tint by hand.
+            color: Color::srgb(1.0, 0.66, 0.34),
+            illuminance: lux::RAW_SUNLIGHT * 0.8,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
+        CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            first_cascade_far_bound: 6.0,
+            maximum_distance: 60.0,
+            ..default()
+        }
+        .build(),
+        VolumetricLight,
+        SunDisk::EARTH,
+    ));
+
+    // Light haze over the whole yard. Shafts need a shadow-casting sun with VolumetricLight.
+    s.commands.spawn((
+        FogVolume {
+            fog_color: Color::srgb(1.0, 0.85, 0.65),
+            density_factor: 0.012,
+            scattering: 0.6,
+            absorption: 0.05,
+            scattering_asymmetry: 0.55,
+            ..default()
+        },
+        Transform::from_translation(Vec3::new(0.0, 4.0, 0.0)).with_scale(Vec3::new(60.0, 10.0, 60.0)),
+    ));
+
+    // ---- Ground ----
+    let size = 120.0;
+    s.block(
+        Vec3::new(-size, -0.6, -size),
+        Vec3::new(size, 0.0, size),
+        &m.grass,
+        2.5,
+    );
+    // Dirt path from the yard edge to the terrace.
+    s.block(Vec3::new(-2.0, -0.02, 4.0), Vec3::new(0.6, 0.012, 40.0), &m.dirt, 2.0);
+    // Terrace slab in front of the house.
+    s.block(Vec3::new(-8.5, -0.3, 0.15), Vec3::new(8.5, 0.0, 6.0), &m.paving, 1.6);
+
+    // ---- House shell ----
+    let (x0, x1) = (-4.15, 4.15);
+    let (z0, z1) = (-6.15, 0.15);
+    let wall = &m.plaster;
+    let ptile = 2.0;
+    // Interior floor (boards run along x).
+    s.block(
+        Vec3::new(x0 + T, -0.3, z0 + T),
+        Vec3::new(x1 - T, 0.03, z1 - T),
+        &m.floor,
+        1.8,
+    );
+    // Back wall.
+    s.block(Vec3::new(x0, 0.0, z0), Vec3::new(x1, WALL_TOP, z0 + T), wall, ptile);
+    // Left wall.
+    s.block(Vec3::new(x0, 0.0, z0), Vec3::new(x0 + T, WALL_TOP, z1), wall, ptile);
+    // Right wall with a big opening (z -4.7..-1.5, up to 2.55) for the low sun.
+    s.block(Vec3::new(x1 - T, 0.0, z0), Vec3::new(x1, WALL_TOP, -4.7), wall, ptile);
+    s.block(Vec3::new(x1 - T, 0.0, -1.5), Vec3::new(x1, WALL_TOP, z1), wall, ptile);
+    s.block(Vec3::new(x1 - T, 2.55, -4.7), Vec3::new(x1, WALL_TOP, -1.5), wall, ptile);
+    // Front wall: door x -1.2..1.2 (h 2.5), windows x -3.4..-1.9 and 1.9..3.4 (y 0.9..2.4).
+    let fz0 = z1 - T;
+    s.block(Vec3::new(x0, 0.0, fz0), Vec3::new(-3.4, WALL_TOP, z1), wall, ptile);
+    s.block(Vec3::new(-1.9, 0.0, fz0), Vec3::new(-1.2, WALL_TOP, z1), wall, ptile);
+    s.block(Vec3::new(1.2, 0.0, fz0), Vec3::new(1.9, WALL_TOP, z1), wall, ptile);
+    s.block(Vec3::new(3.4, 0.0, fz0), Vec3::new(x1, WALL_TOP, z1), wall, ptile);
+    s.block(Vec3::new(-1.2, 2.5, fz0), Vec3::new(1.2, WALL_TOP, z1), wall, ptile);
+    for (xa, xb) in [(-3.4, -1.9), (1.9, 3.4)] {
+        s.block(Vec3::new(xa, 0.0, fz0), Vec3::new(xb, 0.9, z1), wall, ptile);
+        s.block(Vec3::new(xa, 2.4, fz0), Vec3::new(xb, WALL_TOP, z1), wall, ptile);
+        // Window frame and cross mullions.
+        let c = (xa + xb) * 0.5;
+        let fm = &m.dark_wood;
+        s.block(Vec3::new(xa, 0.9, z1 - 0.1), Vec3::new(xa + 0.07, 2.4, z1 - 0.02), fm, 1.0);
+        s.block(Vec3::new(xb - 0.07, 0.9, z1 - 0.1), Vec3::new(xb, 2.4, z1 - 0.02), fm, 1.0);
+        s.block(Vec3::new(xa, 0.9, z1 - 0.1), Vec3::new(xb, 0.97, z1 - 0.02), fm, 1.0);
+        s.block(Vec3::new(xa, 2.33, z1 - 0.1), Vec3::new(xb, 2.4, z1 - 0.02), fm, 1.0);
+        s.block(Vec3::new(c - 0.025, 0.9, z1 - 0.1), Vec3::new(c + 0.025, 2.4, z1 - 0.02), fm, 1.0);
+        s.block(Vec3::new(xa, 1.62, z1 - 0.1), Vec3::new(xb, 1.68, z1 - 0.02), fm, 1.0);
+        // Stone sill.
+        s.block(Vec3::new(xa - 0.08, 0.84, z1 - 0.05), Vec3::new(xb + 0.08, 0.9, z1 + 0.14), &m.rock, 1.2);
+    }
+    // Door frame (open double doors are swung out of the way: just the frame).
+    let fm = &m.dark_wood;
+    s.block(Vec3::new(-1.2, 0.0, z1 - 0.1), Vec3::new(-1.13, 2.5, z1 - 0.02), fm, 1.0);
+    s.block(Vec3::new(1.13, 0.0, z1 - 0.1), Vec3::new(1.2, 2.5, z1 - 0.02), fm, 1.0);
+    s.block(Vec3::new(-1.2, 2.43, z1 - 0.1), Vec3::new(1.2, 2.5, z1 - 0.02), fm, 1.0);
+    // Right side opening frame.
+    s.block(Vec3::new(x1 - 0.12, 0.0, -4.7), Vec3::new(x1 - 0.02, 2.55, -4.64), fm, 1.0);
+    s.block(Vec3::new(x1 - 0.12, 0.0, -1.56), Vec3::new(x1 - 0.02, 2.55, -1.5), fm, 1.0);
+    s.block(Vec3::new(x1 - 0.12, 2.49, -4.7), Vec3::new(x1 - 0.02, 2.55, -1.5), fm, 1.0);
+    s.block(Vec3::new(x1 - 0.12, 0.0, -3.13), Vec3::new(x1 - 0.02, 2.55, -3.07), fm, 1.0);
+    // Ceiling.
+    s.block(Vec3::new(x0, WALL_TOP, z0), Vec3::new(x1, WALL_TOP + 0.15, z1), wall, ptile);
+
+    // ---- Roof: two slopes, gables ----
+    let a = 22f32.to_radians();
+    let slab_len = 4.5 / a.cos();
+    let slab = |tile: f32| box_mesh(Vec3::new(9.8, 0.14, slab_len), Vec3::ZERO, tile);
+    // Slab centerline: touches the wall top at the outer wall plane.
+    let y_at = |z_front: f32| WALL_TOP + 0.075 + (z1 - z_front) * a.tan();
+    let mid_front = -1.0;
+    s.put(
+        slab(1.5),
+        &m.roof,
+        Transform::from_translation(Vec3::new(0.0, y_at(mid_front), mid_front))
+            .with_rotation(Quat::from_rotation_x(a)),
+    );
+    // Back slope mirrors across z = -3.
+    let mid_back = -5.0;
+    s.put(
+        slab(1.5),
+        &m.roof,
+        Transform::from_translation(Vec3::new(0.0, y_at(mid_front), mid_back))
+            .with_rotation(Quat::from_rotation_x(-a)),
+    );
+    // Ridge cap.
+    let ridge_y = y_at(mid_front) + (2.25 * a.sin()) + 0.06;
+    s.block(
+        Vec3::new(-4.9, ridge_y - 0.06, -3.15),
+        Vec3::new(4.9, ridge_y + 0.06, -2.85),
+        &m.roof,
+        1.5,
+    );
+    // Gable ends.
+    let gable_h = (z1 - -3.0) * a.tan() + 0.03;
+    for x in [x0 + T * 0.5, x1 - T * 0.5] {
+        let tri = Extrusion::new(
+            Triangle2d::new(
+                Vec2::new(-3.15, 0.0),
+                Vec2::new(3.15, 0.0),
+                Vec2::new(0.0, gable_h),
+            ),
+            T * 0.5,
+        );
+        let mesh = finish(Mesh::from(tri));
+        s.put(
+            mesh,
+            &m.plaster,
+            Transform::from_translation(Vec3::new(x, WALL_TOP, -3.0))
+                .with_rotation(Quat::from_rotation_y(PI * 0.5)),
+        );
+    }
+
+    // ---- Interior ----
+    // Rug.
+    s.block(Vec3::new(-2.6, 0.03, -4.4), Vec3::new(0.2, 0.05, -1.9), &m.fabric, 1.2);
+    // Dining table and chairs.
+    let (tx, tz) = (-1.2, -3.15);
+    s.block(Vec3::new(tx - 0.9, 0.72, tz - 0.45), Vec3::new(tx + 0.9, 0.77, tz + 0.45), &m.wood, 1.0);
+    for (dx, dz) in [(-0.82, -0.37), (0.82, -0.37), (-0.82, 0.37), (0.82, 0.37)] {
+        s.block(
+            Vec3::new(tx + dx - 0.035, 0.03, tz + dz - 0.035),
+            Vec3::new(tx + dx + 0.035, 0.72, tz + dz + 0.035),
+            &m.wood,
+            1.0,
+        );
+    }
+    for (dx, dz, face) in [(-0.4, 0.75, 1.0), (0.4, 0.75, 1.0), (-0.4, -0.75, -1.0), (0.4, -0.75, -1.0)] {
+        let (cx, cz) = (tx + dx, tz + dz);
+        s.block(Vec3::new(cx - 0.21, 0.43, cz - 0.21), Vec3::new(cx + 0.21, 0.47, cz + 0.21), &m.dark_wood, 1.0);
+        for (lx, lz) in [(-0.19, -0.19), (0.19, -0.19), (-0.19, 0.19), (0.19, 0.19)] {
+            s.block(
+                Vec3::new(cx + lx - 0.02, 0.03, cz + lz - 0.02),
+                Vec3::new(cx + lx + 0.02, 0.43, cz + lz + 0.02),
+                &m.dark_wood,
+                1.0,
+            );
+        }
+        let bz = cz + face * 0.19;
+        s.block(Vec3::new(cx - 0.21, 0.47, bz - 0.02), Vec3::new(cx + 0.21, 0.95, bz + 0.02), &m.dark_wood, 1.0);
+    }
+    // Sideboard against the back wall, with a warm lamp.
+    s.block(Vec3::new(0.8, 0.0, z0 + T), Vec3::new(3.4, 0.85, z0 + T + 0.5), &m.dark_wood, 1.0);
+    s.sphere(Vec3::new(1.4, 1.0, z0 + T + 0.25), 0.11, &m.white);
+    let lamp = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        emissive: LinearRgba::new(1.0, 0.55, 0.22, 1.0) * 12_000.0,
+        ..default()
+    });
+    let mut s = Scene {
+        commands: &mut commands,
+        meshes: &mut meshes,
+    };
+    s.sphere(Vec3::new(2.6, 1.02, z0 + T + 0.25), 0.1, &lamp);
+    // Fruit bowl on the table.
+    s.sphere(Vec3::new(tx, 0.89, tz), 0.12, &m.rust);
+
+    // ---- Terrace: pergola, table, rocks, material spheres ----
+    let (px0, px1, pz0, pz1) = (-8.0, -3.6, 1.0, 5.4);
+    for (x, z) in [(px0, pz0), (px1, pz0), (px0, pz1), (px1, pz1)] {
+        s.block(Vec3::new(x - 0.1, 0.0, z - 0.1), Vec3::new(x + 0.1, 2.7, z + 0.1), &m.dark_wood, 1.0);
+    }
+    for z in [pz0, pz1] {
+        s.block(Vec3::new(px0 - 0.4, 2.7, z - 0.1), Vec3::new(px1 + 0.4, 2.9, z + 0.1), &m.dark_wood, 1.0);
+    }
+    let mut x = px0 - 0.3;
+    while x < px1 + 0.35 {
+        s.block(Vec3::new(x - 0.04, 2.9, pz0 - 0.4), Vec3::new(x + 0.04, 2.98, pz1 + 0.4), &m.dark_wood, 1.0);
+        x += 0.28;
+    }
+    // Outdoor table with the material spheres.
+    s.block(Vec3::new(2.4, 0.72, 1.6), Vec3::new(4.8, 0.78, 3.4), &m.wood, 1.0);
+    s.block(Vec3::new(2.5, 0.0, 1.7), Vec3::new(2.6, 0.72, 1.8), &m.dark_wood, 1.0);
+    s.block(Vec3::new(4.6, 0.0, 1.7), Vec3::new(4.7, 0.72, 1.8), &m.dark_wood, 1.0);
+    s.block(Vec3::new(2.5, 0.0, 3.2), Vec3::new(2.6, 0.72, 3.3), &m.dark_wood, 1.0);
+    s.block(Vec3::new(4.6, 0.0, 3.2), Vec3::new(4.7, 0.72, 3.3), &m.dark_wood, 1.0);
+    let metal = |materials: &mut Assets<StandardMaterial>, c: Color, r: f32, mtl: f32| {
+        materials.add(StandardMaterial {
+            base_color: c,
+            metallic: mtl,
+            perceptual_roughness: r,
+            ..default()
+        })
+    };
+    let chrome = metal(&mut materials, Color::srgb(0.95, 0.95, 0.96), 0.04, 1.0);
+    let gold = metal(&mut materials, Color::srgb(1.0, 0.78, 0.34), 0.22, 1.0);
+    let copper = metal(&mut materials, Color::srgb(0.95, 0.52, 0.38), 0.38, 1.0);
+    let ceramic = metal(&mut materials, Color::srgb(0.75, 0.08, 0.06), 0.08, 0.0);
+    let matte = metal(&mut materials, Color::srgb(0.75, 0.75, 0.72), 0.9, 0.0);
+    let mut s = Scene {
+        commands: &mut commands,
+        meshes: &mut meshes,
+    };
+    let row = [&chrome, &gold, &copper, &ceramic, &matte, &m.rock];
+    for (i, mat) in row.iter().enumerate() {
+        let fx = 2.75 + i as f32 * 0.4;
+        s.sphere(Vec3::new(fx, 0.78 + 0.16, 2.5), 0.16, mat);
+    }
+    s.sphere(Vec3::new(3.6, 0.78 + 0.12, 3.0), 0.12, &m.rust);
+
+    // Rocks along the path (flattened spheres).
+    for (i, (rx, rz, r)) in [
+        (-2.8, 7.5, 0.55),
+        (1.3, 9.0, 0.4),
+        (-3.3, 12.0, 0.7),
+        (2.0, 14.5, 0.5),
+        (6.5, 8.0, 0.45),
+        (7.4, 3.2, 0.38),
+        (-11.0, 3.0, 0.8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mesh = finish(Sphere::new(1.0).mesh().uv(48, 24));
+        s.put(
+            mesh,
+            &m.rock,
+            Transform::from_translation(Vec3::new(rx, r * 0.3, rz))
+                .with_rotation(Quat::from_rotation_y(i as f32 * 1.3))
+                .with_scale(Vec3::new(r * 1.3, r * 0.75, r)),
+        );
+    }
+    // A low dry-stone wall at the yard edge.
+    s.block(Vec3::new(-14.0, 0.0, -0.2), Vec3::new(-8.8, 0.9, 0.2), &m.rock, 1.4);
+    s.block(Vec3::new(8.8, 0.0, 0.0), Vec3::new(15.0, 0.8, 0.4), &m.rock, 1.4);
+}
+
+fn setup_camera(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut mediums: ResMut<Assets<ScatteringMedium>>,
+    args: Res<Args>,
+) {
+    let medium = mediums.add(ScatteringMedium::earth(256, 256));
+    commands.spawn(Atmosphere::earth(medium));
+
+    let offscreen = args.bench || args.shoot.is_some();
+    let first = &VIEWS[args.views.first().copied().unwrap_or(0)];
+
+    let mut cam = commands.spawn((
+        Camera3d::default(),
+        Camera {
+            clear_color: ClearColorConfig::Custom(Color::BLACK),
+            ..default()
+        },
+        Projection::Perspective(PerspectiveProjection {
+            fov: first.fov_deg.to_radians(),
+            near: 0.05,
+            ..default()
+        }),
+        Transform::from_translation(first.eye).looking_at(first.target, Vec3::Y),
+        Exposure { ev100: first.ev100 },
+        Tonemapping::AgX,
+        Bloom {
+            intensity: 0.06,
+            ..Bloom::NATURAL
+        },
+        // Solari: these three are required.
+        SolariLighting::default(),
+        CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
+        Msaa::Off,
+        TemporalAntiAliasing::default(),
+        // Sky: atmosphere drives both the visible sky and the ambient light Solari samples.
+        AtmosphereSettings::default(),
+        AtmosphereEnvironmentMapLight::default(),
+        VolumetricFog {
+            ambient_intensity: 0.0,
+            step_count: 64,
+            jitter: 0.5,
+            ..default()
+        },
+    ));
+
+    if offscreen {
+        let mut img = Image::new_target_texture(
+            args.size.x,
+            args.size.y,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        );
+        img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        let handle = images.add(img);
+        cam.insert(RenderTarget::Image(handle.clone().into()));
+        cam.commands().insert_resource(Target(handle));
+    } else {
+        cam.insert(FreeCamera::default());
+    }
+}
+
+#[derive(Resource)]
+struct Target(Handle<Image>);
+
+// ---------------------------------------------------------------------------------------------
+// Driving: shoot and bench
+// ---------------------------------------------------------------------------------------------
+
+fn apply_view(
+    v: &ViewDef,
+    cam: &mut (Mut<Transform>, Mut<Exposure>, Mut<Projection>),
+) {
+    *cam.0 = Transform::from_translation(v.eye).looking_at(v.target, Vec3::Y);
+    cam.1.ev100 = v.ev100;
+    if let Projection::Perspective(p) = &mut *cam.2 {
+        p.fov = v.fov_deg.to_radians();
+    }
+}
+
+#[derive(Default)]
+struct DriveState {
+    idx: usize,
+    frame: u32,
+    waiting_shot: bool,
+    times_ms: Vec<f64>,
+    per_view: Vec<(String, f64)>,
+    view_acc: Vec<f64>,
+    started: bool,
+}
+
+fn drive_views(
+    mut st: Local<DriveState>,
+    args: Res<Args>,
+    target: Option<Res<Target>>,
+    shot_done: Option<Res<ShotDone>>,
+    time: Res<Time<Real>>,
+    diagnostics: Res<DiagnosticsStore>,
+    cam: Single<(&mut Transform, &mut Exposure, &mut Projection), With<Camera3d>>,
+    mut commands: Commands,
+) {
+    let Some(target) = target else { return };
+    let mut cam = cam.into_inner();
+    let mut cam = (cam.0, cam.1, cam.2);
+    if !st.started {
+        st.started = true;
+        apply_view(&VIEWS[args.views[0]], &mut cam);
+    }
+    if st.waiting_shot {
+        if shot_done.is_none() {
+            return;
+        }
+        commands.remove_resource::<ShotDone>();
+        st.waiting_shot = false;
+        st.frame = 0;
+        st.idx += 1;
+        if st.idx >= args.views.len() {
+            commands.write_message(AppExit::Success);
+            return;
+        }
+        apply_view(&VIEWS[args.views[st.idx]], &mut cam);
+        return;
+    }
+    let warm = if st.idx == 0 { args.first_warmup } else { args.warmup };
+    st.frame += 1;
+
+    if args.bench {
+        if st.frame > warm {
+            st.view_acc.push(time.delta_secs_f64() * 1000.0);
+        }
+        if st.frame >= warm + args.measure {
+            let avg = st.view_acc.iter().sum::<f64>() / st.view_acc.len().max(1) as f64;
+            let name = VIEWS[args.views[st.idx]].name.to_string();
+            println!("view {name}: {avg:.2} ms");
+            let acc = std::mem::take(&mut st.view_acc);
+            st.times_ms.extend(acc);
+            st.per_view.push((name, avg));
+            st.frame = 0;
+            st.idx += 1;
+            if st.idx >= args.views.len() {
+                let avg = st.times_ms.iter().sum::<f64>() / st.times_ms.len() as f64;
+                println!("frame time average: {avg:.2} ms");
+                for p in [
+                    "render/gpu_frame/elapsed_gpu",
+                    "render/solari_lighting/presample_light_tiles/elapsed_gpu",
+                    "render/solari_lighting/world_cache/elapsed_gpu",
+                    "render/solari_lighting/lighting/elapsed_gpu",
+                ] {
+                    if let Some(v) = diagnostics
+                        .get(&DiagnosticPath::new(p))
+                        .and_then(|d| d.smoothed())
+                    {
+                        println!("gpu {p}: {v:.2} ms");
+                    }
+                }
+                commands.write_message(AppExit::Success);
+                return;
+            }
+            apply_view(&VIEWS[args.views[st.idx]], &mut cam);
+        }
+    } else if let Some(dir) = &args.shoot {
+        if st.frame == warm {
+            std::fs::create_dir_all(dir).ok();
+            let path = dir.join(format!("{}.png", VIEWS[args.views[st.idx]].name));
+            st.waiting_shot = true;
+            commands
+                .spawn(Screenshot::image(target.0.clone()))
+                .observe(save_to_disk(path))
+                .observe(|_: On<ScreenshotCaptured>, mut commands: Commands| {
+                    commands.insert_resource(ShotDone);
+                });
+        }
+    }
+}
+
+#[derive(Resource)]
+struct ShotDone;
+
+fn jump_to_view(
+    keys: Res<ButtonInput<KeyCode>>,
+    cam: Single<(&mut Transform, &mut Exposure, &mut Projection), With<Camera3d>>,
+) {
+    let mut cam = cam.into_inner();
+    let mut cam = (cam.0, cam.1, cam.2);
+    let codes = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+    ];
+    for (i, k) in codes.iter().enumerate() {
+        if keys.just_pressed(*k) {
+            apply_view(&VIEWS[i], &mut cam);
+        }
+    }
+}
