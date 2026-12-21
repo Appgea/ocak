@@ -22,6 +22,9 @@ struct Settings {
     soft: bool,
     contact: bool,
     no_blend: bool,
+    depth_bias: Option<f32>,
+    normal_bias: Option<f32>,
+    soft_size: Option<f32>,
 }
 
 fn main() {
@@ -49,6 +52,12 @@ fn main() {
             "--pcss" => settings.soft = true,
             "--contact" => settings.contact = true,
             "--no-blend" => settings.no_blend = true,
+            "--depth-bias" => settings.depth_bias = Some(value(&mut args, &arg)),
+            "--normal-bias" => settings.normal_bias = Some(value(&mut args, &arg)),
+            "--soft-size" => {
+                settings.soft_size = Some(value(&mut args, &arg));
+                settings.soft = true;
+            }
             _ => panic!("unknown argument {arg}"),
         }
     }
@@ -193,6 +202,19 @@ fn main() {
     }
 }
 
+fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> f32 {
+    let n: f32 = args
+        .next()
+        .expect("expected a number")
+        .parse()
+        .expect("invalid number");
+    assert!(
+        n.is_finite() && n >= 0.0,
+        "{flag} requires a finite nonnegative number"
+    );
+    n
+}
+
 fn frame(app: &mut App) {
     app.update();
     app.world()
@@ -220,6 +242,15 @@ fn scene(
     settings: Res<Settings>,
 ) {
     let (mut sun, mut cascade) = bevy::daylight::sun();
+    if let Some(bias) = settings.depth_bias {
+        sun.shadow_depth_bias = bias;
+    }
+    if let Some(bias) = settings.normal_bias {
+        sun.shadow_normal_bias = bias;
+    }
+    if let Some(size) = settings.soft_size {
+        sun.soft_shadow_size = Some(size);
+    }
     if !settings.soft {
         sun.soft_shadow_size = None;
     }

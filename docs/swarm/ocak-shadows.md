@@ -31,6 +31,8 @@ commands.spawn((
 commands.spawn((Camera3d::default(), bevy::daylight::camera_shadows()));
 ```
 
+The preset sets a 20,000 lux sun, four cascades from a first split at 16 m to a final split at 2,100 m, and a 20% blend band. Its PCSS size is 10. Its screen-space contact ray is 20 cm long with 5 cm assumed thickness and 12 steps. The camera component enables the required depth prepass. To diagnose acne or separated feet on a suspect surface, change one setting at a time with `--depth-bias N` or `--normal-bias N`. To vary the penumbra, use `--soft-size N`.
+
 The yard looks over the fence at the house. The shift view translates both eye and target 2.5 cm to the right. The valley looks along the distant rows of buildings. Each view warms up for 40 frames and measures 60. The GPU frame time spans the first and last recorded GPU timestamp. The allocator reading counts live allocations reported by wgpu. Driver overhead and allocations outside that allocator are excluded.
 
 The Rust preset and benchmark type-check with PCSS enabled. An isolated build of the actual cascade function and its regression passed. The native run has no verified measurements or crops yet. Its first link terminated and its retry is queued behind the shared build memory limit. The pictures and timings below come from the separate OpenGL renderer. Native cascade seams, shimmer, acne, foot separation and contact hardening still need a matched capture before judging the preset.
@@ -47,6 +49,7 @@ python ocak/shadow_pages.py --dense-reference --shoot target/dense-A
 python ocak/shadow_pages.py --shoot target/virtual-B
 python ocak/shadow_pages.py --shoot target/virtual-B2
 python ocak/shadow_pages.py --dense-reference --shoot target/dense-A2
+& $bench --vsm-probe --shoot target/virtual-ocak-mesh
 ```
 
 At 1920 × 1080 the dense reference redrew five 2k maps in 0.137 GPU ms. The virtual map redrew zero pages in a stationary yard. In the initial version, warm page marking took 1.25–1.35 GPU ms, its raster pass 0.001 ms and its resolve 0.040 ms. The dense resolve took 0.019 ms. These are medians over 12 warm frames in each of the two runs. OpenGL timer queries cover each pass independently. They exclude the CPU page allocator and its synchronous readback.
