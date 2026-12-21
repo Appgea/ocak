@@ -44,7 +44,10 @@ use bevy::{
         dof::DepthOfFieldMode,
     },
     prelude::*,
-    render::view::screenshot::{save_to_disk, Screenshot},
+    render::{
+        render_resource::{TextureFormat, TextureUsages},
+        view::screenshot::{save_to_disk, Screenshot},
+    },
     time::TimeUpdateStrategy,
     window::ExitCondition,
 };
@@ -79,10 +82,10 @@ impl Args {
 const FRAME_DT: f32 = 1.0 / 60.0;
 
 /// Where the hero is, 6 m in front of the start of the camera.
-const HERO_POS: Vec3 = Vec3::new(0.7, 0.0, 3.0);
+const HERO_POS: Vec3 = Vec3::new(0.7, 1.0, 3.0);
 /// The far sculpture, about 19 m from the camera.
-const FAR_POS: Vec3 = Vec3::new(-1.6, 0.0, -10.0);
-const CAMERA_START: Vec3 = Vec3::new(0.0, 1.45, 9.0);
+const FAR_POS: Vec3 = Vec3::new(-1.6, 1.5, -10.0);
+const CAMERA_START: Vec3 = Vec3::new(0.0, 1.45, 13.0);
 
 #[derive(Component)]
 struct Hero;
@@ -174,7 +177,7 @@ fn base_camera() -> OcakCineCamera {
 }
 
 fn reset_pose(tf: &mut Transform) {
-    *tf = Transform::from_translation(CAMERA_START).looking_at(Vec3::new(0.7, 0.85, 3.0), Vec3::Y);
+    *tf = Transform::from_translation(CAMERA_START).looking_at(Vec3::new(0.7, 0.8, 3.0), Vec3::Y);
 }
 
 fn view_f14(frame: u32, cam: &mut OcakCineCamera, tf: &mut Transform, scene: &SceneRefs) {
@@ -360,6 +363,8 @@ fn main() {
     );
 
     if headless {
+        // Without a window the default reactive loop would stall. Run flat out.
+        app.insert_resource(bevy::winit::WinitSettings::continuous());
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(FRAME_DT)));
     }
     app.insert_resource(ViewList(views));
@@ -396,9 +401,9 @@ fn setup(
         ..default()
     });
     let gold = materials.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 0.77, 0.34),
-        metallic: 1.0,
-        perceptual_roughness: 0.18,
+        base_color: Color::srgb(0.95, 0.62, 0.18),
+        metallic: 0.0,
+        perceptual_roughness: 0.22,
         ..default()
     });
     let red = materials.add(StandardMaterial {
@@ -415,17 +420,17 @@ fn setup(
                 (
                     Mesh3d(meshes.add(Cylinder::new(0.45, 0.7))),
                     MeshMaterial3d(stone.clone()),
-                    Transform::from_xyz(0.0, 0.35, 0.0),
+                    Transform::from_xyz(0.0, -0.65, 0.0),
                 ),
                 (
                     Mesh3d(meshes.add(Sphere::new(0.38))),
                     MeshMaterial3d(gold.clone()),
-                    Transform::from_xyz(0.0, 1.08, 0.0),
+                    Transform::from_xyz(0.0, 0.08, 0.0),
                 ),
                 (
                     Mesh3d(meshes.add(Torus::new(0.46, 0.5))),
                     MeshMaterial3d(red.clone()),
-                    Transform::from_xyz(0.0, 0.72, 0.0),
+                    Transform::from_xyz(0.0, -0.28, 0.0),
                 ),
             ],
         ))
@@ -446,12 +451,12 @@ fn setup(
                 (
                     Mesh3d(meshes.add(Cuboid::new(1.3, 2.4, 1.3))),
                     MeshMaterial3d(teal.clone()),
-                    Transform::from_xyz(0.0, 1.2, 0.0).with_rotation(Quat::from_rotation_y(0.5)),
+                    Transform::from_xyz(0.0, -0.3, 0.0).with_rotation(Quat::from_rotation_y(0.5)),
                 ),
                 (
                     Mesh3d(meshes.add(Sphere::new(0.6))),
                     MeshMaterial3d(gold.clone()),
-                    Transform::from_xyz(0.0, 2.9, 0.0),
+                    Transform::from_xyz(0.0, 1.4, 0.0),
                 ),
             ],
         ))
@@ -529,7 +534,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: 10_000.0,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             color: Color::srgb(1.0, 0.93, 0.82),
             ..default()
         },

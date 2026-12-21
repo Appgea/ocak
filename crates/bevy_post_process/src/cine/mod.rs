@@ -607,7 +607,7 @@ fn apply_cine_camera(
         vignette.radius = 1.05;
         vignette.smoothness = 2.5;
         vignette.color = Color::BLACK;
-        aberration.intensity = cine.lens.chromatic_aberration * 0.012 * (0.35 + 0.65 * open);
+        aberration.intensity = cine.lens.chromatic_aberration * 0.006 * (0.35 + 0.65 * open);
 
         // Film grain follows the ISO and moves every frame.
         grain.intensity = cine.lens.grain * grain_stops_for_iso(cine.iso);
