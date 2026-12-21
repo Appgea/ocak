@@ -36,3 +36,7 @@ The release build of the stock meshlet example opened its window on Vulkan with 
 The stock release executable linked. The custom baker and showcase did not complete their release build on this PC. Both the Microsoft linker and a subsequent LLVM retry stopped with exit code 0xffffffff. The cause was not established. The scan has no verified native meshlet bake yet. No showcase image, per-pass GPU time, VRAM figure, close-up quality difference or 60 fps result was obtained. Solari and the showcase daylight settings remain untested.
 
 The next step is to finish the baker and showcase release build when the PC is available, then run the Vulkan comparison above. Inspect both views before interpreting the timings. DX12 meshlets also need a supported atomic visibility-buffer path.
+
+The repeated Vulkan run rendered both rows of bunnies, including cluster colors and directional shadows, at 1280 by 720. The picture below is reduced to 960 by 540. It shows the stock example only.
+
+![Stock meshlet example on Vulkan](shots/ocak-meshlets/stock-vulkan.png)
