@@ -30,3 +30,9 @@ To collect two timed runs of each renderer in A B B A order, install Pillow and 
 ## Stock example on the RTX 4080
 
 The release build of the stock meshlet example opened its window on Vulkan with NVIDIA driver 610.88. The DX12 build selected the same card with the Windows SDK DXC compiler. Initialization failed at binding 7 of the meshlet raster layout. wgpu reported "Atomic access to storage textures with format R64Uint is not supported." This was an actual device run on each backend. The Vulkan window launch alone does not establish image quality or speed.
+
+## Unfinished
+
+The stock release executable linked. The custom baker and showcase did not complete their release build on this PC. Both the Microsoft linker and a subsequent LLVM retry stopped with exit code 0xffffffff. The cause was not established. The scan has no verified native meshlet bake yet. No showcase image, per-pass GPU time, VRAM figure, close-up quality difference or 60 fps result was obtained. Solari and the showcase daylight settings remain untested.
+
+The next step is to finish the baker and showcase release build when the PC is available, then run the Vulkan comparison above. Inspect both views before interpreting the timings. DX12 meshlets also need a supported atomic visibility-buffer path.
