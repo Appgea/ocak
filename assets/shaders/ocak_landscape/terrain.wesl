@@ -305,7 +305,8 @@ fn fragment(
         let cr = crowns(wp.xz, dens, normalize(sun.xz + vec2<f32>(0.0001)));
         let leaf = mix(vec3<f32>(0.035, 0.075, 0.022), vec3<f32>(0.075, 0.13, 0.03), cr.z);
         let crown_col = leaf * (0.55 + 0.9 * cr.y);
-        let under = albedo * 0.35;
+        // Shade under the trees only where there are trees.
+        let under = albedo * mix(1.0, 0.35, smoothstep(0.05, 0.4, dens));
         // Averaged canopy: cover is the density, tinted a little by the forest's moisture.
         let mean_leaf = mix(vec3<f32>(0.05, 0.085, 0.03), vec3<f32>(0.035, 0.07, 0.03), moist) * (0.75 + 0.5 * vnoise(wp.xz * 0.004));
         let flat_cover = clamp(smoothstep(0.05, 0.6, dens), 0.0, 0.92);

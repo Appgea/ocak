@@ -183,7 +183,7 @@ fn tune(name: &str, default: f32) -> f32 {
 /// Ridged multifractal in [0, 1]: crests where the noise crosses zero, and each octave is weighted
 /// by the one before, so fine detail lives on the ridges and the lower slopes stay calm. The
 /// crest is rounded afterwards (power above one on the sum), which gives broad shoulders, not spires.
-fn ridged_mf(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
+fn ridged_mf(mut p: Vec2, octaves: f32, seed: u32) -> f32 {
     let mut amp = 1.0;
     let mut sum = 0.0;
     let mut norm = 0.0;
@@ -191,12 +191,15 @@ fn ridged_mf(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
     // Each octave is 2 times finer; with decay 0.5 every octave would add the same slope, which
     // is noise. A smaller decay makes the fine octaves quieter, so the big forms stay big.
     let decay = tune("decay", 0.36);
-    for i in 0..octaves {
+    // `octaves` is fractional: the last octave fades in, so rows of the far ring that keep a
+    // different number of octaves do not leave a step between them.
+    for i in 0..octaves.ceil() as u32 {
+        let fade = (octaves - i as f32).clamp(0.0, 1.0);
         let n = noised(p, seed.wrapping_add(i * 1319)).x;
         let r = 1.0 - n.abs();
         let r = r * r * (3.0 - 2.0 * r);
-        sum += r * amp * weight;
-        norm += amp;
+        sum += r * amp * weight * fade;
+        norm += amp * fade;
         weight = (r * 1.8 - 0.35).clamp(0.12, 1.0);
         amp *= decay;
         p = Vec2::new(1.7 * p.x - 1.1 * p.y, 1.1 * p.x + 1.7 * p.y);
@@ -211,15 +214,15 @@ const VALLEY: Vec2 = Vec2::new(-40.0, 40.0);
 
 /// Number of mountain octaves whose wavelength is at least `min_wave` metres. Each octave is
 /// about 2.02 times finer than the one before.
-fn octaves_for(min_wave: f32) -> u32 {
-    (((MOUNTAIN_WAVE / min_wave).ln() / 2.02f32.ln()).floor() as i32 + 1).clamp(2, 11) as u32
+fn octaves_for(min_wave: f32) -> f32 {
+    ((MOUNTAIN_WAVE / min_wave).ln() / 2.02f32.ln() + 1.0).clamp(2.0, 11.0)
 }
 
 /// Land before erosion and before the lake: a meadow valley, walls that climb to 0.5 to 1 km
 /// inside the world, and ranges of 1.5 to 2.4 km further out. Returns the height and the hills
 /// value, which the lake bed reuses. `octaves` is how many mountain octaves to keep: coarse grids
 /// pass fewer, so they do not alias.
-fn mountain_base(p: Vec2, seed: u32, octaves: u32) -> (f32, f32) {
+fn mountain_base(p: Vec2, seed: u32, octaves: f32) -> (f32, f32) {
     // Two warps: a slow one bends whole ranges, a faster one makes the ridge lines meander.
     let w1 = Vec2::new(
         noised(p * 0.00019, seed ^ 0x51).x,
@@ -931,7 +934,7 @@ impl Heightfield {
         let reg_world = |col: usize, row: usize| Vec2::new(col as f32 * REG_CELL - REG_HALF, row as f32 * REG_CELL - REG_HALF);
         let reg_oct = octaves_for(4.0 * REG_CELL);
         let reg_base = par_grid(|c, r| mountain_base(reg_world(c, r), seed, reg_oct).0);
-        println!("regional base: {:.0} ms ({reg_oct} octaves)", ms(&started));
+        println!("regional base: {:.0} ms ({reg_oct:.1} octaves)", ms(&started));
         let mut reg_h = reg_base.clone();
         let mut reg_flow = None;
         if !skip {
@@ -1620,27 +1623,24 @@ fn build_chunk_mesh(hf: &Heightfield, cx: usize, cz: usize, lod: usize) -> Mesh 
 
 /// Height of the land beyond the world edge: it starts at the edge height and turns into big,
 /// smooth mountain ranges that fade toward the horizon.
-fn far_height(p: Vec2, seed: u32, hf: &Heightfield, octaves: u32) -> f32 {
+fn far_height(p: Vec2, seed: u32, hf: &Heightfield, octaves: f32) -> f32 {
     let d = (p.x.abs().max(p.y.abs()) - HALF).max(0.0);
     let inside = Vec2::new(p.x.clamp(-HALF, HALF), p.y.clamp(-HALF, HALF));
     // The same land as inside, with the regional erosion added, and fewer octaves far away.
     let land = |q: Vec2| mountain_base(q, seed, octaves).0 + sample_cubic(&hf.reg_delta, q, REG_HALF);
     let far = land(p);
     // The edge height, blurred over a wide window so the carried offset has no fine streaks.
-    let mut edge_h = 0.0;
-    let mut edge_plain = 0.0;
-    for iz in -1..=1 {
-        for ix in -1..=1 {
-            let q = (inside + Vec2::new(ix as f32, iz as f32) * 70.0).clamp(Vec2::splat(-HALF), Vec2::splat(HALF));
-            edge_h += hf.sample(q) / 9.0;
-            edge_plain += land(q) / 9.0;
-        }
-    }
+    // Exact at the edge (a blur here leaves a step on steep slopes, and a crack shows through it).
+    let edge_h = hf.sample(inside);
+    let edge_plain = land(inside);
     // Carry the difference between the real edge and the plain noise outward, fading.
     let offset = edge_h - edge_plain;
     // The last stretch sinks a little, so the ring has no wall at its rim; haze hides the rest.
     let rim = smooth(0.6 * REG_HALF, REG_HALF, p.x.abs().max(p.y.abs()));
-    (far + offset * (1.0 - smooth(0.0, 350.0, d))) * (1.0 - 0.55 * rim)
+    // The ring starts a few metres under the world's edge, so a coarse level of detail on the
+    // chunks (which can sit above or below the exact height) never opens a crack between them.
+    let tuck = 7.0 * (1.0 - smooth(0.0, 160.0, d));
+    (far + offset * (1.0 - smooth(0.0, 350.0, d))) * (1.0 - 0.55 * rim) - tuck
 }
 
 /// A ring of land around the world: square rings that grow geometrically, so detail is dense
@@ -1668,7 +1668,7 @@ fn build_far_ring(hf: &Heightfield, seed: u32) -> Mesh {
         // Keep only the octaves this ring's vertex spacing can show.
         let s = HALF * ratio.powi(k as i32);
         let spacing = (s * (ratio - 1.0)).max(2.0 * s / PER_SIDE as f32);
-        let octaves = octaves_for(spacing * 3.5).max(octaves_for(3000.0));
+        let octaves = octaves_for(spacing * 3.5);
         for t in 0..n {
             let p = ring_pos(k, t);
             grid[k * n + t] = m.vertex(Vec3::new(p.x, far_height(p, seed, hf, octaves), p.y), Vec4::ONE);
@@ -1692,7 +1692,7 @@ fn build_far_ring(hf: &Heightfield, seed: u32) -> Mesh {
         let y = m.pos[grid[t] as usize][1];
         let nor = m.nor[grid[t] as usize];
         top.push(m.vertex(Vec3::new(p.x, y, p.y), Vec4::ONE));
-        low.push(m.vertex(Vec3::new(p.x, y - 40.0, p.y), Vec4::ONE));
+        low.push(m.vertex(Vec3::new(p.x, y - 150.0, p.y), Vec4::ONE));
         m.nor[top[t] as usize] = nor;
         m.nor[low[t] as usize] = nor;
     }
@@ -2040,8 +2040,8 @@ const VIEWS: &[View] = &[
     },
     View {
         name: "shore_grass",
-        eye: Vec3::new(-300.0, 1.8, 330.0),
-        target: Vec3::new(-120.0, 4.0, 60.0),
+        eye: Vec3::new(-480.0, 1.8, 60.0),
+        target: Vec3::new(0.0, 40.0, 60.0),
         sun: Vec2::new(24.0, 140.0),
         ev100: 13.0,
     },
@@ -2075,10 +2075,10 @@ const VIEWS: &[View] = &[
     },
     // New in terrain3: the ranges, seen the way a photographer sees them.
     View {
-        name: "range_north",
-        eye: Vec3::new(-250.0, 14.0, 640.0),
-        target: Vec3::new(-100.0, 700.0, -3000.0),
-        sun: Vec2::new(32.0, 100.0),
+        name: "valley_east",
+        eye: Vec3::new(-300.0, 2.0, 60.0),
+        target: Vec3::new(600.0, 150.0, 60.0),
+        sun: Vec2::new(30.0, 100.0),
         ev100: 13.6,
     },
     View {
@@ -2121,7 +2121,7 @@ fn erosion_lab(dir: &str) {
     println!("lab: generated in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
     // Height profile of the far ring, going outward from the east edge, at z = 0.
     let profile: Vec<String> = (0..40)
-        .map(|k| format!("{:.0}", far_height(Vec2::new(HALF + k as f32 * 40.0, 0.0), seed, &hf, 8)))
+        .map(|k| format!("{:.0}", far_height(Vec2::new(HALF + k as f32 * 40.0, 0.0), seed, &hf, 8.0)))
         .collect();
     println!("ring profile east (every 40 m): {}", profile.join(" "));
     std::fs::create_dir_all(dir).ok();
