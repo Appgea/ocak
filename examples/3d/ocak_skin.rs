@@ -28,7 +28,7 @@ use bevy::{
     light::TransmittedShadowReceiver,
     mesh::VertexAttributeValues,
     pbr::{SkinExtension, SkinMaterial, SubsurfaceScattering},
-    post_process::tonemapping::Tonemapping,
+    core_pipeline::tonemapping::Tonemapping,
     prelude::*,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
@@ -92,7 +92,7 @@ fn views() -> Vec<View> {
             camera: (62.0, 6.0, 0.62),
             look_x: 0.0,
             key: (-30.0, 30.0, 1200.0, warm),
-            rim: (128.0, 12.0, 26000.0, white),
+            rim: (128.0, 12.0, 11000.0, white),
             ambient: 40.0,
             single: false,
         },
@@ -328,8 +328,13 @@ fn load_assets(mut commands: Commands, asset_server: Res<AssetServer>) {
         ),
         color: asset_server.load(format!("{HEAD_DIR}/Map-COL.jpg")),
         normal: asset_server
-            .load_with_settings(format!("{HEAD_DIR}/Infinite-Level_02_Tangent_SmoothUV.jpg"), linear),
-        specular: asset_server.load_with_settings(format!("{HEAD_DIR}/Map-SPEC.jpg"), linear),
+            .load_builder()
+            .with_settings(linear)
+            .load(format!("{HEAD_DIR}/Infinite-Level_02_Tangent_SmoothUV.jpg")),
+        specular: asset_server
+            .load_builder()
+            .with_settings(linear)
+            .load(format!("{HEAD_DIR}/Map-SPEC.jpg")),
     });
 }
 
@@ -354,8 +359,16 @@ fn spawn_scene(
 
     // The scan has no tangents and no thickness. Make both.
     {
-        let mesh = meshes.get_mut(&assets.mesh).unwrap();
-        let thickness = bake_thickness(mesh);
+        let mut mesh = meshes.get_mut(&assets.mesh).unwrap();
+        // The scan's UVs are in the OBJ convention (V up). glTF and Bevy want V down.
+        if let Some(VertexAttributeValues::Float32x2(uvs)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+        {
+            for uv in uvs.iter_mut() {
+                uv[1] = 1.0 - uv[1];
+            }
+        }
+        let thickness = bake_thickness(&mesh);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, VertexAttributeValues::Float32x2(thickness));
         mesh.generate_tangents().expect("the scan has UVs and normals");
     }

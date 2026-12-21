@@ -70,7 +70,7 @@ use bevy_image::ToExtents;
 use crate::MaterialPlugin;
 
 pub use kernel::KERNEL_TAPS;
-pub use skin_material::{SkinExtension, SkinMaterial};
+pub use skin_material::{skin_base_material, SkinExtension, SkinMaterial};
 
 /// Adds screen-space subsurface scattering. [`PbrPlugin`](crate::PbrPlugin) adds it for you.
 pub struct SubsurfaceScatteringPlugin;
@@ -139,9 +139,9 @@ pub struct SubsurfaceScattering {
 impl Default for SubsurfaceScattering {
     fn default() -> Self {
         Self {
-            scatter_distance: Vec3::new(0.0040, 0.0013, 0.0007),
-            strength: 1.0,
-            range: 6.0,
+            scatter_distance: Vec3::new(0.0011, 0.0004, 0.0002),
+            strength: 0.85,
+            range: 10.0,
             jitter: 0.35,
             depth_slope: 2.0,
             depth_bias: 0.003,
@@ -246,7 +246,7 @@ fn init_subsurface_scattering_pipeline(
             shader_defs: vec!["PASS_VERTICAL".into()],
             entry_point: Some("vertical".into()),
             targets: vec![Some(ColorTargetState {
-                format: ViewTarget::TEXTURE_FORMAT_HDR,
+                format: TextureFormat::Rgba16Float,
                 blend: None,
                 write_mask: ColorWrites::ALL,
             })],
