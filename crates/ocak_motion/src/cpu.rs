@@ -6,6 +6,12 @@ mod actor;
 mod bench;
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--motion") {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/ocak_motion/locomotion.bin");
+        let bytes = std::fs::read(path).expect("Run python ocak/bake_locomotion.py");
+        bench::cpu_bench(&actor::Library::locomotion(&bytes));
+        return;
+    }
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/ocak_motion/walk.bin");
     let bytes = std::fs::read(path).expect("Run python ocak/bake_motion.py");
     bench::cpu_bench(&actor::Library::load(&bytes));

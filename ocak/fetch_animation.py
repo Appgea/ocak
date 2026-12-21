@@ -5,9 +5,9 @@ from pathlib import Path
 import struct
 from urllib.request import urlopen
 
-DEST = Path(__file__).resolve().parents[1] / "assets/ocak_motion/UAL1_Standard_RM.glb"
-URL = "https://github.com/WaviestSun/atelier-packs/releases/download/characters-1/" + DEST.name
-SHA256 = "be684571ed655a1b892c2c07e6e2aeca053b606c442d34004adaf1d944090d01"
+DEST = Path(__file__).resolve().parents[1] / "assets/ocak_motion/UAL1_RM.glb"
+URL = "https://raw.githubusercontent.com/tilakpatell/tilakverse-assets/85064399bbdacc0e8cc50807179490314bc4ff1c/quaternius/universal-animation-library/Unreal-Godot/" + DEST.name
+SHA256 = "9caacb49bc1bf22457d9152288f2e5c37ff52e6546706bdf7755102108c55a53"
 
 
 def fetch():

@@ -1,0 +1,116 @@
+#[allow(dead_code)]
+#[path = "actor.rs"]
+mod actor;
+
+use actor::{Actor, Library, PLAYER_BONES, PARENT, DT, predict};
+use bevy::prelude::*;
+use ocak_game::{prelude::*, controller::PivotTurn};
+
+#[derive(Resource)]
+pub(super) struct Motion {
+    toe_start: [Option<Vec3>;2],
+    pub samples: usize,
+    pub peak_cm: f32,
+    pub clips: [usize;14],
+    lib: Library,
+    actor: Actor,
+    bones: Vec<Entity>,
+    remainder: f32,
+    airborne: bool,
+    landing: usize,
+}
+
+pub fn install(app: &mut App) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/ocak_motion/locomotion.bin");
+    let lib = Library::locomotion(&std::fs::read(path).expect("Run python ocak/bake_locomotion.py"));
+    let actor = Actor::new(&lib, 0);
+    app.insert_resource(Motion { toe_start: [None;2], samples: 0, peak_cm: 0.0, clips: [0;14], lib, actor, bones: Vec::new(), remainder: 0.0, airborne: false, landing: 0 })
+        .add_plugins(bevy::realism::RealismPlugin::Raster)
+        .add_systems(Startup, spawn)
+        .add_systems(Update, animate.after(OcakGameSet::Gameplay));
+}
+
+fn spawn(mut commands: Commands, assets: Res<AssetServer>) {
+    commands.spawn(PlayerBundle {
+        transform: Transform::from_translation(super::SPAWN),
+        state: CharacterState::at(super::SPAWN),
+        ..default()
+    }).insert(PivotTurn::default()).with_child((
+        WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset("ocak_motion/locomotion.glb"))),
+        Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::PI)),
+    ));
+}
+
+fn animate(
+    mut motion: ResMut<Motion>,
+    names: Query<(Entity, &Name)>,
+    player: Query<(&CharacterState, &CharacterInput, &ControllerConfig, &Facing, &PivotTurn), With<PlayerControlled>>,
+    camera: Query<&OrbitCamera>,
+    world: Res<CollisionWorld>,
+    time: Res<Time>,
+    mut joints: Query<&mut Transform>,
+) {
+    let m = &mut *motion;
+    if m.bones.is_empty() {
+        let bones: Option<Vec<_>> = PLAYER_BONES.iter().map(|bone| names.iter()
+            .find(|(_, n)| n.as_str() == *bone).map(|(e, _)| e)).collect();
+        let Some(bones) = bones else { return };
+        m.bones = bones;
+    }
+    let Ok((state, input, cfg, facing, pivot)) = player.single() else { return };
+    let yaw = facing.yaw + std::f32::consts::PI;
+    let wish = input.wish * if input.sprint { cfg.sprint_speed } else { cfg.walk_speed };
+    let velocity = state.velocity.with_y(0.0);
+    let gaze = camera.single().map(|cam| Quat::from_rotation_y(cam.yaw - facing.yaw) * Vec3::Z).unwrap_or(Vec3::Z);
+    m.remainder += time.delta_secs().min(0.1);
+    while m.remainder + 1e-7 >= DT {
+        m.remainder -= DT;
+        let root = state.feet - velocity * m.remainder;
+        let future = predict(root, yaw, velocity, wish);
+        let starts = &m.lib.clip_starts;
+        let frame = m.actor.frame;
+        let forced = if !state.grounded {
+            m.landing = 0;
+            Some(if !m.airborne { starts[11] }
+                 else if frame + 1 < starts[12] && state.velocity.y > 0.0 { frame + 1 }
+                 else if (starts[12]..starts[13]-1).contains(&frame) { frame + 1 }
+                 else { starts[12] })
+        } else if m.airborne || m.landing > 0 {
+            m.landing += 1;
+            let f = starts[13] + m.landing - 1;
+            if m.landing >= 10 { m.landing = 0; }
+            Some(f)
+        } else if pivot.remaining.abs() > 0.001 {
+            let start = starts[if pivot.remaining > 0.0 { 6 } else { 7 }];
+            Some(if (start..start + 60).contains(&frame) { frame + 1 } else { start })
+        } else { None };
+        m.airborne = !state.grounded;
+        m.actor.drive(&m.lib, root, yaw, velocity, future, forced, DT, gaze,
+            |origin, _, max| state.grounded.then(|| world.floor_below(origin, max)).flatten()
+                .map(|(height, normal)| (origin.y-height, normal)));
+        let clip = starts.partition_point(|&start| start <= m.actor.frame) - 1;
+        m.clips[clip] += 1;
+        for (i, bone) in [4, 8].into_iter().enumerate() {
+            if state.grounded && m.actor.weights[i] >= 0.95 {
+                let toe = root + Quat::from_rotation_y(yaw) * m.actor.pose[bone].p;
+                let anchor = *m.toe_start[i].get_or_insert(toe);
+                m.peak_cm = m.peak_cm.max((toe-anchor).xz().length()*100.0);
+                m.samples += 1;
+            } else {
+                m.toe_start[i] = None;
+            }
+        }
+    }
+    for (i, &entity) in m.bones.iter().enumerate() {
+        let joint = m.actor.pose[i];
+        let mut t = joints.get_mut(entity).unwrap();
+        if i == 0 {
+            t.translation = joint.p;
+            t.rotation = joint.r;
+        } else {
+            let parent = m.actor.pose[PARENT[i]];
+            t.translation = parent.r.inverse() * (joint.p - parent.p);
+            t.rotation = parent.r.inverse() * joint.r;
+        }
+    }
+}

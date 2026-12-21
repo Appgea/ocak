@@ -116,6 +116,8 @@ pub struct Library {
     features: Vec<Feature>,
     next: Vec<usize>,
     pub db: Database,
+    pub clip_starts: Vec<usize>,
+    sole: f32,
     pub flat_feet: [Quat; 2],
 }
 
@@ -177,6 +179,8 @@ impl Library {
             features,
             next,
             db,
+            clip_starts: Vec::new(),
+            sole: 0.089,
             flat_feet,
         }
     }
@@ -200,6 +204,7 @@ pub struct Actor {
     pub weights: [f32; 2],
     anchors: [Vec3; 2],
     planted: [bool; 2],
+    plant_facing: [Quat; 2],
     released: [bool; 2],
     pelvis: f32,
     previous: Pose,
@@ -222,6 +227,7 @@ impl Actor {
             weights: [0.0; 2],
             anchors: [Vec3::ZERO; 2],
             planted: [false; 2],
+            plant_facing: [Quat::IDENTITY; 2],
             released: [false; 2],
             pelvis: 0.0,
             previous: current,
@@ -235,14 +241,24 @@ impl Actor {
 
     pub fn step(&mut self, lib: &Library, t: f32) {
         let (root, yaw) = path(t);
+        let future = HORIZONS.map(|h| path(t + h));
+        self.drive(lib, root + Vec3::Y * ground(root.z).0, yaw,
+            (path(t + DT).0 - root) / DT, future, None, DT,
+            Vec3::new((t * 1.1).sin(), 0.18, 1.0), course_ray);
+    }
+
+    pub fn drive(&mut self, lib: &Library, root: Vec3, yaw: f32, velocity: Vec3,
+        future: [(Vec3, f32); 3], forced: Option<usize>, dt: f32, gaze: Vec3,
+        ray: impl Fn(Vec3, Vec3, f32) -> Option<(f32, Vec3)>) {
         let facing = Quat::from_rotation_y(yaw);
-        self.root = root + Vec3::Y * ground(root.z).0;
+        self.root = root;
         self.yaw = yaw;
         let mut next = lib.next[self.frame];
-        if self.tick.is_multiple_of(6) {
+        let boundary = lib.clip_starts.partition_point(|&i| i <= next)
+            != lib.clip_starts.partition_point(|&i| i <= self.frame);
+        if self.tick.is_multiple_of(6) || forced.is_some() || boundary {
             let mut query = lib.features[next];
-            for (j, h) in HORIZONS.into_iter().enumerate() {
-                let (p, a) = path(t + h);
+            for (j, (p, a)) in future.into_iter().enumerate() {
                 let d = facing.inverse() * (p - root);
                 query[j] = Vec4::new(d.x, d.z, (a - yaw).sin(), (a - yaw).cos());
             }
@@ -254,17 +270,16 @@ impl Actor {
                     query[3 + j] = (current[bone].p + velocity * DT).extend(0.0);
                     query[5 + j] = velocity.extend(0.0);
                 }
-                let travel = facing.inverse() * (path(t + DT).0 - root) / DT;
+                let travel = facing.inverse() * velocity;
                 query[7] = ((current[0].p - previous[0].p) / DT + travel).extend(0.0);
             }
             self.last_query = query;
-            let chosen = lib.db.nearest(&query);
-            self.chosen = if chosen.abs_diff(next) > 4 {
-                chosen
-            } else {
-                next
-            };
-            if chosen != next && chosen.abs_diff(next) > 4 {
+            let chosen = forced.unwrap_or_else(|| lib.db.nearest(&query));
+            let new_clip = lib.clip_starts.partition_point(|&i| i <= next)
+                != lib.clip_starts.partition_point(|&i| i <= chosen);
+            let switch = chosen != next && (forced.is_some() || new_clip || chosen.abs_diff(next) > 4);
+            self.chosen = if switch { chosen } else { next };
+            if switch || boundary {
                 next = chosen;
                 let incoming = &lib.frames[chosen];
                 let after = &lib.frames[lib.next[chosen]];
@@ -290,11 +305,11 @@ impl Actor {
             p.p += inertial_offset(o.p, o.v, self.age, 0.18);
             p.r = Quat::from_scaled_axis(inertial_offset(o.r, o.w, self.age, 0.18)) * p.r;
         }
-        self.age += DT;
+        self.age += dt;
         self.tick += 1;
         self.pose = global(&self.current);
-        self.ground_feet(lib, facing, course_ray);
-        let gaze = look_at(Vec3::new((t * 1.1).sin(), 0.18, 1.0), PI / 5.0, PI / 9.0);
+        self.ground_feet(lib, facing, ray);
+        let gaze = look_at(gaze, PI / 5.0, PI / 9.0);
         self.rotate_branch(9, Quat::IDENTITY.slerp(gaze, 0.25));
         self.rotate_branch(17, Quat::IDENTITY.slerp(gaze, 0.75));
     }
@@ -325,12 +340,12 @@ impl Actor {
         for (i, bone) in [3, 7].into_iter().enumerate() {
             let ankle = self.pose[bone].p;
             let world = self.root + facing * ankle;
-            if ankle.y > 0.146 {
+            if ankle.y > lib.sole + 0.057 {
                 self.released[i] = false;
             }
             if self.planted[i] {
                 let mut anchor = self.anchors[i];
-                anchor.y += 0.089;
+                anchor.y += lib.sole;
                 let hip = self.root + facing * self.pose[bone - 2].p - Vec3::Y * 0.10;
                 let reach = self.pose[bone - 2].p.distance(self.pose[bone - 1].p)
                     + self.pose[bone - 1].p.distance(ankle);
@@ -339,9 +354,10 @@ impl Actor {
                 }
             }
             let contact =
-                !self.released[i] && ankle.y < if self.planted[i] { 0.146 } else { 0.113 };
+                !self.released[i] && ankle.y < lib.sole + if self.planted[i] { 0.057 } else { 0.024 };
             if contact && !self.planted[i] {
                 self.anchors[i] = world;
+                self.plant_facing[i] = facing;
                 let origin = world + Vec3::Y * 0.35;
                 if let Some((distance, _)) = ray_cast_normal(origin, Vec3::NEG_Y, 0.9) {
                     self.anchors[i].y = origin.y - distance;
@@ -359,7 +375,7 @@ impl Actor {
             };
             let height = origin.y - distance;
             let weight = self.weights[i];
-            hit.y = height + 0.089 + (ankle.y - 0.089).max(0.0) * (1.0 - weight);
+            hit.y = height + lib.sole + (ankle.y - lib.sole).max(0.0) * (1.0 - weight);
             targets[i] = facing.inverse() * (hit - self.root);
             normals[i] = facing.inverse() * normal;
             let hip = self.pose[bone - 2].p;
@@ -390,7 +406,7 @@ impl Actor {
             let lower =
                 Quat::from_rotation_arc((self.pose[ankle].p - k).normalize(), (f - k).normalize());
             self.rotate_branch(knee, lower);
-            let flat = Quat::from_rotation_arc(Vec3::Y, normals[i]) * lib.flat_feet[i];
+            let flat = Quat::from_rotation_arc(Vec3::Y, normals[i]) * facing.inverse() * self.plant_facing[i] * lib.flat_feet[i];
             let angle =
                 self.pose[ankle].r.slerp(flat, self.weights[i]) * self.pose[ankle].r.inverse();
             self.rotate_branch(ankle, angle);
@@ -444,3 +460,5 @@ mod tests {
         assert!(max_error < 0.015);
     }
 }
+
+include!("locomotion.rs");

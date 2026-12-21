@@ -462,6 +462,30 @@ pub struct Facing {
     pub yaw: f32,
 }
 
+/// Optional turn-in-place response for a skinned character. The capsule brakes during reversals.
+#[derive(Component, Default)]
+pub struct PivotTurn {
+    /// Signed radians still to turn. Zero once normal steering resumes.
+    pub remaining: f32,
+}
+
+impl PivotTurn {
+    fn steer(&mut self, yaw: f32, wish: Vec3, dt: f32) -> Option<f32> {
+        if wish.length_squared() < 0.001 {
+            self.remaining = 0.0;
+            return None;
+        }
+        let delta = (-wish.x).atan2(-wish.z) - yaw;
+        let angle = delta.sin().atan2(delta.cos());
+        if self.remaining == 0.0 && angle.abs() < 2.15 {
+            return None;
+        }
+        let step = (1.55 * dt).min(angle.abs()).copysign(angle);
+        self.remaining = angle - step;
+        Some(yaw + step)
+    }
+}
+
 #[cfg(feature = "ocak_physics")]
 mod physics_contact;
 
@@ -479,23 +503,29 @@ pub fn drive_characters(
         &mut CharacterState,
         &mut CharacterInput,
         &mut Facing,
+        Option<&mut PivotTurn>,
         &mut Transform,
     ), With<PlayerControlled>>,
 ) {
     let yaw = cameras.iter_mut().next().map(|c| c.yaw).unwrap_or(0.0);
-    for (_entity, cfg, mut state, mut input, mut facing, mut transform) in &mut query {
+    for (_entity, cfg, mut state, mut input, mut facing, pivot, mut transform) in &mut query {
         input.wish = camera_relative(actions.move_axis(), yaw);
         input.sprint = actions.pressed(Action::Sprint);
         input.jump_pressed = actions.just_pressed(Action::Jump);
         input.jump_held = actions.pressed(Action::Jump);
         #[cfg(feature = "ocak_physics")]
         let previous = state.clone();
-        step_character(&mut state, &input, cfg, &world, time.delta_secs());
+        let pivot_yaw = pivot.and_then(|mut p| p.steer(facing.yaw, input.wish, time.delta_secs()));
+        let mut movement = *input;
+        if pivot_yaw.is_some() {
+            movement.wish = Vec3::ZERO;
+        }
+        step_character(&mut state, &movement, cfg, &world, time.delta_secs());
         #[cfg(feature = "ocak_physics")]
         {
             physics_contact::resolve(_entity, cfg, &previous, &mut state, time.delta_secs().min(0.1), &spatial, &mut bodies);
         }
-        facing.yaw = turn_towards(facing.yaw, input.wish, 14.0, time.delta_secs());
+        facing.yaw = pivot_yaw.unwrap_or_else(|| turn_towards(facing.yaw, input.wish, 14.0, time.delta_secs()));
         transform.translation = state.feet;
         transform.rotation = Quat::from_rotation_y(facing.yaw);
     }

@@ -13,6 +13,9 @@
 //!
 //! This file is the template for a new game. Copy it, then replace the level and the player mesh.
 
+#[path = "../animation/motion/player.rs"]
+mod motion_player;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -71,9 +74,13 @@ fn main() {
             .unwrap_or(DEFAULT_SIZE),
     };
     let scripted = run.scripted();
+    let motion = args.iter().any(|a| a == "--motion");
 
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    app.add_plugins(DefaultPlugins.set(AssetPlugin {
+        file_path: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").canonicalize().unwrap().to_string_lossy().into_owned(),
+        ..default()
+    }).set(WindowPlugin {
         primary_window: Some(Window {
             title: "Ocak Starter".into(),
             resolution: WindowResolution::new(run.size.0, run.size.1),
@@ -95,14 +102,19 @@ fn main() {
         data_dir: scripted.then(|| std::env::temp_dir().join(format!("ocak_starter_run_{}", std::process::id()))),
         ..default()
     }))
-    .add_systems(Startup, (setup_level, setup_player, setup_camera, setup_audio))
+    .add_systems(Startup, (setup_level, setup_camera, setup_audio))
     .add_systems(Update, play_character_sounds.run_if(in_state(GameState::Playing)));
 
+    if motion {
+        motion_player::install(&mut app);
+    } else {
+        app.add_systems(Startup, setup_player);
+    }
     if scripted {
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
             // An empty script still switches the real keyboard and mouse off.
             .insert_resource(ScriptedInput::new(Vec::new()))
-            .insert_resource(Bot::new())
+            .insert_resource(Bot::new(motion))
             .insert_resource(PendingShot::default())
             .insert_resource(Report::default())
             .add_systems(Update, bot_system.in_set(OcakGameSet::Input).after(ocak_game::input::run_script))
@@ -350,6 +362,7 @@ enum Step {
     Wait(u32),
     /// Press an action for one frame.
     Press(Action),
+    Drive(Action, bool, u32, Option<(u32, &'static str)>),
     /// Take a picture of this frame.
     Shoot(&'static str),
     /// Walk to a point on the ground plane.
@@ -376,6 +389,24 @@ fn go(x: f32, z: f32) -> Step {
 
 fn run_to(x: f32, z: f32) -> Step {
     Step::Go(Walk { to: Vec2::new(x, z), sprint: true, jump_at: None, shot_after_jump: None })
+}
+
+fn motion_steps() -> Vec<Step> {
+    use Action::*;
+    use Step::*;
+    vec![
+        Wait(60), Press(MenuConfirm), Wait(30), Shoot("01-idle"),
+        go(-6.0, 5.0), go(-6.0, 0.6), Shoot("02-stairs"),
+        go(-6.0, -4.5),
+        Go(Walk { to: Vec2::new(-6.0, -9.0), sprint: true,
+            jump_at: Some(Vec2::new(-6.0, -6.1)), shot_after_jump: Some(("03-jump", 14)) }),
+        run_to(-1.0, -9.0), run_to(1.0, 0.0), run_to(6.0, 4.5),
+        go(6.0, 0.8), Shoot("04-slope"), go(6.0, -4.5),
+        Wait(40), Shoot("05-stop"),
+        Drive(MoveForward, true, 55, Some((38, "06-sprint"))),
+        Drive(MoveBack, true, 160, Some((32, "07-pivot"))),
+        Wait(40), Press(QuickSave), Wait(6), Snapshot, Drive(MoveRight, false, 12, None), Press(QuickLoad), Wait(4), CheckLoad,
+    ]
 }
 
 fn steps() -> Vec<Step> {
@@ -472,9 +503,9 @@ struct Bot {
 }
 
 impl Bot {
-    fn new() -> Self {
+    fn new(motion: bool) -> Self {
         Self {
-            steps: steps(),
+            steps: if motion { motion_steps() } else { steps() },
             index: 0,
             frames_in_step: 0,
             started_real: None,
@@ -556,6 +587,14 @@ fn bot_system(
                 bot.next();
             }
         }
+        Step::Drive(action, sprint, ticks, shot) => {
+            actions.set(action, 1.0);
+            if sprint { actions.set(Action::Sprint, 1.0); }
+            if let Some((tick, name)) = shot {
+                if bot.frames_in_step == tick { pending.0 = Some(name); }
+            }
+            if bot.frames_in_step >= ticks { bot.next(); }
+        }
         Step::Press(action) => {
             actions.set(action, 1.0);
             bot.next();
@@ -628,6 +667,7 @@ impl Bot {
 
 #[allow(clippy::too_many_arguments)]
 fn scripted_run(
+    motion: Option<Res<motion_player::Motion>>,
     mut report: ResMut<Report>,
     bot: Res<Bot>,
     run: Res<Run>,
@@ -671,6 +711,10 @@ fn scripted_run(
                 println!("frame time median: {median:.3} ms");
                 println!("frame time worst: {worst:.3} ms");
                 println!("frames measured: {}", times.len());
+            }
+            if let Some(m) = motion {
+                println!("planted toe peak {:.3} cm, {} full-contact foot samples; ticks per clip {:?}", m.peak_cm, m.samples, m.clips);
+                report.failed |= m.samples == 0;
             }
             match report.load_distance {
                 Some((flat, vertical)) if flat < 0.02 && vertical < 0.1 => {
