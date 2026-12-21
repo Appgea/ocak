@@ -11,12 +11,7 @@ use bevy::{
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     light::{light_consts::lux, CascadeShadowConfigBuilder, SunDisk},
     mesh::{Indices, PrimitiveTopology},
-    ocak_physics::{
-        fracture::*,
-        ragdoll::*,
-        vehicle::*,
-        *,
-    },
+    ocak_physics::*,
     prelude::*,
     realism::RealismPlugin,
     render::{
@@ -31,6 +26,7 @@ use bevy::{
     winit::WinitPlugin,
     world_serialization::WorldInstanceReady,
 };
+use ocak_physics_kit::{fracture::*, ragdoll::*, vehicle::*, PhysicsTimings, PhysicsTimingsPlugin};
 use std::{
     f32::consts::{FRAC_PI_2, TAU},
     path::PathBuf,
@@ -65,12 +61,12 @@ impl Scene {
             },
             Scene::Wall => Plan {
                 ticks: 720,
-                shots: &[("wall-intact", 20), ("wall-impact", 200), ("wall-rubble", 600)],
+                shots: &[("wall-intact", 21), ("wall-impact", 200), ("wall-rubble", 600)],
                 sequence: [20, 120, 170, 190, 205, 225, 260, 330, 460, 640],
             },
             Scene::Ragdoll => Plan {
                 ticks: 480,
-                shots: &[("ragdoll-walk", 30), ("ragdoll-hit", 150), ("ragdoll-rest", 440)],
+                shots: &[("ragdoll-walk", 31), ("ragdoll-hit", 151), ("ragdoll-rest", 441)],
                 sequence: [30, 100, 130, 142, 150, 160, 175, 200, 260, 440],
             },
         }
@@ -177,15 +173,14 @@ fn main() {
         .add_plugins((
             RealismPlugin::Raster,
             OcakPhysicsPlugin,
+            PhysicsTimingsPlugin,
             VehiclePlugin,
             FracturePlugin,
             RagdollPlugin,
         ))
         .add_systems(Startup, (setup, setup_scene).chain())
-        .add_systems(
-            FixedUpdate,
-            (release_ball, thrown_bodies, walk, keyboard).chain(),
-        )
+        .add_systems(FixedPreUpdate, (autopilot, keyboard).chain())
+        .add_systems(FixedUpdate, (release_ball, thrown_bodies, walk).chain())
         .add_systems(Update, (rope_visuals, hud));
     let camera = app
         .world_mut()
@@ -287,12 +282,20 @@ fn main() {
             }
         }
     }
+    if scene == Scene::Drive {
+        let mut pilots = app.world_mut().query::<&Autopilot>();
+        if let Ok(pilot) = pilots.single(app.world()) {
+            std::fs::create_dir_all("assets/ocak_physics2").unwrap();
+            save_keys(KEYS_FILE, &pilot.recorded);
+            println!("recorded {} input changes to {KEYS_FILE}", pilot.recorded.len());
+        }
+    }
     let mut written = 0;
     let deadline = Instant::now() + Duration::from_secs(60);
     while written < requested {
         assert!(Instant::now() < deadline, "screenshots timed out");
         frame(&mut app);
-        while done.try_recv().is_ok() {
+        while captured.try_recv().is_ok() {
             written += 1;
         }
     }
@@ -337,10 +340,11 @@ fn report(app: &mut App, tick: u32) {
         Scene::Drive => {
             let mut query = world.query_filtered::<(&Position, &Rotation, &LinearVelocity, &Vehicle), With<Player>>();
             if let Ok((p, r, v, car)) = query.single(world) {
+                let (p, r, v) = (p.0, r.0, v.0);
                 println!(
                     "tick {tick:4} pos ({:.2}, {:.2}, {:.2}) speed {:.1} km/h gear {} rpm {:.0} side {:.1} bits {:08x}{:08x}{:08x}{:08x}",
                     p.x, p.y, p.z, v.length() * 3.6, car.gear, car.rpm, car.side_speed,
-                    p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), r.0.x.to_bits() ^ r.0.y.to_bits() ^ r.0.z.to_bits() ^ r.0.w.to_bits()
+                    p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), r.x.to_bits() ^ r.y.to_bits() ^ r.z.to_bits() ^ r.w.to_bits()
                 );
             }
         }
@@ -381,8 +385,8 @@ fn fixed_camera(scene: Scene, tick: u32) -> Transform {
         }
         _ => {
             let k = (t / 480.).clamp(0., 1.);
-            Transform::from_translation(Vec3::new(-6.5 + 2.5 * k, 2.2 + 0.6 * k, 7.5 - 1.5 * k))
-                .looking_at(Vec3::new(0.5, 0.95, -0.5), Vec3::Y)
+            Transform::from_translation(Vec3::new(3.6 + 0.8 * k, 1.5 + 0.5 * k, 4.6 + 0.6 * k))
+                .looking_at(Vec3::new(-0.6 + 0.8 * k, 0.8, -0.3), Vec3::Y)
         }
     }
 }
@@ -462,7 +466,7 @@ fn surface(
             normal.push(255);
         }
     }
-    let make = |data: Vec<u8>, format| images.add(with_mips(size, data, format));
+    let mut make = |data: Vec<u8>, format| images.add(with_mips(size, data, format));
     (
         make(albedo, TextureFormat::Rgba8UnormSrgb),
         make(normal, TextureFormat::Rgba8Unorm),
@@ -724,7 +728,7 @@ fn setup(
         Hud,
         Text::new(""),
         TextFont {
-            font_size: 22.0,
+            font_size: FontSize::Px(22.0),
             ..default()
         },
         TextColor(Color::WHITE),
@@ -821,23 +825,34 @@ fn brick_wall(
     size: Vec3,
     counts: [u32; 3],
     seed: u32,
+    toughness: f32,
 ) -> Entity {
+    let started = Instant::now();
     let fracture = fracture_box(size, &jittered_seeds(size, counts, 0.75, seed));
+    println!(
+        "fractured {} cells ({} asked) volume {:.2} of {:.2} m3 anchors {} in {:.1} ms",
+        fracture.cells.len(),
+        counts.iter().product::<u32>(),
+        fracture.cells.iter().map(|c| c.volume).sum::<f32>(),
+        size.x * size.y * size.z,
+        fracture.cells.iter().filter(|c| c.anchor).count(),
+        started.elapsed().as_secs_f64() * 1000.
+    );
     spawn_structure(
         commands,
         meshes,
         material.clone(),
         &fracture,
         Transform::from_translation(centre),
-        1900.,
-        45_000.,
+        450.,
+        toughness,
     )
 }
 
 fn setup_drive(commands: &mut Commands, textures: &Textures, meshes: &mut Assets<Mesh>) {
     ground(commands, meshes, textures, 900.);
     // The road: 16 m wide, 300 m long, along -Z.
-    let road_length = 330.;
+    let road_length = 440.;
     static_box(
         commands,
         meshes,
@@ -881,7 +896,7 @@ fn setup_drive(commands: &mut Commands, textures: &Textures, meshes: &mut Assets
         ));
     }
     // A jump ramp, 7 m wide and 12 m long, rising 2 m.
-    let angle = 0.17;
+    let angle: f32 = 0.17;
     let ramp_length = 12.;
     static_box(
         commands,
@@ -898,8 +913,9 @@ fn setup_drive(commands: &mut Commands, textures: &Textures, meshes: &mut Assets
         &textures.brick,
         Vec3::new(0., 0., -246.),
         Vec3::new(14., 4.2, 0.9),
-        [16, 6, 2],
+        [20, 8, 2],
         42,
+        50_000.,
     );
     // Wing walls so the wall is more than a curtain.
     for x in [-8.6, 8.6] {
@@ -913,40 +929,111 @@ fn setup_drive(commands: &mut Commands, textures: &Textures, meshes: &mut Assets
         );
     }
     let car = spawn_car(commands, meshes, textures, Vec3::new(0., 0.8, 0.), true);
-    commands.entity(car).insert((
-        VehicleScript {
-            keys: drive_script(),
-            step: 0,
-        },
-        Hero,
-    ));
+    commands.entity(car).insert(Hero);
+    // A recorded run replays from the keys file. Without one, the autopilot drives and records.
+    match load_keys(KEYS_FILE) {
+        Some(keys) => {
+            commands.entity(car).insert(VehicleScript { keys, step: 0 });
+        }
+        None => {
+            commands.entity(car).insert(Autopilot::default());
+        }
+    }
 }
 
-fn drive_script() -> Vec<(u32, VehicleInput)> {
-    let go = |throttle, steer, handbrake| VehicleInput {
-        throttle,
-        brake: 0.,
-        steer,
-        handbrake,
-    };
-    let mut keys = vec![(0, go(1., 0., false))];
-    // Slalom: sine steering every 4 steps between steps 330 and 560.
-    let mut t = 330;
-    while t < 560 {
-        let phase = (t - 330) as f32 / 60.;
-        keys.push((t, go(0.75, 0.5 * (phase * TAU / 1.5).sin(), false)));
-        t += 4;
+const KEYS_FILE: &str = "assets/ocak_physics2/drive.keys";
+
+fn load_keys(path: &str) -> Option<Vec<(u32, VehicleInput)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut keys = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let mut parts = line.split_whitespace();
+        let step = parts.next()?.parse().ok()?;
+        let throttle = parts.next()?.parse().ok()?;
+        let brake = parts.next()?.parse().ok()?;
+        let steer = parts.next()?.parse().ok()?;
+        let handbrake = parts.next()? == "1";
+        keys.push((step, VehicleInput { throttle, brake, steer, handbrake }));
     }
-    keys.push((560, go(1., 0., false)));
-    // Full speed to the ramp, over the jump, and through the wall.
-    keys.push((1000, go(0.3, 0., false)));
-    keys.push((1120, go(1., 0.0, false)));
-    // After the wall: a slide with the handbrake.
-    keys.push((1180, go(1., -0.55, false)));
-    keys.push((1240, go(0.8, -0.8, true)));
-    keys.push((1330, go(0.6, 0.5, false)));
-    keys.push((1400, go(0., 0., false)));
-    keys
+    (!keys.is_empty()).then_some(keys)
+}
+
+fn save_keys(path: &str, keys: &[(u32, VehicleInput)]) {
+    let mut text = String::from("# step throttle brake steer handbrake. Recorded from the autopilot.\n");
+    for (step, i) in keys {
+        text += &format!("{step} {} {} {} {}\n", i.throttle, i.brake, i.steer, i.handbrake as u8);
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// Drives the course with pure pursuit and records every change of input.
+#[derive(Component, Default)]
+struct Autopilot {
+    step: u32,
+    next: usize,
+    drift_from: Option<u32>,
+    last: Option<VehicleInput>,
+    recorded: Vec<(u32, VehicleInput)>,
+}
+
+/// (x, z, target km/h): through the cones, over the jump and into the wall.
+const COURSE: [(f32, f32, f32); 12] = [
+    (0., -20., 90.),
+    (0., -50., 60.),
+    (-1.3, -70., 55.),
+    (1.3, -86., 55.),
+    (-1.3, -102., 55.),
+    (1.3, -118., 55.),
+    (0., -140., 105.),
+    (0., -170., 120.),
+    (0., -200., 120.),
+    (0., -240., 120.),
+    (0., -262., 120.),
+    (0., -300., 120.),
+];
+
+fn autopilot(mut cars: Query<(&mut Vehicle, &mut Autopilot, &Position, &Rotation)>) {
+    for (mut car, mut pilot, position, rotation) in &mut cars {
+        let step = pilot.step;
+        pilot.step += 1;
+        let pos = position.0;
+        if pilot.drift_from.is_none() && pos.z < -262. {
+            pilot.drift_from = Some(step);
+        }
+        let input = if let Some(from) = pilot.drift_from {
+            match step - from {
+                0..20 => VehicleInput { throttle: 1., ..default() },
+                20..75 => VehicleInput { throttle: 0.8, steer: 0.9, handbrake: true, ..default() },
+                75..140 => VehicleInput { throttle: 0.6, steer: -0.45, ..default() },
+                _ => VehicleInput { brake: 1., ..default() },
+            }
+        } else {
+            let speed = car.forward_speed.max(0.);
+            while pilot.next + 1 < COURSE.len()
+                && Vec2::new(COURSE[pilot.next].0 - pos.x, COURSE[pilot.next].1 - pos.z).length() < 7. + speed * 0.1
+            {
+                pilot.next += 1;
+            }
+            let (x, z, kph) = COURSE[pilot.next];
+            let local = rotation.0.inverse() * (Vec3::new(x, pos.y, z) - pos);
+            let distance = Vec2::new(local.x, local.z).length().max(1.);
+            let alpha = local.x.atan2(-local.z);
+            let wheel_angle = (2. * 2.75 * alpha.sin()).atan2(distance);
+            let lock = car.config.max_steer / (1. + 4. * (speed / car.config.steer_fade_speed).powi(2));
+            let target = kph / 3.6;
+            VehicleInput {
+                throttle: ((target - speed) / 6.).clamp(0., 1.),
+                brake: ((speed - target) / 8.).clamp(0., 1.),
+                steer: (wheel_angle / lock).clamp(-1., 1.),
+                handbrake: false,
+            }
+        };
+        car.input = input;
+        if pilot.last != Some(input) {
+            pilot.last = Some(input);
+            pilot.recorded.push((step, input));
+        }
+    }
 }
 
 fn spawn_car(
@@ -965,6 +1052,7 @@ fn spawn_car(
             CenterOfMass(Vec3::new(0., -0.25, 0.1)),
             SleepingDisabled,
             Breaker,
+            CollisionLayers::new(BREAKER_LAYER, u32::MAX),
             Vehicle::new(config.clone()),
             Transform::from_translation(at),
             Visibility::default(),
@@ -1059,8 +1147,9 @@ fn setup_wall(
         &textures.brick,
         Vec3::new(0., 0., 0.),
         Vec3::new(12., 4.2, 0.9),
-        [14, 6, 2],
+        [18, 7, 2],
         7,
+        6_000.,
     );
     let _ = wall;
     // A free standing pillar.
@@ -1082,6 +1171,7 @@ fn setup_wall(
     let anchor_body = commands
         .spawn((
             RigidBody::Static,
+            Collider::sphere(0.1),
             Transform::from_translation(anchor),
         ))
         .id();
@@ -1092,9 +1182,10 @@ fn setup_wall(
         .spawn((
             RigidBody::Dynamic,
             Collider::sphere(0.95),
-            Mass(900.),
+            Mass(1800.),
             Breaker,
-            SleepingDisabled,
+            CollisionLayers::new(BREAKER_LAYER, u32::MAX),
+            LinearDamping(0.12),
             WreckingBall,
             Mesh3d(meshes.add(Sphere::new(0.95).mesh().ico(4).unwrap())),
             MeshMaterial3d(materials.add(StandardMaterial {
@@ -1105,6 +1196,7 @@ fn setup_wall(
             })),
             Transform::from_translation(start),
             Friction::new(0.4),
+            GravityScale(0.0),
         ))
         .id();
     commands.spawn(DistanceJoint::new(anchor_body, ball).with_limits(length, length));
@@ -1114,8 +1206,6 @@ fn setup_wall(
         MeshMaterial3d(textures.steel.clone()),
         Transform::default(),
     ));
-    // Hold the ball until the release tick.
-    commands.entity(ball).insert(RigidBody::Static);
 }
 
 fn release_ball(
@@ -1126,7 +1216,7 @@ fn release_ball(
     release.0 += 1;
     if release.0 == 60 {
         for ball in &balls {
-            commands.entity(ball).insert(RigidBody::Dynamic);
+            commands.entity(ball).insert(GravityScale(1.0));
         }
     }
 }
@@ -1213,16 +1303,19 @@ fn setup_ragdoll(
     let _ = character;
     // The heavy ball that does the damage, thrown at tick 90.
     commands.spawn((
-        RigidBody::Static,
+        RigidBody::Dynamic,
+        GravityScale(0.0),
+        SleepingDisabled,
         Collider::sphere(0.55),
         Mass(300.),
         Breaker,
+        CollisionLayers::new(BREAKER_LAYER, u32::MAX),
         Mesh3d(meshes.add(Sphere::new(0.55).mesh().ico(4).unwrap())),
         MeshMaterial3d(textures.steel.clone()),
         Transform::from_xyz(-3.2, 0.62, 7.5),
         Thrown {
             tick: 105,
-            velocity: Vec3::new(1.8, 0.5, -10.),
+            velocity: Vec3::new(3.9, 3.9, -11.4),
         },
     ));
 }
@@ -1236,7 +1329,7 @@ fn thrown_bodies(
         if release.0 == thrown.tick {
             commands
                 .entity(entity)
-                .insert((RigidBody::Dynamic, LinearVelocity(thrown.velocity)));
+                .insert((GravityScale(1.0), LinearVelocity(thrown.velocity)));
         }
     }
 }
@@ -1257,25 +1350,27 @@ fn walk(
 }
 
 fn keyboard(
+    mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    mut cars: Query<(&mut Vehicle, &mut VehicleScript), With<Player>>,
+    mut taken: Local<bool>,
+    mut cars: Query<(Entity, &mut Vehicle), With<Player>>,
 ) {
-    let any = keys.get_pressed().next().is_some();
-    for (mut car, mut script) in &mut cars {
-        if any {
-            // Player input replaces the scripted run.
-            script.keys.clear();
-            let axis = |plus: &[KeyCode], minus: &[KeyCode]| {
-                (plus.iter().any(|k| keys.pressed(*k)) as i32 - minus.iter().any(|k| keys.pressed(*k)) as i32) as f32
-            };
-            car.input = VehicleInput {
-                throttle: axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[]).max(0.),
-                brake: axis(&[KeyCode::KeyS, KeyCode::ArrowDown], &[]).max(0.),
-                steer: axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]),
-                handbrake: keys.pressed(KeyCode::Space),
-            };
-            script.step = u32::MAX / 2;
-        }
+    // The first key press takes the car from the scripted run.
+    *taken |= keys.get_pressed().next().is_some();
+    if !*taken {
+        return;
+    }
+    for (entity, mut car) in &mut cars {
+        commands.entity(entity).remove::<(VehicleScript, Autopilot)>();
+        let axis = |plus: &[KeyCode], minus: &[KeyCode]| {
+            (plus.iter().any(|k| keys.pressed(*k)) as i32 - minus.iter().any(|k| keys.pressed(*k)) as i32) as f32
+        };
+        car.input = VehicleInput {
+            throttle: axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[]).max(0.),
+            brake: axis(&[KeyCode::KeyS, KeyCode::ArrowDown], &[]).max(0.),
+            steer: axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]),
+            handbrake: keys.pressed(KeyCode::Space),
+        };
     }
 }
 

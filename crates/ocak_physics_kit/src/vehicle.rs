@@ -12,8 +12,7 @@
 //! Everything runs in `FixedUpdate` at the fixed step, so a scripted run is repeatable.
 
 use super::*;
-use crate::prelude::*;
-use alloc::{vec, vec::Vec};
+use bevy::{prelude::*, transform::TransformSystems};
 
 /// One tyre force curve: `peak * sin(shape * atan(bx - curvature * (bx - atan(bx))))`, `x` = slip.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +57,9 @@ pub struct VehicleConfig {
     pub wheel_radius: f32,
     /// Wheel plus its share of the driveline, kg m².
     pub wheel_inertia: f32,
+    /// Engine and flywheel inertia in kg m². It is felt at the wheels times the gear ratio squared,
+    /// so low gears are heavy and calm, and high gears are light.
+    pub engine_inertia: f32,
     /// Suspension length when fully extended, metres.
     pub suspension_length: f32,
     /// Spring rate, N/m per wheel.
@@ -122,6 +124,7 @@ impl Default for VehicleConfig {
             wheels,
             wheel_radius: 0.34,
             wheel_inertia: 1.6,
+            engine_inertia: 0.22,
             suspension_length: 0.30,
             spring: 36_000.0,
             damper_bump: 2_400.0,
@@ -355,6 +358,10 @@ impl Plugin for VehiclePlugin {
 
 fn play_scripts(mut cars: Query<(&mut Vehicle, &mut VehicleScript)>) {
     for (mut car, mut script) in &mut cars {
+        // An empty script leaves the input to the game (a player, for example).
+        if script.keys.is_empty() {
+            continue;
+        }
         car.input = script.input_at(script.step);
         script.step += 1;
     }
@@ -517,14 +524,20 @@ fn drive_vehicles(
         let inverse_mass = 1.0 / quarter_mass;
         for (i, wheel) in cfg.wheels.iter().enumerate() {
             let state = &mut car.wheels[i];
+            let inertia = cfg.wheel_inertia
+                + if wheel.drive {
+                    cfg.engine_inertia * ratio * ratio / driven.len().max(1) as f32
+                } else {
+                    0.0
+                };
             if wheel.steer {
                 state.steer_angle = approach(state.steer_angle, steer_target, cfg.steer_rate * dt);
             }
             let Some((hit, length, hub)) = hits[i] else {
                 // In the air the wheel spins freely and slows down a little.
-                let mut omega = state.omega + drive_each * dt / cfg.wheel_inertia * if wheel.drive { 1.0 } else { 0.0 };
+                let mut omega = state.omega + drive_each * dt / inertia * if wheel.drive { 1.0 } else { 0.0 };
                 if input.brake > 0.0 || (input.handbrake && wheel.rear) {
-                    omega = approach(omega, 0.0, cfg.brake_torque * 0.25 / cfg.wheel_inertia * dt);
+                    omega = approach(omega, 0.0, cfg.brake_torque * 0.25 / inertia * dt);
                 }
                 state.omega = omega;
                 state.spin_angle += omega * dt;
@@ -564,7 +577,7 @@ fn drive_vehicles(
                 fy *= scale;
             }
             // Never push harder than needed to stop the slip within one step.
-            let wheel_inverse = radius * radius / cfg.wheel_inertia + inverse_mass;
+            let wheel_inverse = radius * radius / inertia + inverse_mass;
             let fx_cap = stop_limit(slip_speed, wheel_inverse, dt) * 0.9;
             let fy_cap = stop_limit(v_side, inverse_mass, dt) * 0.9;
             fx = fx.clamp(-fx_cap, fx_cap);
@@ -578,11 +591,11 @@ fn drive_vehicles(
 
             // Wheel spin: engine, tyre reaction and brakes.
             let drive = if wheel.drive { drive_each } else { 0.0 };
-            let mut omega = state.omega + (drive - fx * radius) / cfg.wheel_inertia * dt;
+            let mut omega = state.omega + (drive - fx * radius) / inertia * dt;
             let brake_share = if wheel.rear { 0.4 } else { 0.6 } / (wheel_count as f32 / 2.0);
             let brake = input.brake * cfg.brake_torque * brake_share
                 * if car.gear == 0 && want_reverse { 0.0 } else { 1.0 };
-            omega = approach(omega, 0.0, brake / cfg.wheel_inertia * dt);
+            omega = approach(omega, 0.0, brake / inertia * dt);
             if locked {
                 omega = 0.0;
             }
@@ -659,7 +672,7 @@ fn chase_camera(
 mod tests {
     extern crate std;
     use super::*;
-    use crate::{time::TimeUpdateStrategy, transform::TransformPlugin};
+    use bevy::{time::TimeUpdateStrategy, transform::TransformPlugin};
     use core::time::Duration;
 
     fn world() -> App {
@@ -667,8 +680,8 @@ mod tests {
         app.add_plugins((
             MinimalPlugins,
             TransformPlugin,
-            crate::asset::AssetPlugin::default(),
-            crate::mesh::MeshPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
             OcakPhysicsPlugin,
             VehiclePlugin,
         ))

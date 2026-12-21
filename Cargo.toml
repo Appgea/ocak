@@ -5866,13 +5866,3 @@ bevy_app = { path = "crates/bevy_app" }
 bevy_ecs = { path = "crates/bevy_ecs" }
 bevy_transform = { path = "crates/bevy_transform" }
 bevy_time = { path = "crates/bevy_time" }
-
-[[example]]
-name = "ocak_physics_playground"
-path = "examples/games/ocak_physics_playground.rs"
-required-features = ["ocak", "ocak_physics", "png"]
-
-[[example]]
-name = "ocak_physics_showcase"
-path = "examples/games/ocak_physics_showcase.rs"
-required-features = ["ocak", "ocak_physics", "png"]

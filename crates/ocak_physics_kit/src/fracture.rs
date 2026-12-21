@@ -8,8 +8,7 @@
 //! sleep when they settle, and a [`DebrisBudget`] removes the oldest ones when there are too many.
 
 use super::*;
-use alloc::{vec, vec::Vec};
-use crate::{
+use bevy::{
     asset::RenderAssetUsages,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
@@ -349,7 +348,18 @@ pub struct Breaker;
 pub struct Debris {
     /// Seconds since it was freed.
     pub age: f32,
+    /// True while the piece ignores [`BREAKER_LAYER`] bodies, so the thing that broke it can
+    /// drive through instead of stopping against its own debris.
+    pub ghost: bool,
 }
+
+/// Collision layer for [`Breaker`] bodies. Put the breaker on it with
+/// `CollisionLayers::new(BREAKER_LAYER, u32::MAX)`. Freshly broken pieces skip this layer for
+/// [`GHOST_SECONDS`].
+pub const BREAKER_LAYER: u32 = 1 << 3;
+
+/// How long a new piece ignores breakers.
+pub const GHOST_SECONDS: f32 = 0.45;
 
 /// Keeps the number of loose pieces bounded.
 #[derive(Resource, Clone, Copy, Debug)]
@@ -469,7 +479,8 @@ fn break_on_impact(
             continue;
         }
         let filter = SpatialQueryFilter::from_excluded_entities([entity]);
-        let ahead = position.0 + velocity.0 * dt * 1.5;
+        // Look a few steps ahead, so pieces are free before the solver pushes against them.
+        let ahead = position.0 + velocity.0 * dt * 3.0;
         let mut touched: Vec<(f32, Entity)> = spatial
             .shape_intersections(collider, ahead, rotation.0, &filter)
             .into_iter()
@@ -482,7 +493,11 @@ fn break_on_impact(
             .collect();
         touched.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut energy = 0.5 * mass.value() * speed * speed;
+        if !touched.is_empty() && std::env::var_os("OCAK_FRACTURE_LOG").is_some() {
+            std::eprintln!("breaker speed {speed:.1} energy {energy:.0} touches {}", touched.len());
+        }
         let direction = velocity.0 / speed;
+        let mut newly: Vec<(Entity, usize, Entity)> = Vec::new();
         for (_, e) in touched {
             let Ok((piece, _)) = pieces.get(e) else {
                 continue;
@@ -501,16 +516,63 @@ fn break_on_impact(
             energy -= cost;
             structure.freed[piece.index] = true;
             stats.freed += 1;
-            // Momentum goes to the piece, and the breaker loses the same amount.
+            // The piece is thrown forward at a share of the breaker's speed.
             let share = mass.value() / (mass.value() + piece.mass);
-            let piece_speed = speed * share * 0.85;
-            velocity.0 -= direction * piece_speed * piece.mass / mass.value();
             commands.entity(e).insert((
                 RigidBody::Dynamic,
-                LinearVelocity(direction * piece_speed),
-                Debris { age: 0.0 },
+                LinearVelocity(direction * speed * share * 0.7),
+                Debris {
+                    age: 0.0,
+                    ghost: true,
+                },
+                CollisionLayers::new(1u32, !BREAKER_LAYER),
             ));
+            newly.push((piece.structure, piece.index, e));
         }
+        // Cracks run out from the hit: the neighbours of broken pieces also come loose, for up
+        // to a third of what the breaker has left, two rings deep.
+        let mut crack = energy * 0.33;
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for &(structure_entity, index, source) in &newly {
+                let Ok(mut structure) = structures.get_mut(structure_entity) else {
+                    continue;
+                };
+                let origin = pieces.get(source).map(|(_, p)| p.0).unwrap_or(position.0);
+                for j in structure.neighbors[index].clone() {
+                    if structure.freed[j] {
+                        continue;
+                    }
+                    let other = structure.pieces[j];
+                    let Ok((other_piece, other_position)) = pieces.get(other) else {
+                        continue;
+                    };
+                    let cost = structure.toughness * other_piece.volume.max(0.02);
+                    if crack < cost {
+                        continue;
+                    }
+                    crack -= cost;
+                    energy -= cost;
+                    structure.freed[j] = true;
+                    stats.freed += 1;
+                    let outward = (other_position.0 - origin).normalize_or_zero();
+                    commands.entity(other).insert((
+                        RigidBody::Dynamic,
+                        LinearVelocity((direction * 0.5 + outward * 0.5) * speed * 0.3),
+                        Debris {
+                            age: 0.0,
+                            ghost: true,
+                        },
+                        CollisionLayers::new(1u32, !BREAKER_LAYER),
+                    ));
+                    next.push((structure_entity, j, other));
+                }
+            }
+            newly = next;
+        }
+        // The breaker pays for what it broke: its kinetic energy drops by the total cost.
+        let new_speed = (2.0 * energy / mass.value()).max(0.0).sqrt();
+        velocity.0 = direction * new_speed;
     }
 }
 
@@ -544,7 +606,13 @@ fn collapse(
                 stats.freed += 1;
                 commands
                     .entity(structure.pieces[i])
-                    .insert((RigidBody::Dynamic, Debris { age: 0.0 }));
+                    .insert((
+                        RigidBody::Dynamic,
+                        Debris {
+                            age: 0.0,
+                            ghost: false,
+                        },
+                    ));
             }
         }
         if changed {
@@ -565,6 +633,10 @@ fn manage_debris(
     let mut all: Vec<(Entity, f32, bool)> = Vec::new();
     for (entity, mut d, position, asleep) in &mut debris {
         d.age += dt;
+        if d.ghost && d.age > GHOST_SECONDS {
+            d.ghost = false;
+            commands.entity(entity).insert(CollisionLayers::default());
+        }
         if position.0.y < -30.0 {
             commands.entity(entity).despawn();
             stats.removed += 1;

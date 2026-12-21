@@ -16,6 +16,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
+use ocak_physics_kit::{PhysicsTimings, PhysicsTimingsPlugin};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -30,7 +31,8 @@ fn main() {
         .iter()
         .position(|a| a == "--shoot")
         .map(|i| PathBuf::from(args.get(i + 1).expect("--shoot needs a directory")));
-    let bench = args.iter().any(|a| a == "--bench");
+    let soaking = args.iter().any(|a| a == "--soak");
+    let bench = args.iter().any(|a| a == "--bench") || soaking;
     let eye = Vec3::new(19., 17., 26.);
     let view = Transform::from_translation(eye).looking_at(Vec3::new(0., 2., 0.), Vec3::Y);
     let mut app = App::new();
@@ -56,7 +58,7 @@ fn main() {
     } else {
         app.add_plugins(DefaultPlugins);
     }
-    app.add_plugins((RealismPlugin::Raster, OcakPhysicsPlugin))
+    app.add_plugins((RealismPlugin::Raster, OcakPhysicsPlugin, PhysicsTimingsPlugin))
         .add_systems(Startup, setup)
         .add_systems(FixedUpdate, suspension);
     let camera = app.world_mut().spawn((Camera3d::default(), view)).id();

@@ -12,9 +12,10 @@
 //! transforms before any animation plays.
 
 use super::*;
-use crate::{animation::AnimationPlayer, prelude::*};
-use alloc::{string::String, vec::Vec};
-use bevy_platform::collections::HashMap;
+use bevy::{
+    animation::AnimationPlayer, app::AnimationSystems, platform::collections::HashMap, prelude::*,
+    transform::TransformSystems,
+};
 
 /// What kind of joint ties a bone to its parent bone.
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +92,7 @@ impl RagdollSpec {
             max: 2.3,
         };
         Self {
-            bones: alloc::vec![
+            bones: vec![
                 bone("Skeleton_torso_joint_1", "Skeleton_torso_joint_2", 0.0, 0.11, 12.0, None, JointSpec::Root),
                 bone("Skeleton_torso_joint_2", "Skeleton_neck_joint_1", 0.0, 0.12, 22.0, Some(0), ball(0.5, 0.4)),
                 bone("Skeleton_neck_joint_1", "Skeleton_neck_joint_2", 0.11, 0.085, 5.0, Some(1), ball(0.7, 0.8)),
@@ -243,7 +244,7 @@ fn find_joints(
         for (&name, &entity) in &found {
             let local = locals.get(entity).copied().unwrap_or_default();
             rest.insert(name, local);
-            let mut chain = alloc::vec![local];
+            let mut chain = vec![local];
             let mut cursor = entity;
             while let Ok(parent) = parents.get(cursor) {
                 if parent.parent() == root {
@@ -260,7 +261,7 @@ fn find_joints(
         }
         // Parents first, for writing the skeleton back.
         let mut order: Vec<&'static str> = Vec::new();
-        let mut stack = alloc::vec![];
+        let mut stack = vec![];
         for entity in children.iter_descendants(root) {
             if let Some((name, _)) = found.iter().find(|(_, e)| **e == entity) {
                 stack.push(*name);
@@ -351,7 +352,7 @@ fn knock_down(
 
         let mut bodies: Vec<Entity> = Vec::new();
         let mut world: Vec<(Vec3, Quat)> = Vec::new();
-        let layers = CollisionLayers::new(0b10u32, 0b01u32);
+        let layers = CollisionLayers::new(0b10u32, !0b10u32);
         for (index, bone) in rig.spec.bones.iter().enumerate() {
             let joint = rig.joints[bone.from];
             let joint_global = globals.get(joint).copied().unwrap_or_default();
@@ -365,7 +366,7 @@ fn knock_down(
             let capsule_length = (length - 2.0 * bone.radius).max(0.01);
             let capsule = Collider::capsule(bone.radius, capsule_length);
             let mid = local_dir * (length * 0.5);
-            let collider = Collider::compound(alloc::vec![(
+            let collider = Collider::compound(vec![(
                 mid,
                 Quat::from_rotation_arc(Vec3::Y, local_dir),
                 capsule

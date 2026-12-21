@@ -1,0 +1,32 @@
+[package]
+name = "ocak_physics_kit"
+version = "0.20.1"
+edition = "2024"
+description = "Ocak physics kit: a raycast-suspension car, pre-fractured destruction and jointed ragdolls, on top of the engine's `ocak_physics` feature."
+license = "MIT OR Apache-2.0"
+keywords = ["bevy", "ocak", "physics", "gamedev"]
+publish = false
+
+[dependencies]
+# The engine itself. Animation and glTF come with the `ocak` profile.
+bevy = { path = "../..", version = "0.20.1", default-features = false, features = [
+  "ocak",
+  "ocak_physics",
+  "png",
+] }
+
+# The showcase lives with the other examples. Run it with:
+#   cargo run -p ocak_physics_kit --release --example ocak_physics_showcase
+[[example]]
+name = "ocak_physics_showcase"
+path = "../../examples/games/ocak_physics_showcase.rs"
+
+# The 1,000-body workshop and the frame time soak:
+#   cargo run -p ocak_physics_kit --release --example ocak_physics_playground -- --soak 30
+[[example]]
+name = "ocak_physics_playground"
+path = "../../examples/games/ocak_physics_playground.rs"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
