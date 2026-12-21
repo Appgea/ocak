@@ -5841,3 +5841,8 @@ bevy_pbr = { path = "crates/bevy_pbr" }
 bevy_core_pipeline = { path = "crates/bevy_core_pipeline" }
 bevy_sprite_render = { path = "crates/bevy_sprite_render" }
 bevy_ui_render = { path = "crates/bevy_ui_render" }
+
+[[example]]
+name = "ocak_realism"
+path = "examples/3d/ocak_realism.rs"
+required-features = ["ocak", "png"]
