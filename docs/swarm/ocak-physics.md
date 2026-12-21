@@ -32,3 +32,22 @@ Cargo reads registry patches from the consuming workspace root. In a separate pr
 ## Replay limits
 
 The pile uses seed 0x0ca4. Initial transforms and entity creation order are fixed. The same-build replay test compares every translation and rotation for 120 updates and checks the final resting height. Queries and gameplay inputs must be submitted in the same order on the same simulation ticks. Avian's enhanced determinism feature is enabled. Cross-machine lockstep, bit-identical GPU pixels and replay across solver or compiler upgrades have not been verified.
+
+## Measurements and views
+
+On the RTX 4080 at 960×540, the full workshop ran under the 16.67 ms budget in three of four release runs. Each run measured 120 frames with the stack, dominoes, pendulum, ragdoll and car active in the same scene.
+
+| Run | Average frame (ms) | Median GPU frame (ms) |
+| --- | ---: | ---: |
+| First, with capture after timing | 53.969 | 4.438 |
+| Repeat 1 | 9.081 | 1.415 |
+| Repeat 2 | 9.759 | 1.424 |
+| Repeat 3 | 13.598 | 1.447 |
+
+The shared PC showed substantial variation. These are averages over the first part of the simulation. Sustained 60 fps and worst-case frame times remain unverified.
+
+![Domino run, jointed ball, ragdoll at the foot of the stairs and suspension car on the ramp](shots/ocak-physics/workshop.png)
+
+![Ten layers of 100 dynamic blocks at simulation step 150](shots/ocak-physics/pile.png)
+
+Both captures are 960×540. The committed PNGs use 256 colors to keep them small. A second capture differed from the committed images by less than 1.2 intensity levels per channel on average (0–255 scale).
