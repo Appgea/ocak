@@ -1,6 +1,6 @@
 # Raster sunset shadows
 
-The offscreen benchmark compares directional shadow filters at 1920 × 1080 across a 2 km view.
+The daylight preset reduced motion error on the test house wall by 70%. A separate virtual shadow prototype drew finer distant detail, with more shimmer on moving edges.
 
 Decided: use the existing cascade stabilization, blend band, PCSS shader and contact ray march as the starting point. The scene uses generated geometry and a generated alpha mask. It needs no downloaded assets.
 
@@ -69,9 +69,12 @@ The new non-temporal directional PCSS filter keeps its eight weighted taps fixed
 
 In a separate A B B A run, the upstream filter took 1.397 and 1.110 GPU ms per frame. The fixed filter took 1.165 and 1.870 GPU ms. Both allocated 143.66 MiB. The timing spread is too large to claim a speed change. For this isolated comparison the benchmark executable differed only in its embedded shadow shader.
 
+With the fixed shader, the blended PCF comparison measured 0.4905 and 2.3235 GPU ms against 0.6656 and 0.9411 for PCSS. In the contact-ray comparison, PCSS alone took 0.7342 and 0.6963 GPU ms. Adding contacts took 0.8223 and 0.8131 GPU ms and raised live allocations from 135.13 to 143.66 MiB. Peak dedicated process memory rose from 500.68 to 504.26 MiB. Contacts darken the fence crossbars but leave stippling around thin slats.
+
 ![Old and new PCSS on the figure](shots/ocak-shadows/native-kernel.png)
 ![Old and new PCSS on the wall](shots/ocak-shadows/native-kernel-wall.png)
 ![Light-space PCSS through the same camera move](shots/ocak-shadows/native-fixed-motion.png)
+![Fence crossbars with and without contact rays](shots/ocak-shadows/native-contact-fence.png)
 
 ## Virtual pages on the RTX 4080
 
