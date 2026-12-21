@@ -27,6 +27,8 @@ struct Study {
     view: usize,
     frame: usize,
     bench: bool,
+    abba: bool,
+    block: usize,
     dir: Option<PathBuf>,
     target: Option<Handle<Image>>,
     start: Option<Instant>,
@@ -50,7 +52,8 @@ fn main() {
     App::new()
         .insert_resource(Study {
             dir,
-            bench: args.iter().any(|a| a == "--bench"),
+            bench: args.iter().any(|a| a == "--bench" || a == "--abba"),
+            abba: args.iter().any(|a| a == "--abba"),
             clear: args.iter().any(|a| a == "--clear"),
             sky_width: args
                 .iter()
@@ -170,6 +173,11 @@ fn run(
         return;
     }
     let automatic = study.target.is_some();
+    let (warmup, samples, blocks) = if study.abba {
+        (24, 16, 16)
+    } else {
+        (64, 48, 1)
+    };
     if !automatic {
         for (i, key) in [
             KeyCode::Digit1,
@@ -190,7 +198,7 @@ fn run(
         if study.bench {
             println!(
                 "frame time average: {:.4} ms",
-                study.seconds * 1000.0 / (4.0 * 48.0)
+                study.seconds * 1000.0 / (NAMES.len() * samples * blocks) as f64
             );
             for (name, samples) in &mut study.gpu {
                 samples.sort_by(f64::total_cmp);
@@ -219,7 +227,12 @@ fn run(
             (0.49, 0.96, 1.12, -1.7, 0.84),
         ][study.view];
         let (settings, transform) = &mut *camera;
-        settings.clouds = (!study.clear).then(|| CloudLayer {
+        let cloudy = if study.abba {
+            matches!(study.block % 4, 1 | 2)
+        } else {
+            !study.clear
+        };
+        settings.clouds = cloudy.then(|| CloudLayer {
             coverage,
             cloud_type: kind,
             seed: [99, 57, 13, 57][study.view],
@@ -242,10 +255,10 @@ fn run(
         return;
     }
     study.frame += 1;
-    if study.frame == 64 {
+    if study.frame == warmup {
         study.start = Some(Instant::now());
     }
-    if study.frame > 64 {
+    if study.frame > warmup {
         for d in diagnostics.iter() {
             if let Some(name) = d
                 .path()
@@ -268,10 +281,27 @@ fn run(
             }
         }
     }
-    if study.frame < 112 {
+    if study.frame < warmup + samples {
         return;
     }
     study.seconds += study.start.unwrap().elapsed().as_secs_f64();
+    if study.abba {
+        let view = study.view;
+        let block = study.block;
+        for (pass, mut values) in core::mem::take(&mut study.gpu_by_view[view]) {
+            values.sort_by(f64::total_cmp);
+            println!(
+                "block {} {block} {pass}: {:.4} ms",
+                NAMES[view],
+                values[values.len() / 2]
+            );
+        }
+        study.block = (block + 1) % blocks;
+        study.frame = 0;
+        if study.block != 0 {
+            return;
+        }
+    }
     if let Some(dir) = &study.dir {
         let path = dir.join(format!("{}.png", NAMES[study.view]));
         commands
