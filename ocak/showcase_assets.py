@@ -83,9 +83,33 @@ def fetch_models(root):
             fh.write(gltf)
 
 
+# Poly Haven models (CC0, https://polyhaven.com/license). 1k textures, real leaf geometry.
+POLYHAVEN = ["island_tree_02", "island_tree_01", "jacaranda_tree", "shrub_01", "shrub_02", "tree_small_02"]
+
+
+def fetch_polyhaven(root):
+    import json
+
+    for n in POLYHAVEN:
+        out = os.path.join(root, "models", n)
+        if os.path.exists(os.path.join(out, f"{n}_1k.gltf")):
+            continue
+        print("fetch polyhaven", n, flush=True)
+        info = json.loads(get(f"https://api.polyhaven.com/files/{n}"))["gltf"]["1k"]["gltf"]
+        os.makedirs(out, exist_ok=True)
+        for rel, f in info["include"].items():
+            dest = os.path.join(out, *rel.split("/"))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as fh:
+                fh.write(get(f["url"]))
+        with open(os.path.join(out, f"{n}_1k.gltf"), "wb") as fh:
+            fh.write(get(info["url"]))
+
+
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else os.path.join("assets", "ocak_showcase")
     fetch_models(root)
+    fetch_polyhaven(root)
     for name, (asset_id, size) in TEXTURES.items():
         out = os.path.join(root, name)
         if os.path.exists(os.path.join(out, "orm.jpg")):

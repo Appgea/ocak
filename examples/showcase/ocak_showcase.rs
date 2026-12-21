@@ -765,11 +765,6 @@ fn setup_scene(
 
     // ---- Landscape: cypresses, olive trees, hedges, hills ----
     for (x, z, h) in [
-        (-6.5, -9.0, 9.0),
-        (5.5, -10.0, 8.0),
-        (-9.5, -4.0, 7.0),
-        (9.5, -6.0, 6.5),
-        (-13.0, 9.0, 8.0),
         (-22.0, -12.0, 10.0),
         (20.0, -14.0, 9.5),
         (-3.0, 26.0, 7.0),
@@ -778,13 +773,29 @@ fn setup_scene(
     ] {
         s.cypress(Vec3::new(x, 0.0, z), h, &m.cypress);
     }
-    for (x, z, sz, seed) in [
-        (-14.5, 4.0, 1.5, 1.9),
-        (12.0, -9.0, 1.7, 4.0),
-        (-16.0, -9.0, 1.6, 2.7),
-        (-10.0, 20.0, 1.4, 5.1),
+    // Poly Haven trees (CC0): real leaf geometry, 1 to 2 million triangles each.
+    let ph = |name: &str, p: Vec3, scale: f32, yaw: f32| {
+        (
+            WorldAssetRoot(asset_server.load(
+                GltfAssetLabel::Scene(0).from_asset(format!("ocak_showcase/models/{name}/{name}_1k.gltf")),
+            )),
+            Transform::from_translation(p)
+                .with_scale(Vec3::splat(scale))
+                .with_rotation(Quat::from_rotation_y(yaw)),
+        )
+    };
+    // The sun comes from +x +z. A tall tree must keep its shadow line off the house: stay at
+    // least 8 m from the line through the house along (0.83, 0.54).
+    for (name, x, z, sc, yaw) in [
+        ("island_tree_02", -9.5, 2.5, 1.5, 1.9),
+        ("tree_small_02", -11.0, -8.0, 1.3, 0.7),
+        ("island_tree_01", 9.5, -9.0, 1.5, 4.0),
+        ("island_tree_02", -3.0, -12.0, 1.4, 3.1),
+        ("island_tree_01", 2.0, -15.0, 1.3, 5.0),
+        ("island_tree_02", -16.0, -9.0, 1.6, 2.7),
+        ("island_tree_01", -10.0, 20.0, 1.4, 5.1),
     ] {
-        s.tree(Vec3::new(x, 0.0, z), sz, &m.dark_wood, &m.leaf, seed);
+        s.commands.spawn(ph(name, Vec3::new(x, 0.0, z), sc, yaw)).observe(raytrace_gltf);
     }
     // Far trees toward the sun: silhouettes in view 06. Far enough that their shadows miss the house.
     // The sun sits at azimuth 33 degrees from +x. Keep them 9+ degrees off that line, or they
