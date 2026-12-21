@@ -648,6 +648,10 @@ fn point_light(
     let distance_square = dot(light_to_frag, light_to_frag);
     let distance = sqrt(distance_square);
     let rangeAttenuation = getDistanceAttenuation(distance_square, (*light).color_inverse_square_range.w);
+    // A cluster may contain lights whose range does not reach this fragment.
+    if rangeAttenuation == 0.0 {
+        return vec3<f32>(0.0);
+    }
 
     // Base layer
 

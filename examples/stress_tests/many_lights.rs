@@ -1,6 +1,8 @@
 //! Simple benchmark to test rendering many point lights.
 //! Run with `WGPU_SETTINGS_PRIO=webgl2` to restrict to uniform buffers and max 256 lights.
 
+mod offscreen_bench;
+
 use std::f64::consts::PI;
 
 use bevy::{
@@ -17,32 +19,45 @@ use bevy::{
 use rand::{rng, RngExt};
 
 fn main() {
-    App::new()
-        .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    resolution: WindowResolution::new(1920, 1080).with_scale_factor_override(1.0),
-                    title: "many_lights".into(),
-                    present_mode: PresentMode::AutoNoVsync,
-                    ..default()
-                }),
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let shots = args.iter().position(|arg| arg == "--shoot").map(|index| {
+        std::path::PathBuf::from(args.get(index + 1).expect("--shoot needs a directory"))
+    });
+    let bench = shots.is_some() || args.iter().any(|arg| arg == "--bench");
+    let mut app = App::new();
+    if !bench {
+        app.add_systems(Update, move_camera);
+    }
+    app.add_plugins((
+        DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                resolution: WindowResolution::new(1920, 1080).with_scale_factor_override(1.0),
+                title: "many_lights".into(),
+                present_mode: PresentMode::AutoNoVsync,
                 ..default()
             }),
-            FrameTimeDiagnosticsPlugin::default(),
-            LogDiagnosticsPlugin::default(),
-            LogVisibleLights,
-        ))
-        .insert_resource(WinitSettings::continuous())
-        .add_systems(Startup, setup)
-        .add_systems(Update, (move_camera, print_light_count))
-        .run();
+            ..default()
+        }),
+        FrameTimeDiagnosticsPlugin::default(),
+        LogDiagnosticsPlugin::default(),
+        LogVisibleLights,
+    ))
+    .insert_resource(WinitSettings::continuous())
+    .add_systems(Startup, setup)
+    .add_systems(Update, print_light_count);
+    if bench {
+        offscreen_bench::install(&mut app, shots);
+    }
+    app.run();
 }
 
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    benchmark: Option<Res<offscreen_bench::BenchmarkMode>>,
 ) {
+    let bench = benchmark.is_some();
     warn!(include_str!("warning_string.txt"));
 
     const LIGHT_RADIUS: f32 = 0.3;
@@ -78,7 +93,15 @@ fn setup(
             PointLight {
                 range: LIGHT_RADIUS,
                 intensity: LIGHT_INTENSITY,
-                color: Color::hsl(rng.random_range(0.0..360.0), 1.0, 0.5),
+                color: Color::hsl(
+                    if bench {
+                        (i * 137 % 360) as f32
+                    } else {
+                        rng.random_range(0.0..360.0)
+                    },
+                    1.0,
+                    0.5,
+                ),
                 ..default()
             },
             Transform::from_translation((RADIUS as f64 * unit_sphere_p).as_vec3()),

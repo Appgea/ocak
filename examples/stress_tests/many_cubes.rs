@@ -8,6 +8,8 @@
 //!
 //! See `cargo run --example many_cubes --release -- --help` for more options.
 
+mod offscreen_bench;
+
 use std::{f64::consts::PI, str::FromStr};
 
 use argh::FromArgs;
@@ -37,6 +39,14 @@ use rand::{seq::IndexedRandom, RngExt, SeedableRng};
 #[derive(FromArgs, Resource)]
 /// `many_cubes` stress test
 struct Args {
+    /// measure a fixed offscreen view and exit
+    #[argh(switch)]
+    bench: bool,
+
+    /// write the measured offscreen view to this directory
+    #[argh(option)]
+    shoot: Option<std::path::PathBuf>,
+
     /// how the cube instances should be positioned.
     #[argh(option, default = "Layout::Sphere")]
     layout: Layout,
@@ -145,7 +155,9 @@ fn main() {
     .add_systems(Startup, setup)
     .add_systems(Update, print_mesh_count);
 
-    if args.layout != Layout::Dense {
+    if args.bench || args.shoot.is_some() {
+        offscreen_bench::install(&mut app, args.shoot.clone());
+    } else if args.layout != Layout::Dense {
         app.add_systems(Update, move_camera);
     }
 
