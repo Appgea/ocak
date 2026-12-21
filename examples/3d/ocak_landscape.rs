@@ -50,7 +50,10 @@ use bevy::{
     post_process::bloom::Bloom,
     prelude::*,
     render::{
-        render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat},
+        render_resource::{
+            AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat, TextureViewDescriptor,
+            TextureViewDimension,
+        },
         view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
     },
     shader::ShaderRef,
@@ -66,6 +69,10 @@ const WORLD: f32 = 2048.0;
 const HALF: f32 = WORLD * 0.5;
 /// Height grid points per side. Spacing is 2 m.
 const GRID: usize = 1025;
+/// Erosion runs on a grid with half the points per side (4 m cells). Gullies come out wider and
+/// smoother than rills one cell wide, and the run is four times cheaper.
+const ERO_N: usize = (GRID - 1) / 2 + 1;
+const ERO_CELL: f32 = WORLD / (ERO_N as f32 - 1.0);
 const CELL: f32 = WORLD / (GRID as f32 - 1.0);
 /// Terrain chunks per side, and quads per chunk side at full detail.
 const CHUNKS: usize = 16;
@@ -75,6 +82,8 @@ const CHUNK_SIZE: f32 = WORLD / CHUNKS as f32;
 const WATER_Y: f32 = 0.0;
 /// Distances at which a terrain chunk drops to the next level of detail.
 const LOD_DISTANCES: [f32; 3] = [260.0, 620.0, 1300.0];
+/// Snow starts around this altitude (metres), with noise and a slope check.
+const SNOW_LINE: f32 = 300.0;
 /// Grass is baked in cells of this size.
 const GRASS_CELL: f32 = 32.0;
 const GRASS_RADIUS: f32 = 150.0;
@@ -162,8 +171,9 @@ fn ridged_fbm(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
     sum
 }
 
-/// The terrain height in metres at a world position. This is the single source of truth.
-fn terrain_height(p: Vec2, seed: u32) -> f32 {
+/// Land before erosion and before the lake: meadow plus ridged mountains. Returns the height and
+/// the hills value, which the lake bed reuses.
+fn terrain_base(p: Vec2, seed: u32) -> (f32, f32) {
     let warp = Vec2::new(
         noised(p * 0.004, seed ^ 0x51).x,
         noised(p * 0.004 + Vec2::splat(31.7), seed ^ 0x52).x,
@@ -176,7 +186,7 @@ fn terrain_height(p: Vec2, seed: u32) -> f32 {
     let north = smooth(-150.0, -950.0, q.y);
 
     let m = smooth(0.40, 0.98, edge);
-    let ridged = ridged_fbm(q * 0.0028, 6, seed ^ 0x71);
+    let ridged = ridged_fbm(q * 0.0028, 8, seed ^ 0x71);
     // Higher toward the border, so the edge of the world is a wall and never a horizon gap.
     let wall = 0.75 + 0.8 * smooth(0.8, 1.25, edge);
     let mountains = m * wall * (90.0 + 330.0 * ridged * (0.45 + 0.55 * north));
@@ -184,19 +194,19 @@ fn terrain_height(p: Vec2, seed: u32) -> f32 {
     let hills = fbm_eroded(q * 0.0042, 6, seed ^ 0x81);
     let meadow = 9.0 + hills * 48.0 * (0.4 + 0.6 * smooth(0.1, 0.7, edge));
 
-    let mut h = meadow + mountains;
+    (meadow + mountains, hills)
+}
 
+/// Cut the lake into the eroded land and add fine bumps so the 2 m mesh is not glassy.
+fn terrain_finish(land: f32, hills: f32, p: Vec2, seed: u32) -> f32 {
     // A lake with an uneven shore.
     let lake_center = Vec2::new(-60.0, 60.0);
     let d = ((p - lake_center) * Vec2::new(1.0, 1.35)).length()
         * (1.0 + 0.25 * noised(p * 0.0034, seed ^ 0x91).x);
     let basin = smooth(480.0, 200.0, d);
     let bed = -26.0 + hills * 14.0;
-    h = lerp(h, bed, basin);
-
-    // Fine bumps so the 2 m mesh is not glassy.
-    h += noised(p * 0.045, seed ^ 0xa1).x * 0.10 + noised(p * 0.13, seed ^ 0xa2).x * 0.04;
-    h
+    let h = lerp(land, bed, basin);
+    h + noised(p * 0.045, seed ^ 0xa1).x * 0.10 + noised(p * 0.13, seed ^ 0xa2).x * 0.04
 }
 
 /// A small deterministic random number generator.
@@ -226,33 +236,524 @@ impl Rng {
 // Heightfield
 // ---------------------------------------------------------------------------------------------
 
+/// Fill a grid in parallel. `f(col, row)` gives the value of one cell.
+fn par_grid<T: Copy + Default + Send>(f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
+    let mut out = vec![T::default(); GRID * GRID];
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+    let rows_per = GRID.div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|s| {
+        for (ci, chunk) in out.chunks_mut(rows_per * GRID).enumerate() {
+            s.spawn(move || {
+                for (k, v) in chunk.iter_mut().enumerate() {
+                    *v = f(k % GRID, ci * rows_per + k / GRID);
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Settings for the erosion run. `OCAK_ERO="iters=300,rain=0.01,..."` overrides them for tuning.
+#[derive(Clone, Debug)]
+struct ErosionConfig {
+    iters: u32,
+    dt: f32,
+    rain: f32,
+    evap: f32,
+    kc: f32,
+    ks: f32,
+    kd: f32,
+    talus_soft: f32,
+    talus_hard: f32,
+    thermal: f32,
+    dmax: f32,
+}
+
+impl ErosionConfig {
+    fn from_env() -> Self {
+        let mut c = Self {
+            iters: 400,
+            dt: 0.05,
+            rain: 0.012,
+            evap: 0.4,
+            kc: 0.35,
+            ks: 0.5,
+            kd: 0.5,
+            talus_soft: 0.75,
+            talus_hard: 1.9,
+            thermal: 0.5,
+            dmax: 0.6,
+        };
+        if let Ok(v) = std::env::var("OCAK_ERO") {
+            for kv in v.split(',') {
+                let Some((k, val)) = kv.split_once('=') else { continue };
+                let Ok(x) = val.parse::<f32>() else { continue };
+                match k {
+                    "iters" => c.iters = x as u32,
+                    "dt" => c.dt = x,
+                    "rain" => c.rain = x,
+                    "evap" => c.evap = x,
+                    "kc" => c.kc = x,
+                    "ks" => c.ks = x,
+                    "kd" => c.kd = x,
+                    "talus_soft" => c.talus_soft = x,
+                    "talus_hard" => c.talus_hard = x,
+                    "thermal" => c.thermal = x,
+                    "dmax" => c.dmax = x,
+                    _ => {}
+                }
+            }
+        }
+        c
+    }
+}
+
+struct ErosionOutput {
+    height: Vec<f32>,
+    /// Summed water discharge per cell over the run.
+    flow: Vec<f32>,
+    gpu_ms: f32,
+}
+
+/// Hydraulic and thermal erosion on the GPU, on a second wgpu device so the render app is not
+/// touched. Deterministic for one seed on one GPU. The result is read back to the CPU.
+fn erode_on_gpu(h0: &[f32], seed: u32, cfg: &ErosionConfig) -> Result<ErosionOutput, String> {
+    use bevy::render::{
+        render_resource::{
+            BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, BufferBindingType,
+            BufferDescriptor, BufferUsages, CommandEncoderDescriptor, ComputePassDescriptor,
+            MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor, PollType,
+            RawComputePipelineDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages,
+        },
+        renderer::initialize_renderer,
+        settings::{Backends, WgpuSettings},
+    };
+    let started = Instant::now();
+    let mut settings = WgpuSettings::default();
+    settings.limits.max_storage_buffers_per_shader_stage = 16;
+    let backends = settings.backends.unwrap_or(Backends::all());
+    let resources = bevy::tasks::block_on(initialize_renderer(backends, None, &settings));
+    let (device, queue) = (resources.0, resources.1);
+    let n = ERO_N;
+    let count = n * n;
+    let bytes = |elem: usize| (count * elem) as u64;
+
+    let make = |label: &str, elem: usize, extra: BufferUsages| {
+        device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size: bytes(elem),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST | extra,
+            mapped_at_creation: false,
+        })
+    };
+    let ubuf = device.create_buffer(&BufferDescriptor {
+        label: Some("erosion params"),
+        size: 64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let b = make("b", 4, BufferUsages::empty());
+    let d = make("d", 4, BufferUsages::empty());
+    let s = make("s", 4, BufferUsages::empty());
+    let s2 = make("s2", 4, BufferUsages::empty());
+    let fl = make("fl", 16, BufferUsages::empty());
+    let vel = make("vel", 8, BufferUsages::empty());
+    let h2 = make("h2", 4, BufferUsages::empty());
+    let acc = make("acc", 8, BufferUsages::empty());
+    let h0b = make("h0", 4, BufferUsages::empty());
+    let hard = make("hard", 4, BufferUsages::empty());
+    let bufs = [&b, &d, &s, &s2, &fl, &vel, &h2, &acc, &h0b, &hard];
+    queue.write_buffer(&b, 0, &h0.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+
+    let entries: Vec<BindGroupLayoutEntry> = (0..11u32)
+        .map(|i| BindGroupLayoutEntry {
+            binding: i,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: if i == 0 {
+                    BufferBindingType::Uniform
+                } else {
+                    BufferBindingType::Storage { read_only: false }
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect();
+    let layout = device.create_bind_group_layout("erosion", &entries);
+    let pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(layout.value())],
+        immediate_size: 0,
+    });
+    let bg_entries: Vec<BindGroupEntry> = std::iter::once(BindGroupEntry {
+        binding: 0,
+        resource: ubuf.as_entire_binding(),
+    })
+    .chain(bufs.iter().enumerate().map(|(i, buf)| BindGroupEntry {
+        binding: i as u32 + 1,
+        resource: BindingResource::Buffer(buf.as_entire_buffer_binding()),
+    }))
+    .collect();
+    let bind_group = device.create_bind_group("erosion", &layout, &bg_entries);
+    let module = device.create_and_validate_shader_module(ShaderModuleDescriptor {
+        label: Some("erosion"),
+        source: ShaderSource::Wgsl(
+            // OCAK_ERO_LIVE reads the shader from disk, so it can be tuned without a rebuild.
+            std::env::var("OCAK_ERO_LIVE")
+                .ok()
+                .and_then(|_| {
+                    std::fs::read_to_string(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/assets/shaders/ocak_landscape/erosion.wgsl"
+                    ))
+                    .ok()
+                })
+                .unwrap_or_else(|| include_str!("../../assets/shaders/ocak_landscape/erosion.wgsl").to_string())
+                .into(),
+        ),
+    });
+    let pipe = |entry: &str| {
+        device.create_compute_pipeline(&RawComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pl_layout),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    };
+    let (k_init, k_rain, k_flux, k_water) = (pipe("k_init"), pipe("k_rain"), pipe("k_flux"), pipe("k_water"));
+    let (k_erode, k_advect, k_copy_s) = (pipe("k_erode"), pipe("k_advect"), pipe("k_copy_s"));
+    let (k_thermal, k_copy_h, k_finish) = (pipe("k_thermal"), pipe("k_copy_h"), pipe("k_finish"));
+
+    let groups = (n as u32).div_ceil(16);
+    let write_params = |iter: u32| {
+        let mut w: Vec<u8> = Vec::with_capacity(64);
+        for v in [n as u32, iter, seed, 0] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [
+            cfg.dt, cfg.rain, cfg.evap, cfg.kc, cfg.ks, cfg.kd, ERO_CELL, 9.81, cfg.talus_soft,
+            cfg.talus_hard, cfg.thermal, cfg.dmax,
+        ] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(&ubuf, 0, &w);
+    };
+    let run = |pipes: &[&bevy::render::render_resource::ComputePipeline]| {
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_compute_pass(&ComputePassDescriptor::default());
+            pass.set_bind_group(0, &*bind_group, &[]);
+            for p in pipes {
+                pass.set_pipeline(p);
+                pass.dispatch_workgroups(groups, groups, 1);
+            }
+        }
+        queue.submit(std::iter::once(enc.finish()));
+    };
+    write_params(0);
+    run(&[&k_init]);
+    for it in 0..cfg.iters {
+        write_params(it);
+        run(&[
+            &k_rain, &k_flux, &k_water, &k_erode, &k_advect, &k_copy_s, &k_thermal, &k_copy_h,
+        ]);
+        if it % 64 == 63 {
+            let _ = device.poll(PollType::wait_indefinitely());
+        }
+    }
+    // A few thermal passes to settle, then drop the remaining sediment.
+    for it in 0..6 {
+        write_params(cfg.iters + it);
+        run(&[&k_thermal, &k_copy_h]);
+    }
+    run(&[&k_finish]);
+
+    // Read back height and flow.
+    let read = |src: &bevy::render::render_resource::Buffer, elem: usize| -> Vec<f32> {
+        let staging = device.create_buffer(&BufferDescriptor {
+            label: Some("staging"),
+            size: bytes(elem),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(src, 0, &staging, 0, bytes(elem));
+        queue.submit(std::iter::once(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(MapMode::Read, move |r| {
+            tx.send(r).ok();
+        });
+        let _ = device.poll(PollType::wait_indefinitely());
+        rx.recv().expect("map callback").expect("map buffer");
+        let data = staging.slice(..).get_mapped_range().expect("mapped range");
+        let out: Vec<f32> = data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        drop(data);
+        staging.unmap();
+        out
+    };
+    let height = read(&b, 4);
+    let acc2 = read(&acc, 8);
+    let flow: Vec<f32> = acc2.chunks_exact(2).map(|c| c[0]).collect();
+    Ok(ErosionOutput {
+        height,
+        flow,
+        gpu_ms: started.elapsed().as_secs_f32() * 1000.0,
+    })
+}
+
+/// Maps derived from the erosion run, one value per height grid cell, all in 0..1.
+struct TerrainMaps {
+    /// Where water ran: gullies and streams.
+    flow: Vec<f32>,
+    /// Where eroded soil settled: fans and valley floors.
+    deposit: Vec<f32>,
+    /// Where erosion cut the ground down to rock.
+    cut: Vec<f32>,
+    /// 0.5 is flat, below is a ridge or convex, above is a hollow.
+    concave: Vec<f32>,
+}
+
+impl TerrainMaps {
+    fn blank() -> Self {
+        let z = vec![0.0; GRID * GRID];
+        Self {
+            flow: z.clone(),
+            deposit: z.clone(),
+            cut: z,
+            concave: vec![0.5; GRID * GRID],
+        }
+    }
+}
+
+/// Full grid to erosion grid: every second point, lightly filtered.
+fn down2(src: &[f32]) -> Vec<f32> {
+    let at = |x: i32, y: i32| src[y.clamp(0, GRID as i32 - 1) as usize * GRID + x.clamp(0, GRID as i32 - 1) as usize];
+    let mut out = vec![0.0; ERO_N * ERO_N];
+    for j in 0..ERO_N {
+        for i in 0..ERO_N {
+            let (x, y) = (2 * i as i32, 2 * j as i32);
+            let mut s = 0.0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let w = (2 - dx.abs()) * (2 - dy.abs());
+                    s += at(x + dx, y + dy) * w as f32;
+                }
+            }
+            out[j * ERO_N + i] = s / 16.0;
+        }
+    }
+    out
+}
+
+/// Erosion grid back to the full grid, bilinear.
+fn up2(src: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0; GRID * GRID];
+    let at = |i: usize, j: usize| src[j.min(ERO_N - 1) * ERO_N + i.min(ERO_N - 1)];
+    for y in 0..GRID {
+        for x in 0..GRID {
+            let (i, j) = (x / 2, y / 2);
+            let (fx, fy) = ((x % 2) as f32 * 0.5, (y % 2) as f32 * 0.5);
+            let a = lerp(at(i, j), at(i + 1, j), fx);
+            let b = lerp(at(i, j + 1), at(i + 1, j + 1), fx);
+            out[y * GRID + x] = lerp(a, b, fy);
+        }
+    }
+    out
+}
+
+fn percentile(v: &[f32], q: f32) -> f32 {
+    let mut s: Vec<f32> = v.iter().step_by(3).copied().collect();
+    s.sort_by(|a, b| a.total_cmp(b));
+    s[((s.len() - 1) as f32 * q) as usize]
+}
+
+fn box_blur(src: &[f32], r: i32) -> Vec<f32> {
+    // Separable box blur with a running sum, clamped edges.
+    let n = GRID as i32;
+    let mut tmp = vec![0.0f32; src.len()];
+    let mut out = vec![0.0f32; src.len()];
+    let w = (2 * r + 1) as f32;
+    for y in 0..n {
+        let row = (y * n) as usize;
+        let mut sum = 0.0;
+        for k in -r..=r {
+            sum += src[row + k.clamp(0, n - 1) as usize];
+        }
+        for x in 0..n {
+            tmp[row + x as usize] = sum / w;
+            sum += src[row + (x + r + 1).clamp(0, n - 1) as usize];
+            sum -= src[row + (x - r).clamp(0, n - 1) as usize];
+        }
+    }
+    for x in 0..n {
+        let mut sum = 0.0;
+        for k in -r..=r {
+            sum += tmp[(k.clamp(0, n - 1) * n + x) as usize];
+        }
+        for y in 0..n {
+            out[(y * n + x) as usize] = sum / w;
+            sum += tmp[((y + r + 1).clamp(0, n - 1) * n + x) as usize];
+            sum -= tmp[((y - r).clamp(0, n - 1) * n + x) as usize];
+        }
+    }
+    out
+}
+
+impl TerrainMaps {
+    fn from_erosion(base: &[f32], eroded: &[f32], flow_raw: &[f32], final_h: &[f32]) -> Self {
+        // Flow: log-compress, scaled so the top 0.3% of cells saturate.
+        let hi = percentile(flow_raw, 0.997).max(1e-6);
+        let lo = percentile(flow_raw, 0.5).max(1e-7);
+        let flow: Vec<f32> = flow_raw
+            .iter()
+            .map(|&f| (((f / lo).max(1.0)).ln() / (hi / lo).max(1.001).ln()).clamp(0.0, 1.0))
+            .collect();
+        let flow = box_blur(&flow, 1);
+        // Net change from erosion: positive soil gain is deposit, loss is cut.
+        let diff: Vec<f32> = eroded.iter().zip(base).map(|(a, b)| a - b).collect();
+        let gain = |x: f32| (x / 6.0).clamp(0.0, 1.0);
+        let loss = |x: f32| (-x / 14.0).clamp(0.0, 1.0);
+        let deposit = box_blur(&diff.iter().map(|&x| gain(x)).collect::<Vec<_>>(), 1);
+        let cut = box_blur(&diff.iter().map(|&x| loss(x)).collect::<Vec<_>>(), 1);
+        // Curvature: height difference to a wide average. Hollows are above their surroundings.
+        let wide = box_blur(final_h, 5);
+        let concave: Vec<f32> = final_h
+            .iter()
+            .zip(&wide)
+            .map(|(h, w)| (0.5 + (w - h) * 0.22).clamp(0.0, 1.0))
+            .collect();
+        Self { flow, deposit, cut, concave }
+    }
+
+    /// RGBA8: flow, deposit, cut, concave.
+    fn to_image(&self) -> Image {
+        let mut data = Vec::with_capacity(GRID * GRID * 4);
+        for i in 0..GRID * GRID {
+            for v in [self.flow[i], self.deposit[i], self.cut[i], self.concave[i]] {
+                data.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+        }
+        grid_image(data, TextureFormat::Rgba8Unorm)
+    }
+}
+
+/// A GRID x GRID RGBA8 image with a box-filtered mip chain and clamped edges.
+fn grid_image(data: Vec<u8>, format: TextureFormat) -> Image {
+    let mut img = Image::new(
+        Extent3d {
+            width: GRID as u32,
+            height: GRID as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        format,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    // Mips: plain averages, these are data and not colour.
+    let (mut w, mut h) = (GRID, GRID);
+    let mut level = img.data.take().unwrap();
+    let mut all = level.clone();
+    let mut levels = 1;
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                for c in 0..4 {
+                    let mut sum = 0u32;
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (x * 2 + dx).min(w - 1);
+                        let sy = (y * 2 + dy).min(h - 1);
+                        sum += level[(sy * w + sx) * 4 + c] as u32;
+                    }
+                    next[(y * nw + x) * 4 + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        level = next;
+        w = nw;
+        h = nh;
+        all.extend_from_slice(&level);
+        levels += 1;
+    }
+    img.data = Some(all);
+    img.texture_descriptor.mip_level_count = levels;
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    img
+}
+
 #[derive(Resource)]
 struct Heightfield {
     h: Vec<f32>,
+    maps: TerrainMaps,
+    /// Height before erosion, for before and after pictures.
+    base: Vec<f32>,
     seed: u32,
 }
 
 impl Heightfield {
     fn generate(seed: u32) -> Self {
-        let mut h = vec![0.0f32; GRID * GRID];
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(16);
-        let rows_per = GRID.div_ceil(threads);
-        std::thread::scope(|s| {
-            for (ci, chunk) in h.chunks_mut(rows_per * GRID).enumerate() {
-                s.spawn(move || {
-                    for (k, v) in chunk.iter_mut().enumerate() {
-                        let row = ci * rows_per + k / GRID;
-                        let col = k % GRID;
-                        let p = Vec2::new(col as f32 * CELL - HALF, row as f32 * CELL - HALF);
-                        *v = terrain_height(p, seed);
-                    }
-                });
+        let started = Instant::now();
+        let world = |col: usize, row: usize| Vec2::new(col as f32 * CELL - HALF, row as f32 * CELL - HALF);
+        let base_hills: Vec<(f32, f32)> = {
+            let hs = par_grid(|c, r| terrain_base(world(c, r), seed).0);
+            let hills = par_grid(|c, r| terrain_base(world(c, r), seed).1);
+            hs.into_iter().zip(hills).collect()
+        };
+        let base: Vec<f32> = base_hills.iter().map(|v| v.0).collect();
+        println!("base heights: {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
+
+        let cfg = ErosionConfig::from_env();
+        let skip = std::env::var("OCAK_DEBUG").is_ok_and(|v| v.contains("noerosion"));
+        let mut land = base.clone();
+        let mut flow_raw = None;
+        if !skip {
+            let coarse = down2(&base);
+            match erode_on_gpu(&coarse, seed, &cfg) {
+                Ok(out) => {
+                    println!("erosion: {} iterations in {:.0} ms", cfg.iters, out.gpu_ms);
+                    // Only the change carries over, so the 2 m detail of the base stays.
+                    let delta: Vec<f32> = out.height.iter().zip(&coarse).map(|(a, b)| a - b).collect();
+                    let delta = up2(&delta);
+                    let strength: f32 = std::env::var("OCAK_ERO_STRENGTH")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1.0);
+                    land = base.iter().zip(&delta).map(|(b, d)| b + d * strength).collect();
+                    flow_raw = Some(up2(&out.flow));
+                }
+                Err(e) => eprintln!("erosion failed, using the uneroded land: {e}"),
             }
+        }
+        let eroded = land.clone();
+        let h = par_grid(|c, r| {
+            let i = r * GRID + c;
+            terrain_finish(land[i], base_hills[i].1, world(c, r), seed)
         });
-        Self { h, seed }
+        let maps = match flow_raw {
+            Some(flow) => TerrainMaps::from_erosion(&base, &eroded, &flow, &h),
+            None => TerrainMaps::blank(),
+        };
+        Self { h, maps, base, seed }
     }
 
     fn at(&self, ix: i32, iz: i32) -> f32 {
@@ -307,28 +808,33 @@ impl Heightfield {
 /// plain rock (triplanar in world space) so scattered boulders match the cliffs.
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 struct TerrainExt {
-    #[texture(100)]
+    /// Layers: 0 grass, 1 rock, 2 dirt, 3 snow, 4 scree. Base colour (sRGB).
+    #[texture(100, dimension = "2d_array")]
     #[sampler(101)]
-    grass_diff: Handle<Image>,
-    #[texture(102)]
-    grass_nor: Handle<Image>,
-    #[texture(103)]
-    rock_diff: Handle<Image>,
+    diff: Handle<Image>,
+    /// Normal maps (OpenGL).
+    #[texture(102, dimension = "2d_array")]
+    nor: Handle<Image>,
+    /// R ambient occlusion, G roughness, B height.
+    #[texture(103, dimension = "2d_array")]
+    arm: Handle<Image>,
+    /// What erosion left behind: flow, deposit, cut, concave.
     #[texture(104)]
-    rock_nor: Handle<Image>,
-    #[texture(105)]
-    dirt_diff: Handle<Image>,
-    #[texture(106)]
-    dirt_nor: Handle<Image>,
-    #[uniform(107)]
+    maps: Handle<Image>,
+    #[uniform(105)]
     params: TerrainParams,
+    /// Far colour of the ground in rgb, tree canopy density in alpha.
+    #[texture(106)]
+    colors: Handle<Image>,
 }
 
 #[derive(ShaderType, Debug, Clone)]
 struct TerrainParams {
-    /// Metres per texture repeat: x grass, y rock, z dirt, w large-scale variation.
+    /// Metres per texture repeat: x grass, y rock, z dirt, w snow.
     tiling: Vec4,
-    /// x water level, y mode (0 terrain, 1 rock object), z snow line, w unused.
+    /// x scree, y rock detail, z large-scale variation, w half world size.
+    tiling2: Vec4,
+    /// x water level, y mode (0 terrain, 1 rock object), z snow line, w debug.
     levels: Vec4,
 }
 
@@ -348,6 +854,9 @@ struct WaterExt {
     params: WaterParams,
     #[texture(103, sample_type = "float", filterable = false)]
     heights: Handle<Image>,
+    /// Far colour of the land, for the reflection of the shore and the mountains.
+    #[texture(104)]
+    colors: Handle<Image>,
 }
 
 #[derive(ShaderType, Debug, Clone)]
@@ -413,6 +922,127 @@ fn material_texture(bytes: &[u8], srgb: bool) -> Image {
     img.data = Some(all);
     img.texture_descriptor.mip_level_count = levels;
     img
+}
+
+/// Decode a 1k JPEG to RGBA8 pixels.
+fn decode_rgba(bytes: &[u8], srgb: bool) -> Vec<u8> {
+    let img = Image::from_buffer(
+        bytes,
+        ImageType::Extension("jpg"),
+        CompressedImageFormats::NONE,
+        srgb,
+        ImageSampler::Default,
+        RenderAssetUsages::MAIN_WORLD,
+    )
+    .expect("decode texture");
+    assert_eq!((img.width(), img.height()), (1024, 1024), "layers must be 1k");
+    img.data.expect("texture data")
+}
+
+/// A 2D array texture from equally sized RGBA8 layers, with a full mip chain per layer.
+fn texture_array(layers: &[Vec<u8>], kind: MaterialMip, srgb: bool) -> Image {
+    const S: usize = 1024;
+    let mut all = Vec::new();
+    let mut levels = 1;
+    for layer in layers {
+        let (mut w, mut h) = (S, S);
+        let mut level = layer.clone();
+        all.extend_from_slice(&level);
+        levels = 1;
+        while w > 1 || h > 1 {
+            level = kind.downsample(&level, w, h);
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            all.extend_from_slice(&level);
+            levels += 1;
+        }
+    }
+    let format = if srgb {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        TextureFormat::Rgba8Unorm
+    };
+    let mut img = Image::new_fill(
+        Extent3d {
+            width: S as u32,
+            height: S as u32,
+            depth_or_array_layers: layers.len() as u32,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        format,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.data = Some(all);
+    img.texture_descriptor.mip_level_count = levels;
+    img.sampler = material_sampler();
+    img.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..default()
+    });
+    img
+}
+
+macro_rules! layer_bytes {
+    ($name:literal, $kind:literal) => {
+        include_bytes!(concat!("../../assets/ocak_landscape/", $name, "_", $kind, ".jpg")) as &[u8]
+    };
+}
+
+/// The three texture arrays of the terrain: colour, normals, and AO/roughness/height.
+fn terrain_textures() -> (Image, Image, Image) {
+    // Order must match the layer constants in terrain.wesl: grass, rock, dirt, snow, scree.
+    let diff: Vec<Vec<u8>> = [
+        layer_bytes!("grass", "diff"),
+        layer_bytes!("rock", "diff"),
+        layer_bytes!("dirt", "diff"),
+        layer_bytes!("snow", "diff"),
+        layer_bytes!("scree", "diff"),
+    ]
+    .iter()
+    .map(|b| decode_rgba(b, true))
+    .collect();
+    let nor: Vec<Vec<u8>> = [
+        layer_bytes!("grass", "nor_gl"),
+        layer_bytes!("rock", "nor_gl"),
+        layer_bytes!("dirt", "nor_gl"),
+        layer_bytes!("snow", "nor_gl"),
+        layer_bytes!("scree", "nor_gl"),
+    ]
+    .iter()
+    .map(|b| decode_rgba(b, false))
+    .collect();
+    let arm_src = [
+        layer_bytes!("grass", "arm"),
+        layer_bytes!("rock", "arm"),
+        layer_bytes!("dirt", "arm"),
+        layer_bytes!("snow", "arm"),
+        layer_bytes!("scree", "arm"),
+    ];
+    let disp_src = [
+        layer_bytes!("grass", "disp"),
+        layer_bytes!("rock", "disp"),
+        layer_bytes!("dirt", "disp"),
+        layer_bytes!("snow", "disp"),
+        layer_bytes!("scree", "disp"),
+    ];
+    let arm: Vec<Vec<u8>> = arm_src
+        .iter()
+        .zip(disp_src.iter())
+        .map(|(a, d)| {
+            let mut a = decode_rgba(a, false);
+            let d = decode_rgba(d, false);
+            for (pa, pd) in a.chunks_exact_mut(4).zip(d.chunks_exact(4)) {
+                pa[2] = pd[0];
+            }
+            a
+        })
+        .collect();
+    (
+        texture_array(&diff, MaterialMip::Srgb, true),
+        texture_array(&nor, MaterialMip::TangentNormal, false),
+        texture_array(&arm, MaterialMip::Linear, false),
+    )
 }
 
 /// A tileable normal map from wrapped fBm noise. Ridged octaves give choppy crests.
@@ -699,6 +1329,128 @@ fn build_chunk_mesh(hf: &Heightfield, cx: usize, cz: usize, lod: usize) -> Mesh 
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
     .with_inserted_indices(Indices::U32(idx))
+}
+
+/// Height of the land beyond the world edge: it starts at the edge height and turns into big,
+/// smooth mountain ranges that fade toward the horizon.
+fn far_height(p: Vec2, seed: u32, hf: &Heightfield) -> f32 {
+    let d = (p.x.abs().max(p.y.abs()) - HALF).max(0.0);
+    let inside = Vec2::new(p.x.clamp(-HALF, HALF), p.y.clamp(-HALF, HALF));
+    let edge_h = hf.sample(inside);
+    let near = terrain_base(p, seed).0;
+    let ridged = ridged_fbm(p * 0.00042, 6, seed ^ 0x72);
+    let broad = 0.5 + 0.5 * noised(p * 0.0003, seed ^ 0x73).x;
+    let big = 110.0 + 560.0 * ridged * (0.45 + 0.55 * broad);
+    let far = lerp(near, big, smooth(0.0, 1800.0, d)) * (1.0 - 0.45 * smooth(4000.0, 14000.0, d));
+    lerp(edge_h, far, smooth(0.0, 160.0, d))
+}
+
+/// A ring of land around the world: square rings that grow geometrically, so detail is dense
+/// near the edge and coarse at the horizon. The inner edge has a skirt that hides the seam.
+fn build_far_ring(hf: &Heightfield, seed: u32) -> Mesh {
+    const RINGS: usize = 34;
+    const PER_SIDE: usize = 96;
+    let outer = 13_000.0f32;
+    let ratio = (outer / HALF).powf(1.0 / RINGS as f32);
+    let ring_pos = |k: usize, t: usize| -> Vec2 {
+        let s = HALF * ratio.powi(k as i32);
+        let side = (t / PER_SIDE) % 4;
+        let u = (t % PER_SIDE) as f32 / PER_SIDE as f32;
+        match side {
+            0 => Vec2::new(-s + 2.0 * s * u, -s),
+            1 => Vec2::new(s, -s + 2.0 * s * u),
+            2 => Vec2::new(s - 2.0 * s * u, s),
+            _ => Vec2::new(-s, s - 2.0 * s * u),
+        }
+    };
+    let n = PER_SIDE * 4;
+    let mut m = MeshData::default();
+    let mut grid = vec![0u32; (RINGS + 1) * n];
+    for k in 0..=RINGS {
+        for t in 0..n {
+            let p = ring_pos(k, t);
+            grid[k * n + t] = m.vertex(Vec3::new(p.x, far_height(p, seed, hf), p.y), Vec4::ONE);
+        }
+    }
+    for k in 0..RINGS {
+        for t in 0..n {
+            let t1 = (t + 1) % n;
+            let (a, b) = (grid[k * n + t], grid[k * n + t1]);
+            let (c, d) = (grid[(k + 1) * n + t], grid[(k + 1) * n + t1]);
+            m.tri_facing(a, b, c, Vec3::Y);
+            m.tri_facing(b, d, c, Vec3::Y);
+        }
+    }
+    m.smooth_normals();
+    // Skirt under the inner edge, with its own vertices so the normals stay clean.
+    let mut top = Vec::new();
+    let mut low = Vec::new();
+    for t in 0..n {
+        let p = ring_pos(0, t);
+        let y = m.pos[grid[t] as usize][1];
+        let nor = m.nor[grid[t] as usize];
+        top.push(m.vertex(Vec3::new(p.x, y, p.y), Vec4::ONE));
+        low.push(m.vertex(Vec3::new(p.x, y - 40.0, p.y), Vec4::ONE));
+        m.nor[top[t] as usize] = nor;
+        m.nor[low[t] as usize] = nor;
+    }
+    for t in 0..n {
+        let t1 = (t + 1) % n;
+        let c = Vec3::from(m.pos[top[t] as usize]);
+        let out = Vec3::new(c.x, 0.0, c.z);
+        m.tri_facing(top[t], top[t1], low[t], out);
+        m.tri_facing(top[t1], low[t1], low[t], out);
+    }
+    m.into_mesh()
+}
+
+/// A linear albedo guess for the ground at each cell, with canopy density in alpha. The water
+/// reflection and the far forest read it. Rules follow the terrain shader and the tree scatter.
+fn far_color_map(hf: &Heightfield, seed: u32, snow_line: f32) -> Image {
+    let rows = par_grid(|c, r| {
+        let p = Vec2::new(c as f32 * CELL - HALF, r as f32 * CELL - HALF);
+        let i = r * GRID + c;
+        let h = hf.h[i];
+        let slope = 1.0 - hf.normal_at_index(c as i32, r as i32).y;
+        let (flow, deposit, cut) = (hf.maps.flow[i], hf.maps.deposit[i], hf.maps.cut[i]);
+        let concave = hf.maps.concave[i];
+        let big = 0.5 + 0.5 * noised(p * 0.0045, seed ^ 0xe1).x;
+        let mut rock = smooth(0.20, 0.36, slope);
+        rock = rock.max(cut * smooth(0.06, 0.2, slope) * 0.9);
+        rock = rock.max(smooth(230.0, 360.0, h + (big - 0.5) * 70.0) * 0.8);
+        let scree = smooth(0.12, 0.30, slope) * (1.0 - smooth(0.34, 0.5, slope)) * (0.35 + 0.65 * deposit * 2.0).min(1.0);
+        let dirt = (smooth(0.3, 0.75, flow) * (1.0 - smooth(0.15, 0.3, slope))).max(1.0 - smooth(0.2, 2.4, h));
+        let line = snow_line + (big - 0.5) * 70.0 - (concave - 0.5) * 90.0;
+        let snow = smooth(line - 20.0, line + 35.0, h) * (1.0 - smooth(0.30, 0.62, slope));
+        let grass = (1.0 - smooth(130.0, 230.0, h)) * (1.0 - smooth(0.16, 0.30, slope));
+        let mix3 = |g: Vec3, ro: Vec3, d: Vec3, s: Vec3| {
+            let wsum = (grass + rock + dirt + scree).max(0.001);
+            (g * grass + ro * rock + d * dirt + s * scree) / wsum
+        };
+        let ground = mix3(
+            Vec3::new(0.13, 0.20, 0.045),
+            Vec3::new(0.17, 0.165, 0.16),
+            Vec3::new(0.15, 0.11, 0.07),
+            Vec3::new(0.18, 0.16, 0.13),
+        );
+        let col = ground.lerp(Vec3::new(0.78, 0.80, 0.84), snow);
+        // Canopy density from the same noise as the tree scatter.
+        let forest = 0.5 + 0.5 * noised(p * 0.0055, seed ^ 0xc1).x + 0.25 * noised(p * 0.021, seed ^ 0xc2).x;
+        let canopy = smooth(0.50, 0.85, forest)
+            * (1.0 - smooth(120.0, 190.0, h))
+            * (1.0 - smooth(0.10, 0.15, slope))
+            * smooth(1.5, 3.0, h);
+        (col, canopy)
+    });
+    let srgb8 = |v: f32| {
+        let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    };
+    let mut data = Vec::with_capacity(GRID * GRID * 4);
+    for (col, canopy) in rows {
+        data.extend_from_slice(&[srgb8(col.x), srgb8(col.y), srgb8(col.z), (canopy.clamp(0.0, 1.0) * 255.0 + 0.5) as u8]);
+    }
+    grid_image(data, TextureFormat::Rgba8UnormSrgb)
 }
 
 /// A tapered ring tube (trunk) from `y0` to `y1`, closed at the top.
@@ -1030,7 +1782,108 @@ const VIEWS: &[View] = &[
 // Main
 // ---------------------------------------------------------------------------------------------
 
+/// `--erosion-lab DIR`: run only the height generation and write pictures of it. Fast to iterate.
+fn erosion_lab(dir: &str) {
+    let seed = std::env::args()
+        .skip_while(|a| a != "--seed")
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1337);
+    let t = Instant::now();
+    let hf = Heightfield::generate(seed);
+    println!("lab: generated in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+    std::fs::create_dir_all(dir).ok();
+    let shade = |h: &[f32]| -> Vec<u8> {
+        let n = GRID as i32;
+        let at = |x: i32, y: i32| h[(y.clamp(0, n - 1) * n + x.clamp(0, n - 1)) as usize];
+        let light = Vec3::new(-0.6, 0.55, -0.5).normalize();
+        let mut out = Vec::with_capacity(GRID * GRID * 4);
+        for y in 0..n {
+            for x in 0..n {
+                let dx = (at(x + 1, y) - at(x - 1, y)) / (2.0 * CELL);
+                let dz = (at(x, y + 1) - at(x, y - 1)) / (2.0 * CELL);
+                let nrm = Vec3::new(-dx, 1.0, -dz).normalize();
+                let l = nrm.dot(light).clamp(0.0, 1.0).powf(0.8);
+                let v = (l * 255.0) as u8;
+                let tint = (at(x, y) / 420.0).clamp(0.0, 1.0);
+                out.extend_from_slice(&[
+                    (v as f32 * (0.8 + 0.2 * tint)) as u8,
+                    v,
+                    (v as f32 * (1.0 - 0.1 * tint)) as u8,
+                    255,
+                ]);
+            }
+        }
+        out
+    };
+    let save = |name: &str, data: Vec<u8>| {
+        let img = Image::new(
+            Extent3d {
+                width: GRID as u32,
+                height: GRID as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            data,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        img.try_into_dynamic()
+            .expect("convert")
+            .save(format!("{dir}/{name}.png"))
+            .expect("save");
+    };
+    let gray = |v: &[f32]| -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| {
+                let g = (x.clamp(0.0, 1.0) * 255.0) as u8;
+                [g, g, g, 255]
+            })
+            .collect()
+    };
+    save("shade_before", shade(&hf.base));
+    save("shade_after", shade(&hf.h));
+    // A 300x300 window at native size, scaled 3x with no smoothing: what gullies really look like.
+    let (cx, cy) = std::env::var("OCAK_CROP")
+        .ok()
+        .and_then(|s| {
+            let (a, b) = s.split_once(',')?;
+            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+        })
+        .unwrap_or((80, 40));
+    for (name, h) in [("crop_before", &hf.base), ("crop_after", &hf.h)] {
+        let full = shade(h);
+        let mut out = Vec::new();
+        for y in 0..340 {
+            for x in 0..340 {
+                let i = ((cy + y / 3) * GRID + cx + x / 3) * 4;
+                out.extend_from_slice(&full[i..i + 4]);
+            }
+        }
+        let img = Image::new(
+            Extent3d { width: 340, height: 340, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            out,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        img.try_into_dynamic().expect("convert").save(format!("{dir}/{name}.png")).expect("save");
+    }
+    save("flow", gray(&hf.maps.flow));
+    save("deposit", gray(&hf.maps.deposit));
+    save("cut", gray(&hf.maps.cut));
+    save("concave", gray(&hf.maps.concave));
+    println!("lab: pictures written to {dir}");
+}
+
 fn main() {
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "--erosion-lab") {
+            erosion_lab(args.get(i + 1).map(String::as_str).unwrap_or("lab"));
+            return;
+        }
+    }
     let options = Options::from_args();
     let size = options.size;
     let mut app = App::new();
@@ -1086,29 +1939,22 @@ fn setup(
     println!("heightfield: {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
 
     // --- textures
-    let tex = |bytes: &[u8], srgb: bool, images: &mut Assets<Image>| {
-        images.add(material_texture(bytes, srgb))
-    };
-    let (grass_diff, grass_nor, rock_diff, rock_nor, dirt_diff, dirt_nor) = (
-        tex(include_bytes!("../../assets/ocak_landscape/grass_diff.jpg"), true, &mut images),
-        tex(include_bytes!("../../assets/ocak_landscape/grass_nor_gl.jpg"), false, &mut images),
-        tex(include_bytes!("../../assets/ocak_landscape/rock_diff.jpg"), true, &mut images),
-        tex(include_bytes!("../../assets/ocak_landscape/rock_nor_gl.jpg"), false, &mut images),
-        tex(include_bytes!("../../assets/ocak_landscape/dirt_diff.jpg"), true, &mut images),
-        tex(include_bytes!("../../assets/ocak_landscape/dirt_nor_gl.jpg"), false, &mut images),
-    );
+    let (diff_img, nor_img, arm_img) = terrain_textures();
+    let (diff, nor, arm) = (images.add(diff_img), images.add(nor_img), images.add(arm_img));
+    let maps = images.add(hf.maps.to_image());
+    let colors = images.add(far_color_map(&hf, options.seed, SNOW_LINE));
     println!("textures: {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
 
     let terrain_ext = |mode: f32| TerrainExt {
-        grass_diff: grass_diff.clone(),
-        grass_nor: grass_nor.clone(),
-        rock_diff: rock_diff.clone(),
-        rock_nor: rock_nor.clone(),
-        dirt_diff: dirt_diff.clone(),
-        dirt_nor: dirt_nor.clone(),
+        diff: diff.clone(),
+        nor: nor.clone(),
+        arm: arm.clone(),
+        maps: maps.clone(),
+        colors: colors.clone(),
         params: TerrainParams {
-            tiling: Vec4::new(3.2, 4.0, 3.0, 61.0),
-            levels: Vec4::new(WATER_Y, mode, 0.0, { let d = std::env::var("OCAK_DEBUG").unwrap_or_default(); if d.contains("flat") { 2.0 } else if d.contains("nonormal") { 1.0 } else { 0.0 } }),
+            tiling: Vec4::new(2.5, 38.0, 1.5, 3.0),
+            tiling2: Vec4::new(3.0, 3.4, 61.0, HALF),
+            levels: Vec4::new(WATER_Y, mode, SNOW_LINE,{ let d = std::env::var("OCAK_DEBUG").unwrap_or_default(); if d.contains("flat") { 2.0 } else if d.contains("nonormal") { 1.0 } else { 0.0 } }),
         },
     };
     let terrain_material = terrain_materials.add(TerrainMaterial {
@@ -1200,6 +2046,7 @@ fn setup(
         extension: WaterExt {
             normals: water_normals,
             heights: water_height,
+            colors: colors.clone(),
             params: WaterParams {
                 shallow_color: Vec4::new(0.07, 0.20, 0.17, 1.0),
                 deep_color: Vec4::new(0.003, 0.028, 0.045, 1.0),
@@ -1209,6 +2056,19 @@ fn setup(
             },
         },
     });
+    // --- land beyond the world edge, so the horizon is mountains and not a grey plane
+    if !std::env::var("OCAK_DEBUG").is_ok_and(|v| v.contains("noring")) {
+        let ring_started = Instant::now();
+        commands.spawn((
+            Name::new("far_ring"),
+            Mesh3d(meshes.add(build_far_ring(&hf, options.seed))),
+            MeshMaterial3d(terrain_material.clone()),
+            Transform::default(),
+            NotShadowCaster,
+        ));
+        println!("far ring: {:.0} ms", ring_started.elapsed().as_secs_f32() * 1000.0);
+    }
+
     commands.spawn((
         Name::new("water"),
         Mesh3d(meshes.add(Plane3d::new(Vec3::Y, Vec2::splat(WORLD * 0.5 + 50.0)))),
@@ -1339,7 +2199,8 @@ fn spawn_trees(
     };
     let far = VisibilityRange {
         start_margin: 380.0..440.0,
-        end_margin: 3000.0..3100.0,
+        // Beyond this the terrain shader draws the forest canopy itself.
+        end_margin: 1000.0..1150.0,
         use_aabb: false,
     };
     let spacing = 7.0;
