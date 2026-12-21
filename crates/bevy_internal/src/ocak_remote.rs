@@ -54,7 +54,7 @@ impl Plugin for OcakRemotePlugin {
         let counts = DrawCounts::default();
         if let Some(render) = app.get_sub_app_mut(crate::render::RenderApp) {
             render.insert_resource(counts.clone()).add_systems(
-                crate::render::renderer::RenderGraph,
+                RenderGraph,
                 finish_draws.in_set(crate::render::renderer::RenderGraphSystems::Finish),
             );
         }
@@ -63,7 +63,7 @@ impl Plugin for OcakRemotePlugin {
 }
 
 #[derive(Resource, Clone, Default)]
-struct DrawCounts(self::std::sync::Arc<core::sync::atomic::AtomicU32>);
+struct DrawCounts(std::sync::Arc<core::sync::atomic::AtomicU32>);
 
 fn finish_draws(counts: Res<DrawCounts>) {
     counts.0.store(
