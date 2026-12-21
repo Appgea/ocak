@@ -35,7 +35,35 @@ The preset sets a 20,000 lux sun, four cascades from a first split at 16 m to a 
 
 The yard looks over the fence at the house. The shift view translates both eye and target 2.5 cm to the right. The valley looks along the distant rows of buildings. Each view warms up for 40 frames and measures 60. The GPU frame time spans the first and last recorded GPU timestamp. The allocator reading counts live allocations reported by wgpu. Driver overhead and allocations outside that allocator are excluded.
 
-The Rust preset and benchmark type-check with PCSS enabled. An isolated build of the actual cascade function and its regression passed. The native run has no verified measurements or crops yet. Its first link terminated and its retry is queued behind the shared build memory limit. The pictures and timings below come from the separate OpenGL renderer. Native cascade seams, shimmer, acne, foot separation and contact hardening still need a matched capture before judging the preset.
+## Native Ocak measurements
+
+The RTX 4080 rendered all three Vulkan views at 1920 × 1080. The native cascade regression passed in isolation. Each table cell below contains two independent run medians from a serial A B B A comparison. Each median covers 180 measured frames. Other swarm jobs used the GPU during these trials.
+
+| Comparison | A: GPU frame ms | B: GPU frame ms | A → B: wgpu allocation MiB |
+| --- | ---: | ---: | ---: |
+| No overlap → 20% overlap, PCF | 0.371, 0.628 | 0.595, 0.538 | 135.13 → 135.13 |
+| Blended PCF → upstream PCSS | 0.775, 0.890 | 0.578, 0.793 | 135.13 → 135.13 |
+| Upstream PCSS → add contact rays | 0.773, 1.047 | 1.337, 1.215 | 135.13 → 143.66 |
+
+The blend and PCSS frame times overlap across runs. Contact rays and their depth prepass added 8.53 MiB of wgpu allocations. Windows reported 506.06 MiB peak dedicated process memory without contact rays and 504.27 MiB with them. Those driver readings do not resolve the extra texture allocation.
+
+![Native PCF yard](shots/ocak-shadows/native-yard.png)
+
+The 16 m transition crosses the fence. Disabling overlap leaves a harder edge across the slats. In the valley, PCF blurs distant shadows and upstream PCSS preserves thinner outlines with visible steps.
+
+![Native cascade blend on the fence](shots/ocak-shadows/native-blend.png)
+![Native distant building shadows](shots/ocak-shadows/native-range.png)
+
+The leaf and foot crops show the upstream PCSS filter. The narrower leaf shadows also pick up grain. At the figure's feet the daylight setting leaves visible speckle. Zero bias causes stripes. Exaggerated bias detaches the shadow. The outside panels of the bias strip are deliberate stress cases, captured with `--depth-bias 0 --normal-bias 0` and `--depth-bias 0.25 --normal-bias 8`.
+
+![Native filters on leaves](shots/ocak-shadows/native-penumbra.png)
+![Native filters at the character's feet](shots/ocak-shadows/native-feet.png)
+![Native bias stress cases beside the default](shots/ocak-shadows/native-bias.png)
+
+After reprojecting the same wall points, PCF gave a mean RGB change of 0.686/255 and a 95th percentile of 2.411. Upstream PCSS with contacts gave 3.186 and 16.148. Both renders used the existing stable cascades. The filter leaves a larger temporal residual even with cascade snapping.
+
+![Native PCF through a camera move](shots/ocak-shadows/native-motion.png)
+![Native upstream daylight through a camera move](shots/ocak-shadows/native-daylight-motion.png)
 
 ## Virtual pages on the RTX 4080
 
