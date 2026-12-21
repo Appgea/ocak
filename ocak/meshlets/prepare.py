@@ -36,8 +36,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetch-only", action="store_true")
     args = parser.parse_args()
-    with open_url(f"https://api.polyhaven.com/files/{SCAN}") as response:
-        item = json.load(response)["gltf"]["1k"]["gltf"]
+    item = json.loads(Path(__file__).with_name("source.json").read_text())
     source = OUT / (SCAN + ".gltf")
     fetch(source, item)
     for name, dependency in item["include"].items():
