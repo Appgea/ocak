@@ -181,6 +181,16 @@ ocak_strategy = [
   "bevy_gizmos_render",
 ]
 
+# COLLECTION: Ocak game profile. Native 3D, raytraced light, HUD, PNG, audio, gamepads and saved settings: what `ocak_game` and the `ocak_starter` example need.
+ocak_game = [
+  "ocak",
+  "png",
+  "bevy_audio",
+  "wav",
+  "bevy_gilrs",
+  "serialize",
+]
+
 # COLLECTION: Enable this feature during development to improve the development experience. This adds features like asset hot-reloading and debugging tools. This should not be enabled for published apps!
 dev = [
   "debug",            # TODO: rename this to something more specific ... this is a "debug ECS names" feature
