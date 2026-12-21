@@ -189,11 +189,14 @@ fn main() {
             })
             .unwrap();
     };
-    let settle = match name {
-        "explosion" => 38,
-        "aftermath" => 150,
-        _ => 180,
-    };
+    let settle = value("--steps").map_or(
+        match name {
+            "explosion" => 38,
+            "aftermath" => 150,
+            _ => 180,
+        },
+        |n| n.parse().expect("--steps takes a number"),
+    );
     for _ in 0..settle {
         step(&mut app);
     }

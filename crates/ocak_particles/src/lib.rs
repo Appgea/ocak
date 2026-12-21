@@ -570,7 +570,13 @@ impl ParticlePool {
             ],
             scatter: pack(e.scatter, e.forward),
             flip: book.map_or([0.; 4], |b| {
-                [b.grid as f32, b.frames() as f32, b.motion, 1.]
+                let roll = b.kind == FlipbookKind::Blast;
+                [
+                    b.grid as f32,
+                    b.frames() as f32,
+                    b.motion,
+                    if roll { 2. } else { 1. },
+                ]
             }),
             fx: [e.distort, 1.7, 0., 0.],
         };

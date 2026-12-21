@@ -91,7 +91,9 @@ impl EmitterLight {
         let swing = (n - 0.5) * 2. * 1.25;
         let mut lumens = self.intensity * (1. + self.flicker * swing).max(0.05);
         if let Some(decay) = self.flash {
-            lumens *= (-age.max(0.) / decay.max(1e-3)).exp();
+            let k = age.max(0.) / decay.max(1e-3);
+            // A sharp flash, then burning debris that glows on for a few more seconds.
+            lumens *= 0.85 * (-k).exp() + 0.15 * (-k / 5.).exp();
         }
         let heat = (0.5 + swing * 0.5 * (0.4 + self.flicker)).clamp(0., 1.);
         let color = [0, 1, 2].map(|c| self.cool[c] + (self.hot[c] - self.cool[c]) * heat);
@@ -210,6 +212,7 @@ mod tests {
             flicker: 0.,
             ..Default::default()
         };
-        assert!(l.sample(0., 0.).lumens > 5. * l.sample(0.6, 0.6).lumens);
+        assert!(l.sample(0., 0.).lumens > 2. * l.sample(0.6, 0.6).lumens);
+        assert!(l.sample(1., 1.).lumens > 0.05 * l.sample(0., 0.).lumens);
     }
 }

@@ -151,7 +151,7 @@ fn extinction_at(pos: vec3f) -> f32 {
 }
 // Transmittance with three octaves of multiple scattering, so thick smoke is dark but not black.
 fn transmit(tau: f32) -> f32 {
-    return (exp(-tau)+0.5*exp(-0.5*tau)+0.25*exp(-0.25*tau))/1.75;
+    return (exp(-tau)+0.6*exp(-0.4*tau)+0.36*exp(-0.16*tau)+0.216*exp(-0.064*tau))/2.176;
 }
 fn march(start: vec3f, dir: vec3f) -> f32 {
     let cs = cell_size();
@@ -211,7 +211,14 @@ fn sprite(i:u32, pos:vec4f, vel:vec4f, corner:vec2f) -> Out {
     let t = clamp(pos.w/max(vel.w,0.0001),0.,1.)*2.;
     let k = u32(t>=1.);
     let radius = mix(p.radius[k],p.radius[k+1u],t-f32(k));
-    var delta = radius*(p.right.xyz*corner.x+p.up.xyz*corner.y);
+    let rnd = rand(bitcast<u32>(vel.w));
+    var turned = corner;
+    if p.flip.w > 1.5 {
+        // Round blast sprites roll at random so no two clouds repeat.
+        let a = rnd*6.2832+pos.w*(rnd-0.5)*1.4;
+        turned = vec2f(cos(a)*corner.x-sin(a)*corner.y,sin(a)*corner.x+cos(a)*corner.y);
+    }
+    var delta = radius*(p.right.xyz*turned.x+p.up.xyz*turned.y);
     if p.radius.w > 0. {
         let v = vec2f(dot(vel.xyz,p.right.xyz),dot(vel.xyz,p.up.xyz));
         let axis = v/max(length(v),0.0001);
@@ -220,7 +227,6 @@ fn sprite(i:u32, pos:vec4f, vel:vec4f, corner:vec2f) -> Out {
     }
     var h = p.clip*vec4f(pos.xyz + delta,1.);
     if pos.w>=vel.w { h=vec4f(2.,2.,2.,1.); }
-    let rnd = rand(bitcast<u32>(vel.w));
     return Out(h,corner,mix(p.color[k],p.color[k+1u],t-f32(k)),rnd*32.+pos.w*0.8,radius,
         pos.xyz,clamp(pos.w/max(vel.w,0.0001),0.,1.),rnd);
 }

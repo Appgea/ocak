@@ -433,29 +433,10 @@ fn explosion() -> Vec<Layer> {
         turbulence: 0.3,
         bounce: 0.,
         radial: 2.4,
-        radius: [0.7, 1.3, 1.8],
-        color: [[1., 1., 1., 0.95], [1., 1., 1., 0.8], [1., 1., 1., 0.35]],
+        radius: [0.6, 1.1, 1.5],
+        color: [[1., 1., 1., 0.6], [1., 1., 1., 0.5], [1., 1., 1., 0.25]],
         emissive: true,
         flipbook: Some(Flipbook::blast()),
-        ..default()
-    };
-    let tongues = Emitter {
-        capacity: 96u32.try_into().unwrap(),
-        rate: 0.,
-        origin: [0., 0.7, 0.],
-        extent: [0.35, 0.15, 0.35],
-        velocity: [0., 1.8, 0.],
-        spread: [0.6, 0.8, 0.6],
-        gravity: [0., 1.2, 0.],
-        lifetime: [0.6, 1.1],
-        drag: 1.1,
-        turbulence: 0.6,
-        bounce: 0.,
-        radial: 3.2,
-        radius: [0.65, 0.85, 0.7],
-        color: [[1., 1., 1., 0.55], [1., 1., 1., 0.5], [1., 1., 1., 0.2]],
-        emissive: true,
-        flipbook: Some(Flipbook::flame()),
         ..default()
     };
     let debris = Emitter {
@@ -468,7 +449,7 @@ fn explosion() -> Vec<Layer> {
         gravity: [0., -9.8, 0.],
         lifetime: [0.9, 2.2],
         drag: 0.35,
-        turbulence: 0.05,
+        turbulence: 0.,
         bounce: 0.5,
         radial: 11.,
         radius: [0.016, 0.012, 0.006],
@@ -522,8 +503,7 @@ fn explosion() -> Vec<Layer> {
         ..default()
     };
     vec![
-        layer("blast", blast, 22),
-        layer("flame", tongues, 40),
+        layer("blast", blast, 34),
         layer("sparks", debris, 360),
         layer("smoke", column, 90),
         layer("shock", shock, 14),
