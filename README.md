@@ -14,6 +14,23 @@ ocak = { package = "bevy", git = "https://github.com/Appgea/ocak", rev = "<commi
 Code then reads `use ocak::prelude::*;`. The `ocak` feature is native 3D with raytraced light (Solari), glTF, text and HUD.
 A product adds any other Bevy feature it needs by name.
 
+For outdoor games, add the daylight preset after the default plugins. Spawn a normal 3D camera.
+The preset supplies the sky and sun and selects lighting for the render device.
+
+```rust
+use ocak::{prelude::*, realism::RealismPlugin};
+
+App::new()
+    .add_plugins((DefaultPlugins, RealismPlugin::default()))
+    .add_systems(Startup, |mut commands: Commands| {
+        commands.spawn((Camera3d::default(), Transform::from_xyz(0., 2., 6.)
+            .looking_at(Vec3::ZERO, Vec3::Y)));
+    })
+    .run();
+```
+
+See the [daylight comparison](docs/swarm/ocak-realism.md) for the fixed views and mesh requirements.
+
 ## Rules
 
 - Crates keep their `bevy_*` names, so Bevy releases merge. The product name is Ocak.

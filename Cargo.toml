@@ -5852,3 +5852,8 @@ name = "Raster probe lighting"
 description = "Compare software-traced probe lighting in three reference rooms."
 category = "3D Rendering"
 wasm = false
+
+[[example]]
+name = "ocak_realism"
+path = "examples/3d/ocak_realism.rs"
+required-features = ["ocak", "png"]

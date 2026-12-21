@@ -59,3 +59,7 @@ pub use bevy_internal::*;
     reason = "This causes Bevy to be compiled as a dylib when using dynamic linking and therefore cannot be removed or changed without affecting dynamic linking."
 )]
 use bevy_dylib;
+
+/// Outdoor lighting and camera defaults for native Ocak games.
+#[cfg(feature = "ocak")]
+pub mod realism;
