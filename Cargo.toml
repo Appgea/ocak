@@ -5905,3 +5905,14 @@ bevy_ui_render = { path = "crates/bevy_ui_render" }
 name = "ocak_realism"
 path = "examples/3d/ocak_realism.rs"
 required-features = ["ocak", "png"]
+
+[[example]]
+name = "ocak_clouds"
+path = "examples/3d/ocak_clouds.rs"
+doc-scrape-examples = false
+
+[package.metadata.example.ocak_clouds]
+name = "Ocak clouds"
+description = "Four atmospheric cloud studies"
+category = "3D Rendering"
+wasm = false

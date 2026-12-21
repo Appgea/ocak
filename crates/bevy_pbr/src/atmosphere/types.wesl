@@ -6,6 +6,7 @@ struct Atmosphere {
     /// Radius at which we consider the atmosphere to 'end' for out calculations (from center of planet)
     /// Units: m
     outer_radius: f32,
+    cloud_shadow_heights: vec2<f32>,
     /// Transform from world space to atmosphere space, inverse of the atmosphere entity's transform
     world_to_atmosphere: mat4x4<f32>,
 }
@@ -23,12 +24,15 @@ struct AtmosphereSettings {
     aerial_view_lut_max_distance: f32,
     sky_max_samples: u32,
     rendering_method: u32,
+    cloud_layer: vec4<f32>,
+    cloud_weather: vec4<f32>,
 }
 
 /// "Atmosphere space" uses local up for the zenith so the horizon-detail
 /// parameterization concentrates texels at the viewer's horizon. Azimuth uses a
 /// world-fixed reference so the terminator stays stable when tilting the camera.
 struct AtmosphereTransforms {
+    history_delta: vec4<f32>,
     world_from_atmosphere: mat4x4<f32>,
     atmosphere_from_world: mat4x4<f32>,
 }

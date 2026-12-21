@@ -105,6 +105,8 @@ impl Plugin for AtmospherePlugin {
 
         embedded_asset!(app, "transmittance_lut.wesl");
         embedded_asset!(app, "multiscattering_lut.wesl");
+        embedded_asset!(app, "cloud_noise.wesl");
+        load_shader_library!(app, "clouds.wesl");
         embedded_asset!(app, "sky_view_lut.wesl");
         embedded_asset!(app, "aerial_view_lut.wesl");
         embedded_asset!(app, "render_sky.wesl");
@@ -182,7 +184,9 @@ impl Plugin for AtmospherePlugin {
                         .in_set(RenderSystems::Prepare)
                         .before(RenderSystems::PrepareResources),
                     prepare_atmosphere_probe_bind_groups.in_set(RenderSystems::PrepareBindGroups),
-                    prepare_atmosphere_transforms.in_set(RenderSystems::PrepareResources),
+                    prepare_atmosphere_transforms
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(prepare_atmosphere_textures),
                     prepare_atmosphere_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     prepare_atmosphere_buffers.in_set(RenderSystems::PrepareResources),
                 ),
@@ -341,6 +345,44 @@ pub struct AtmosphereSettings {
 
     /// The rendering method to use for the atmosphere.
     pub rendering_method: AtmosphereMode,
+    /// Optional atmospheric water cloud layer.
+    pub clouds: Option<CloudLayer>,
+}
+
+/// Procedural water clouds. Distances are in meters.
+#[derive(Clone, Reflect)]
+pub struct CloudLayer {
+    /// Fraction of the sky covered by clouds.
+    pub coverage: f32,
+    /// Cloud profile from flat stratus (0) to tall cumulus (1).
+    pub cloud_type: f32,
+    /// Extinction multiplier.
+    pub density: f32,
+    /// Height above the surface at the bottom of the layer.
+    pub altitude: f32,
+    /// Depth of the layer.
+    pub thickness: f32,
+    /// Horizontal velocity in meters per second.
+    pub wind: bevy_math::Vec2,
+    /// Simulation clock in seconds. Set explicitly for deterministic playback.
+    pub time: f32,
+    /// Selects the weather pattern.
+    pub seed: u32,
+}
+
+impl Default for CloudLayer {
+    fn default() -> Self {
+        Self {
+            coverage: 0.55,
+            cloud_type: 0.8,
+            density: 1.0,
+            altitude: 1400.0,
+            thickness: 2600.0,
+            wind: bevy_math::Vec2::new(12.0, 3.0),
+            time: 0.0,
+            seed: 1,
+        }
+    }
 }
 
 impl Default for AtmosphereSettings {
@@ -358,6 +400,7 @@ impl Default for AtmosphereSettings {
             aerial_view_lut_max_distance: 3.2e4,
             sky_max_samples: 16,
             rendering_method: AtmosphereMode::LookupTexture,
+            clouds: None,
         }
     }
 }
@@ -377,6 +420,8 @@ pub struct GpuAtmosphereSettings {
     pub aerial_view_lut_max_distance: f32,
     pub sky_max_samples: u32,
     pub rendering_method: u32,
+    pub cloud_layer: bevy_math::Vec4,
+    pub cloud_weather: bevy_math::Vec4,
 }
 
 impl Default for GpuAtmosphereSettings {
@@ -400,6 +445,20 @@ impl From<AtmosphereSettings> for GpuAtmosphereSettings {
             aerial_view_lut_max_distance: s.aerial_view_lut_max_distance,
             sky_max_samples: s.sky_max_samples,
             rendering_method: s.rendering_method as u32,
+            cloud_layer: s.clouds.as_ref().map_or(bevy_math::Vec4::ZERO, |c| {
+                bevy_math::Vec4::new(
+                    c.altitude,
+                    c.thickness.max(1.0),
+                    c.density.max(0.0),
+                    c.coverage.clamp(0.0, 1.0),
+                )
+            }),
+            cloud_weather: s.clouds.map_or(bevy_math::Vec4::ZERO, |c| {
+                let pattern = c.seed.wrapping_mul(2654435761);
+                let offset = bevy_math::Vec2::new((pattern >> 16) as f32, (pattern & 65535) as f32)
+                    - c.wind * c.time;
+                bevy_math::Vec4::new(offset.x, offset.y, c.cloud_type.clamp(0.0, 1.0), 0.0)
+            }),
         }
     }
 }

@@ -1,9 +1,10 @@
+import package::atmosphere::clouds::cloud_sky;
 import package::atmosphere::{
     bindings::{view, settings},
     bruneton_functions::sample_transmittance_lut_segment,
     functions::{
         sample_transmittance_lut,
-        sample_sky_view_lut, direction_world_to_atmosphere,
+        sample_cloud_sky_lut, direction_world_to_atmosphere,
         uv_to_ray_direction, uv_to_ndc, sample_aerial_view_lut,
         sample_sun_radiance, ndc_to_camera_dist, raymarch_atmosphere, 
         get_view_position, max_atmosphere_distance
@@ -49,14 +50,15 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
     if depth == 0.0 {
         let ray_dir_as = direction_world_to_atmosphere(ray_dir_ws);
         transmittance = sample_transmittance_lut(r, mu);
-        inscattering = sample_sky_view_lut(r, ray_dir_as);
+        let sky = sample_cloud_sky_lut(r, ray_dir_as);
+        inscattering = sky.rgb;
         if should_raymarch {
             let t_max = max_atmosphere_distance(r, mu);
             let result = raymarch_atmosphere(world_pos, ray_dir_ws, t_max, max_samples, in.uv, true);
-            inscattering = result.inscattering;
+            inscattering = cloud_sky(world_pos, ray_dir_ws, result.inscattering, t_max).rgb;
             transmittance = result.transmittance;
         }
-        inscattering += sun_radiance * transmittance;
+        inscattering += sun_radiance * transmittance * sky.a;
     } else {
         let t = ndc_to_camera_dist(vec3(uv_to_ndc(in.uv), depth));
         inscattering = sample_aerial_view_lut(in.uv, t);
@@ -65,6 +67,11 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
             let result = raymarch_atmosphere(world_pos, ray_dir_ws, t, max_samples, in.uv, false);
             inscattering = result.inscattering;
             transmittance = result.transmittance;
+        }
+        if settings.cloud_layer.z > 0.0 {
+            let cloud = cloud_sky(world_pos, ray_dir_ws, inscattering, t);
+            inscattering = cloud.rgb;
+            transmittance *= cloud.a;
         }
     }
 
