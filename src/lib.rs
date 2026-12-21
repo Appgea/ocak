@@ -63,3 +63,7 @@ use bevy_dylib;
 /// Rigid bodies, colliders, joints, spatial queries and interpolation for Ocak games.
 #[cfg(feature = "ocak_physics")]
 pub mod ocak_physics;
+
+/// Outdoor lighting and camera defaults for native Ocak games.
+#[cfg(feature = "ocak")]
+pub mod realism;
