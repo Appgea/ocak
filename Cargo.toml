@@ -1609,6 +1609,17 @@ category = "3D Rendering"
 wasm = false
 
 [[example]]
+name = "solari_alpha"
+path = "examples/3d/solari_alpha.rs"
+required-features = ["bevy_solari", "png"]
+
+[package.metadata.example.solari_alpha]
+name = "Solari Foliage and Glass"
+description = "Masked leaves and a thin tinted window in ray-traced sunlight"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
 name = "solari_reflections"
 path = "examples/3d/solari_reflections.rs"
 doc-scrape-examples = true
