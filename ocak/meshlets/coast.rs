@@ -35,27 +35,32 @@ const VIEWS: [(&str, Vec3, Vec3); 2] = [
     ),
 ];
 
-fn tick(app: &mut App) {
+fn tick(app: &mut App) -> Result<()> {
     app.update();
+    if let Some(exit) = app.should_exit() {
+        anyhow::bail!("renderer requested exit: {exit:?}");
+    }
     app.world()
         .resource::<RenderDevice>()
         .wgpu_device()
         .poll(PollType::Wait {
             submission_index: None,
             timeout: Some(Duration::from_secs(60)),
-        })
-        .unwrap();
+        })?;
+    Ok(())
 }
 
 fn main() -> Result<()> {
     let mut regular = false;
     let mut solari = false;
+    let mut daylight = false;
     let mut shots = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--regular" => regular = true,
             "--solari" => solari = true,
+            "--daylight" => daylight = true,
             "--bench" => (),
             "--shoot" => {
                 shots =
@@ -131,7 +136,12 @@ fn main() -> Result<()> {
     });
     world.spawn((
         DirectionalLight {
-            illuminance: 22000.,
+            illuminance: if daylight {
+                bevy::light::light_consts::lux::FULL_DAYLIGHT
+            } else {
+                22000.
+            },
+            shadow_maps_enabled: daylight,
             ..default()
         },
         Transform::from_xyz(-6., 5., 2.).looking_at(Vec3::ZERO, Vec3::Y),
@@ -205,7 +215,7 @@ fn main() -> Result<()> {
             start.elapsed().as_secs() < 120,
             "timed out loading coastal assets"
         );
-        tick(&mut app);
+        tick(&mut app)?;
     }
     if let Some(proxy) = proxy {
         {
@@ -249,19 +259,27 @@ fn main() -> Result<()> {
             }
         }
         for _ in 0..32 {
-            tick(&mut app);
+            tick(&mut app)?;
         }
+        let mut last_seen: BTreeMap<_, _> = app
+            .world()
+            .resource::<DiagnosticsStore>()
+            .iter()
+            .filter_map(|d| Some((d.path().to_string(), d.measurement()?.time)))
+            .collect();
         let mut samples = BTreeMap::<String, Vec<f64>>::new();
         let start = Instant::now();
         for _ in 0..60 {
-            tick(&mut app);
+            tick(&mut app)?;
             for d in app.world().resource::<DiagnosticsStore>().iter() {
                 let path = d.path().to_string();
                 if path.ends_with("elapsed_gpu")
                     && (path.contains("meshlet") || path.contains("gpu_frame"))
                 {
-                    if let Some(v) = d.value() {
-                        samples.entry(path).or_default().push(v);
+                    if let Some(m) = d.measurement() {
+                        if last_seen.insert(path.clone(), m.time) != Some(m.time) {
+                            samples.entry(path).or_default().push(m.value);
+                        }
                     }
                 }
             }
@@ -304,7 +322,7 @@ fn main() -> Result<()> {
                 });
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
-                tick(&mut app);
+                tick(&mut app)?;
                 if let Ok(result) = recv.try_recv() {
                     result.map_err(anyhow::Error::msg)?;
                     break;
