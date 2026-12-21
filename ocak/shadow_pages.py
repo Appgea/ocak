@@ -380,7 +380,21 @@ class Probe:
                     self.page_vao.render()
             counts = dict(mark_ms=0.0, requested=LEVELS, rendered=LEVELS, cached=0)
         else:
-            counts, raster = self.render_pages(redraw)
+            # The fixture has one movable caster and a fixed sun. These values
+            # completely identify the depth and shadow inputs for this view.
+            inputs = (tuple(eye), tuple(aim), actor)
+            if not redraw and inputs == getattr(self, "last_inputs", None):
+                counts = dict(
+                    mark_ms=0.0,
+                    requested=self.visible_pages,
+                    rendered=0,
+                    cached=self.visible_pages,
+                )
+                raster = None
+            else:
+                counts, raster = self.render_pages(redraw)
+                self.visible_pages = counts["requested"]
+                self.last_inputs = inputs
         self.result.use()
         ctx.viewport = (0, 0, WIDTH, HEIGHT)
         ctx.disable(gl.DEPTH_TEST)
@@ -392,7 +406,7 @@ class Probe:
         return dict(
             **counts,
             prepass_ms=pre.elapsed / 1e6,
-            raster_ms=raster.elapsed / 1e6,
+            raster_ms=raster.elapsed / 1e6 if raster is not None else 0.0,
             resolve_ms=shade.elapsed / 1e6,
         )
 

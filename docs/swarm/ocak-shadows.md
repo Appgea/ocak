@@ -1,4 +1,4 @@
-﻿# Raster sunset shadows
+# Raster sunset shadows
 
 The offscreen benchmark compares directional shadow filters at 1920 × 1080 across a 2 km view.
 
@@ -44,7 +44,9 @@ At 1920 × 1080 the dense reference redrew five 2k maps in 0.137 GPU ms. The vir
 | Move the figure 2 m | 469 | 4 | 0.005–0.006 |
 | Switch to the valley | 1,160 | 972 | 5.93–6.02 |
 
-Windows reported 145.57 MiB of dedicated process video memory for the dense reference and 195.79 MiB for virtual pages after the last resolve. The physical virtual atlas is 6,144 × 6,144. A warm frame took 0.75–0.81 ms wall time for dense maps and 2.61–3.13 ms for virtual pages. Every cached image matched a full redraw at the same physical tile addresses, byte for byte.
+Windows reported 145.57 MiB of dedicated process video memory for the dense reference and 195.79 MiB for virtual pages after the last resolve. The physical virtual atlas is 6,144 × 6,144. Before skipping repeated depth requests, a warm frame took 0.75–0.81 ms wall time for dense maps and 2.61–3.13 ms for virtual pages. Every cached image matched a full redraw at the same physical tile addresses, byte for byte.
+
+With the sun, camera and caster fixed, the prototype now reuses the visible page set. In a separate A B B A run, repeatedly marking those pages took 2.217 and 2.138 ms per warm frame. Reuse took 0.416 and 0.384 ms. Each cached image still matched a forced full redraw. Moving the camera or figure triggers fresh marking.
 
 ![Yard under the virtual shadow map](shots/ocak-shadows/vsm-yard.png)
 
@@ -55,4 +57,4 @@ The following pairs use the same camera, geometry, material, four-tap filter and
 ![Character feet](shots/ocak-shadows/vsm-feet.png)
 ![Distant building shadows](shots/ocak-shadows/vsm-distant.png)
 
-The prototype currently targets this fixture and one fixed sun. It submits the scene once per dirty page and reads page requests back to the CPU each frame. It has no production PBR integration, rotating-sun invalidation, streaming or animated foliage. The next step is GPU-side page allocation and indirect caster draws before considering a game default.
+The prototype currently targets this fixture and one fixed sun. It submits the scene once per dirty page and reads page requests back to the CPU when the camera or figure moves. It has no production PBR integration, rotating-sun invalidation, streaming or animated foliage. The next step is GPU-side page allocation and indirect caster draws before considering a game default.
