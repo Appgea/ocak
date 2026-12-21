@@ -1,4 +1,4 @@
-﻿# Player-driven character motion
+# Player-driven character motion
 
 The starter can now drive a skinned Quaternius character with the same stick, keyboard, camera and collision course as the game kit.
 
@@ -7,7 +7,7 @@ The starter can now drive a skinned Quaternius character with the same stick, ke
 Run from the repository root in PowerShell.
 
 ```powershell
-$env:CARGO_BUILD_JOBS = "8"
+$env:CARGO_BUILD_JOBS = "6"
 $env:RUSTC_WRAPPER = "sccache"
 python -m pip install numpy scipy
 python -B ocak/bake_locomotion.py
