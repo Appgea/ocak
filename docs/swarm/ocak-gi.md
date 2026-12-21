@@ -75,3 +75,5 @@ The next step is a local reflection capture for polished materials. The metal-ro
 
 
 The daylight preset rendered both 640 by 360 views with Solari inactive. The arcade becomes darker under the roof. The probe tracer currently treats rays escaping to the sky as black, so the outdoor preset can underlight shade. [Daylight comparison](shots/ocak-gi/daylight.png).
+
+At 1080p the metal room added 0.74 ms per frame and averaged 2.34 ms with probes. The emissive room added 0.74 ms and averaged 2.25 ms with probes in a second complete A B B A run. Its first sequence included an anomalously short 0.32 ms whole frame. Both sequences are retained in the [raw GPU timings](shots/ocak-gi/vulkan-1080p.csv). Across these three rooms the added cost stayed below 3 ms. The window room exceeded 3 ms for the complete frame.
