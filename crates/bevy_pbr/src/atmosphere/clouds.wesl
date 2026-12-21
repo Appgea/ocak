@@ -15,11 +15,11 @@ fn density(pos: vec3<f32>) -> f32 {
     let cap = mix(0.35,1.0,tower);
     let profile = smoothstep(0.0,0.11,h)*(1.0-smoothstep(0.25*cap,cap,h));
     let warp = textureSampleLevel(noise, periodic, p/7300.0, 0.0).gba;
-    let shape = textureSampleLevel(noise, periodic, p/14200.0 + 0.045*warp, 0.0);
-    let detail = textureSampleLevel(noise, periodic, p/3600.0, 0.0);
+    let shape = textureSampleLevel(noise, periodic, p/14200.0 + 0.085*warp, 0.0);
+    let detail = textureSampleLevel(noise, periodic, p/2400.0, 0.0);
     let body = shape.r*0.66 + shape.g*0.34 + (weather.r-0.5)*0.95;
     let threshold = mix(0.82,0.14,layer.w);
-    return saturate((body-threshold-(1.0-profile)*0.55-(1.0-detail.g)*0.13-(detail.b-0.5)*0.09)*5.5);
+    return saturate((body-threshold-(1.0-profile)*0.55-(1.0-detail.g)*0.19+(detail.b-0.5)*0.12+(detail.a-0.5)*0.06+0.032)*7.0);
 }
 
 fn hg(mu: f32, g: f32) -> f32 {
@@ -36,7 +36,8 @@ fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>, limit: f32) -> vec4
     let start = max(0.0,min(a,b));
     let end = min(min(limit,78000.0),max(a,b));
     if end <= start { return vec4(sky,1.0); }
-    let ds = (end-start)/48.0;
+    let march_steps = i32(clamp(ceil((end-start)/170.0),42.0,90.0));
+    let ds = (end-start)/f32(march_steps);
     var sun = vec3(0.0,1.0,0.0);
     var direct = vec3(0.0);
     var ambient = vec3(0.0);
@@ -50,7 +51,7 @@ fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>, limit: f32) -> vec4
     let phase = mix(hg(dot(ray,sun),-0.23),hg(dot(ray,sun),0.76),0.78);
     var tr = 1.0;
     var radiance = vec3(0.0);
-    for(var i=0; i<48; i++) {
+    for(var i=0; i<march_steps; i++) {
         let p = origin + ray*(start+(f32(i)+0.5)*ds);
         let extinction = density(p)*layer.z*0.004;
         if extinction > 0.00001 {
