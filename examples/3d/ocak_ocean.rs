@@ -299,7 +299,7 @@ fn main() {
         .add_systems(PreStartup, make_sea_floor)
         .add_systems(Startup, setup)
         .add_systems(Update, (drive, keys).chain())
-        .add_systems(PostUpdate, boats.before(bevy::transform::TransformSystems::Propagate))
+        .add_systems(PostUpdate, boats.before(TransformSystems::Propagate))
         .run();
 }
 
@@ -457,7 +457,7 @@ fn apply_scene(
     settings: &mut OceanSettings,
     sun: &mut Transform,
     light: &mut DirectionalLight,
-    cam: &mut (Mut<Transform>, Mut<Exposure>),
+    cam: (&mut Transform, &mut Exposure),
     media_assets: &mut Assets<ScatteringMedium>,
     atmo: &mut Atmosphere,
 ) {
@@ -499,19 +499,20 @@ fn drive(
         return;
     }
     let s = run.scenes[run.index].clone();
+    let (mut sun_tf, mut sun_light) = sun.into_inner();
+    let (mut cam_tf, mut cam_exp) = cam.into_inner();
     let per_scene = match run.mode {
         Mode::Play => u32::MAX,
         Mode::Shoot => 130,
         Mode::Bench => 200,
     };
     if run.frame == 0 {
-        let mut c = (cam.0.reborrow(), cam.1.reborrow());
         apply_scene(
             &s,
             &mut settings,
-            &mut sun.0,
-            &mut sun.1,
-            &mut c,
+            &mut sun_tf,
+            &mut sun_light,
+            (&mut cam_tf, &mut cam_exp),
             &mut media,
             &mut atmo,
         );
@@ -542,8 +543,8 @@ fn drive(
     if s.boat && run.mode != Mode::Play {
         let target = boat.1.translation + Vec3::Y * 1.5;
         let pos = boat.1.translation + Vec3::new(13.0, 0.0, 15.0);
-        cam.0.translation = Vec3::new(pos.x, s.camera.y, pos.z);
-        cam.0.look_at(target, Vec3::Y);
+        cam_tf.translation = Vec3::new(pos.x, s.camera.y, pos.z);
+        cam_tf.look_at(target, Vec3::Y);
     }
 
     // Collect timings after warm-up.

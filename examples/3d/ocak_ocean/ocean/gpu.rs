@@ -26,6 +26,7 @@ const MIP_SHADER: &str = "shaders/ocak_ocean/ocean_mip.wesl";
 
 /// Everything the render world needs for one frame. Extracted each frame, cheap to clone.
 #[derive(Resource, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
 pub struct OceanFrame {
     pub data: Arc<SpectrumData>,
     pub choppiness: [f32; CASCADES],
@@ -154,7 +155,7 @@ fn init_pipelines(
     );
     let fft = asset_server.load(FFT_SHADER);
     let mip_shader = asset_server.load(MIP_SHADER);
-    let mut queue = |label: &'static str, shader: &Handle<Shader>, layout: &BindGroupLayoutDescriptor, entry: &'static str| {
+    let queue = |label: &'static str, shader: &Handle<Shader>, layout: &BindGroupLayoutDescriptor, entry: &'static str| {
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(label.into()),
             layout: vec![layout.clone()],

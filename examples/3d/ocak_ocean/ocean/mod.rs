@@ -283,7 +283,7 @@ fn update_material(
     sea_floor: Option<Res<OceanSeaFloor>>,
     mut materials: ResMut<Assets<OceanMaterial>>,
 ) {
-    let Some(mat) = materials.get_mut(&state.material) else {
+    let Some(mut mat) = materials.get_mut(&state.material) else {
         return;
     };
     let s = &*settings;
