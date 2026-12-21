@@ -30,11 +30,11 @@ The RTX 4080 generated the 64³ noise volume and rendered four 768 × 432 studies 
 | **Overcast** | **Through a gap** |
 | ![Overcast](shots/ocak-clouds/overcast.png) | ![Through a gap](shots/ocak-clouds/through-a-gap.png) |
 
-These captures came from Ocak's 1920 × 1080 render target and were reduced to 960 × 540 for this report. With the original 400 × 200 sky texture, the cloud-versus-clear RMS pixel difference was 26.8, 31.0, 58.6 and 66.4 respectively on an 8-bit RGB scale.
+Ocak captured each view at 1280 × 720 with a 640 × 320 sky texture. The committed PNGs are 896 × 504. Against clear-sky captures, RMS pixel differences were 27.3, 22.8, 38.9 and 66.2 on an 8-bit RGB scale.
 
 ## Timing
 
-On the RTX 4080 Vulkan backend, the first 400 × 200 sky texture test returned GPU frame medians of 10.40, 9.08, 7.43 and 11.08 ms in clear, cloudy, cloudy and clear order. The atmosphere lookup pass took 2.42, 2.43, 1.74 and 2.48 ms. Concurrent jobs made the whole-frame result too noisy to establish the cloud cost. The next measurement compares the larger sky texture per view.
+On the RTX 4080 Vulkan backend, the first 400 × 200 sky texture test returned GPU frame medians of 10.40, 9.08, 7.43 and 11.08 ms in clear, cloudy, cloudy and clear order. The atmosphere lookup pass took 2.42, 2.43, 1.74 and 2.48 ms. Concurrent jobs made the whole-frame result too noisy to establish the cloud cost. At 640 × 320 the four whole-frame medians were 1.33, 4.31, 7.72 and 8.54 ms. The average cloudy-minus-clear difference was 1.08 ms. Summing the sky, atmosphere and opaque pass medians gave a 0.50 ms difference. The upward view alone showed a 2.51 ms difference across those three passes. The large swings in the clear runs limit confidence in individual deltas.
 
 ## Limits
 
