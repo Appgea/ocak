@@ -64,14 +64,14 @@ Measured Pareto front (RMSE and GPU frame time): taa, restir-taa. The right-hand
 | cache16 | 2 | 0.1370 | 0.1310 | 0.0681 | 0.0241 | 0.1050 | 0.1971 | 1.2221 |
 | taa | 2 | 0.0467 | 0.7979 | 0.0451 | 0.0169 | 0.0732 | 0.1352 | 0.4675 |
 | restir-taa | 2 | 0.0292 | 0.9354 | 0.1213 | 0.0174 | 0.0722 | 0.2109 | 0.5509 |
-| bounce2-taa | 1 | 0.0467 | 0.8001 | 0.1239 | 0.0522 | 0.2437 | 0.4198 | 1.0916 |
+| bounce2-taa | 2 | 0.0469 | 0.8001 | 0.1295 | 0.0548 | 0.2545 | 0.4388 | 1.0916 |
 | cache16-taa | 2 | 0.0466 | 0.7979 | 0.0425 | 0.0154 | 0.0655 | 0.1234 | 1.0235 |
 
 ## Metal
 
 Reference capture: reference-spp-65536. Successive-reference RGB RMSE: 0.00437.
 
-Measured Pareto front (RMSE and GPU frame time): bounce2, restir-taa, cache16-taa. The right-hand image shows cache16-taa, the lowest RMSE within the measured baseline frame time.
+Measured Pareto front (RMSE and GPU frame time): bounce2, bounce2-taa, cache16-taa. The right-hand image shows bounce2-taa, the lowest RMSE within the measured baseline frame time.
 
 ![Reference, baseline and selected result for metal](shots/ocak-solari/metal.png)
 
@@ -84,6 +84,7 @@ Measured Pareto front (RMSE and GPU frame time): bounce2, restir-taa, cache16-ta
 | cache16 | 2 | 0.1293 | 0.1548 | 0.0666 | 0.0271 | 0.2012 | 0.2949 | 1.0286 |
 | taa | 2 | 0.0581 | 0.8014 | 0.0666 | 0.0251 | 0.1464 | 0.2381 | 0.7992 |
 | restir-taa | 2 | 0.0528 | 0.8594 | 0.6175 | 0.0845 | 0.4613 | 1.1633 | 1.9645 |
+| bounce2-taa | 2 | 0.0519 | 0.8302 | 0.0932 | 0.0394 | 0.1828 | 0.3154 | 0.8663 |
 | cache16-taa | 2 | 0.0581 | 0.8012 | 0.0476 | 0.0179 | 0.0753 | 0.1408 | 0.4982 |
 
 ## Limits and next step
