@@ -1,0 +1,9 @@
+[package]
+name = "ocak_motion"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Deterministic locomotion search and character pose correction for Ocak"
+
+[dependencies]
+glam = "0.33.2"
