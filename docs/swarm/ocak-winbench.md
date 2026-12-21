@@ -35,3 +35,9 @@ To keep your own image, run `cargo run --release --manifest-path ocak/bench/Carg
 
 DX12 on this adapter lacks the buffer binding array feature Solari requires. Metal hardware was unavailable. The next check is to run the same control on Apple hardware.
 The [DX12 raster control](ocak-winbench-dx12.json) produced pixel-identical images in both pairs. GPU medians were 1.43155 and 1.08902 ms. Shared GPU load can affect hardware times too.
+
+A [separate two-build Vulkan run](ocak-winbench-revision.json) compared the checkout with the pushed commit below. The GPU frame medians were 0.36531 and 0.34202 ms. Both image pairs passed, with 28 and 33 changed pixels. This verifies revision selection and both executables under a different machine load. It establishes no speed gain.
+
+```powershell
+python ocak/ab.py ocak/bench --a stock --b 3552df3a69c14a339ac6c45c4e136ffbf745ac2e --env WGPU_BACKEND=vulkan
+```
