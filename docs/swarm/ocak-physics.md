@@ -13,8 +13,8 @@ $env:CARGO_BUILD_JOBS = '6'
 $env:RUSTC_WRAPPER = 'sccache'
 cargo run --release --no-default-features --features ocak,ocak_physics,png --example ocak_physics_playground
 cargo run --release --no-default-features --features ocak,ocak_physics,png --example ocak_physics_playground -- --bench --shoot docs/swarm/shots/ocak-physics
-cargo test --lib --no-default-features --features ocak_physics ocak_physics::tests
-cargo test -p ocak_game --lib --features ocak_physics controller::physics_contact::tests
+cargo test --release --lib --no-default-features --features ocak,ocak_physics,png ocak_physics::tests
+cargo test --release -p ocak_game --lib --features ocak_physics
 ```
 
 The scripted run warms up for 30 fixed steps, measures 120 frames, then holds simulation time still while capturing both views at step 150. The GPU median comes from the hardware frame timer when available. The frame average includes physics and the wait for GPU completion.
@@ -35,7 +35,7 @@ The pile uses seed 0x0ca4. Initial transforms and entity creation order are fixe
 
 ## Measurements and views
 
-On the RTX 4080 at 960×540, the full workshop ran under the 16.67 ms budget in three of four release runs. Each run measured 120 frames with the stack, dominoes, pendulum, ragdoll and car active in the same scene.
+On the RTX 4080 at 960ï¿½540, the full workshop ran under the 16.67 ms budget in three of four release runs. Each run measured 120 frames with the stack, dominoes, pendulum, ragdoll and car active in the same scene.
 
 | Run | Average frame (ms) | Median GPU frame (ms) |
 | --- | ---: | ---: |
@@ -50,4 +50,10 @@ The shared PC showed substantial variation. These are averages over the first pa
 
 ![Ten layers of 100 dynamic blocks at simulation step 150](shots/ocak-physics/pile.png)
 
-Both captures are 960×540. The committed PNGs use 256 colors to keep them small. A second capture differed from the committed images by less than 1.2 intensity levels per channel on average (0–255 scale).
+Both captures are 960ï¿½540. The committed PNGs use 256 colors to keep them small. A second capture differed from the committed images by less than 1.2 intensity levels per channel on average (0ï¿½255 scale).
+
+## Verification
+
+Three release engine tests passed. The falling body replay matched at all 120 updates, the ray hit the nearest surface and the hanging weight stayed within 2 cm of its joint limit. All 100 game-kit tests passed with physics enabled, including the moving platform and box push.
+
+The best next step is a longer run on an idle machine that records 99th-percentile frame time and physics step time separately. That would show whether active contact solving or another part of the frame accounts for the slowest frames.
