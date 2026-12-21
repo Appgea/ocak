@@ -65,6 +65,14 @@ After reprojecting the same wall points, PCF gave a mean RGB change of 0.686/255
 ![Native PCF through a camera move](shots/ocak-shadows/native-motion.png)
 ![Native upstream daylight through a camera move](shots/ocak-shadows/native-daylight-motion.png)
 
+The new non-temporal directional PCSS filter keeps its eight weighted taps fixed in light space. The blocker search still adjusts the sampling radius. Temporal filtering still uses its rotating pattern. With the new filter and contacts, the same wall's mean motion error fell from 3.186 to 0.942 and its 95th percentile from 16.148 to 3.735. The figure's foot loses most of the speckle. Some bands appear along the long ground shadow.
+
+In a separate A B B A run, the upstream filter took 1.397 and 1.110 GPU ms per frame. The fixed filter took 1.165 and 1.870 GPU ms. Both allocated 143.66 MiB. The timing spread is too large to claim a speed change. For this isolated comparison the benchmark executable differed only in its embedded shadow shader.
+
+![Old and new PCSS on the figure](shots/ocak-shadows/native-kernel.png)
+![Old and new PCSS on the wall](shots/ocak-shadows/native-kernel-wall.png)
+![Light-space PCSS through the same camera move](shots/ocak-shadows/native-fixed-motion.png)
+
 ## Virtual pages on the RTX 4080
 
 The standalone raster probe reads the same house, fence, ground, leaf cards and distant buildings as the native benchmark. It also accepts exported Ocak triangles. Five world-centred directional levels each expose a 16,384 × 16,384 depth map. They share 2,304 physical 128 × 128 tiles. Visible camera depth requests all four filter taps. Moving the figure invalidates pages at both its old and new positions. The design follows the page marking and cache model in [Epic’s Virtual Shadow Maps](https://dev.epicgames.com/documentation/unreal-engine/virtual-shadow-maps-in-unreal-engine?application_version=5.9).
@@ -115,3 +123,5 @@ python ocak/shadow_motion.py target/virtual-B --out target/virtual-motion.png
 ```
 
 The prototype currently targets this fixture and one fixed sun. It instances the scene once per dirty page and reads page requests back to the CPU when the camera or figure moves. It has no production PBR integration, rotating-sun invalidation, streaming or animated foliage. The next step is GPU-side page allocation and per-page caster culling before considering a game default.
+
+The `--vsm-probe` route also ran with triangles exported directly from Ocak. It rendered 468 pages on entry, one on the 2.5 cm move, four on the character move and 973 on the valley cut. Each warm cached output matched its forced redraw. The last valley raster took 0.588 GPU ms and the process used 195.79 MiB of dedicated video memory.

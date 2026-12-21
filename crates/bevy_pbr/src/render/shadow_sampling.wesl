@@ -297,17 +297,20 @@ fn sample_shadow_map_pcss(
     // Don't let the blur size go below 0.5, or shadows will look unacceptably aliased.
     let blur_size = max((z_blocker - depth) * light_size / depth, 0.5);
 
-    // FIXME: We can't use Castano '13 here because that has a hard-wired fixed
-    // size. So we instead use Jimenez '14 unconditionally. In the non-temporal
-    // variant this is unfortunately rather noisy. This may be improvable in the
-    // future by generating a mip chain of the shadow map and using that to
-    // provide better blurs.
     @if(SHADOW_FILTER_METHOD_TEMPORAL)
     return sample_shadow_map_jimenez_fourteen(
         light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, true);
-    @else   // SHADOW_FILTER_METHOD_TEMPORAL
-    return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, false);
+    @else {
+        // Keep the variable-radius kernel fixed in light space when there is no
+        // temporal accumulation to resolve a screen-space rotation.
+        let scale = calculate_uv_offset_scale_jimenez_fourteen(texel_size, blur_size);
+        var sum = 0.0;
+        for (var i = 0u; i < 8u; i++) {
+            sum += D3D_SAMPLE_POINT_COEFFS[i] * sample_shadow_map_hardware(
+                light_local + D3D_SAMPLE_POINT_POSITIONS[i] * scale, depth, array_index);
+        }
+        return sum;
+    }
 }
 
 // NOTE: Due to the non-uniform control flow in `shadows::fetch_point_shadow`,
