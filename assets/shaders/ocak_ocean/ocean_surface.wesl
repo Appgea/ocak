@@ -195,8 +195,32 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     s *= damp;
 
     var N = normalize(vec3<f32>(-s.x, 1.0, -s.y));
+
     if !is_front {
-        N = -N;
+        // Seen from under the water. A ray from the eye bends as it leaves the water (Snell).
+        // Inside the window it sees the sky. Beyond the critical angle the surface is a mirror
+        // of the water volume (total internal reflection).
+        let sun = lights.directional_lights[0];
+        let lum = sun.color.rgb * view.exposure;
+        let T = refract(-V, -N, 1.33);
+        let teal = vec3<f32>(0.010, 0.085, 0.115);
+        let dist_up = length(P - view.world_from_view[3].xyz);
+        let tint = exp(-ocean.absorb.rgb * dist_up * 0.35);
+        var col = teal * lum * 0.30;
+        if dot(T, T) > 1e-4 {
+            let Tn = normalize(T);
+            let cos_t = clamp(Tn.y, 0.0, 1.0);
+            let fres = 0.02 + 0.98 * pow(1.0 - cos_t, 5.0);
+            let sky_tint = mix(vec3<f32>(0.75, 0.88, 1.0), vec3<f32>(1.0, 0.98, 0.95), 1.0 - cos_t);
+            let sky = lum * (0.035 + 0.08 * (1.0 - cos_t * 0.6)) * sky_tint;
+            let disc = smoothstep(0.99996, 0.999993, dot(Tn, sun.direction_to_light));
+            let glow = pow(max(dot(Tn, sun.direction_to_light), 0.0), 400.0) * 0.6;
+            let seen = (sky + lum * (disc * 400.0 + glow)) * tint;
+            col = mix(seen * (1.0 - fres), col, fres);
+        }
+        var uw: FragmentOutput;
+        uw.color = vec4<f32>(col, 1.0);
+        return uw;
     }
     // A reflection that points under the horizon would see the planet's ground in the sky map.
     // Real waves would reflect other waves there. Lean the normal up until it reflects the sky.

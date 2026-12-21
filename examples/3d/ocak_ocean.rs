@@ -69,6 +69,8 @@ struct Scene {
     pitch: f32,
     boat: bool,
     island: bool,
+    underwater: bool,
+    foam_threshold: f32,
     foam_strength: f32,
     deep: Vec3,
 }
@@ -92,6 +94,8 @@ fn scenes() -> Vec<Scene> {
         pitch: -6.0,
         boat: false,
         island: false,
+        underwater: false,
+        foam_threshold: 0.7,
         foam_strength: 1.0,
         deep: Vec3::new(0.008, 0.045, 0.06),
     };
@@ -121,7 +125,8 @@ fn scenes() -> Vec<Scene> {
             camera: Vec3::new(0.0, 10.0, 0.0),
             yaw: 70.0,
             pitch: -9.0,
-            foam_strength: 1.5,
+            foam_threshold: 1.0,
+            foam_strength: 1.6,
             deep: Vec3::new(0.012, 0.03, 0.035),
             ..base.clone()
         },
@@ -166,6 +171,19 @@ fn scenes() -> Vec<Scene> {
             yaw: 80.0,
             pitch: -12.0,
             island: true,
+            ..base.clone()
+        },
+        Scene {
+            name: "underwater",
+            t0: 60.0,
+            wind: 9.0,
+            sun_elevation: 52.0,
+            sun_azimuth: 200.0,
+            ev100: 13.0,
+            camera: Vec3::new(0.0, -4.0, 0.0),
+            yaw: 200.0,
+            pitch: 38.0,
+            underwater: true,
             ..base.clone()
         },
         Scene {
@@ -227,6 +245,8 @@ struct MainCamera;
 struct IslandRoot;
 #[derive(Component)]
 struct BoatSlot;
+#[derive(Component)]
+struct UnderBox;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -454,6 +474,20 @@ fn setup(
         PI * 0.5,
     );
     commands.entity(b).insert((BoatSlot, Visibility::Hidden));
+    // The body of water around an underwater camera, so there is something to see below the surface.
+    commands.spawn((
+        UnderBox,
+        Mesh3d(meshes.add(Cuboid::new(700.0, 320.0, 700.0))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.012, 0.075, 0.105),
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, -100.0, 0.0),
+        Visibility::Hidden,
+    ));
 }
 
 /// Earth's air plus a grey, forward-scattering cloud deck. Thick cloud hides the sun and greys the sky.
@@ -485,6 +519,7 @@ fn apply_scene(
     settings.amplitude = s.amplitude;
     settings.choppiness = s.choppiness;
     settings.foam_strength = s.foam_strength;
+    settings.foam_threshold = s.foam_threshold;
     settings.deep_color = s.deep;
     settings.sea_floor = s.island;
     let e = s.sun_elevation.to_radians();
@@ -509,9 +544,10 @@ fn drive(
     mut cam: Single<(&mut Transform, &mut Exposure), With<MainCamera>>,
     mut atmo: Single<&mut Atmosphere>,
     mut media: ResMut<Assets<ScatteringMedium>>,
-    mut island: Single<&mut Visibility, (With<IslandRoot>, Without<BoatSlot>)>,
+    mut island: Single<&mut Visibility, (With<IslandRoot>, Without<BoatSlot>, Without<UnderBox>)>,
+    mut under: Single<&mut Visibility, (With<UnderBox>, Without<IslandRoot>, Without<BoatSlot>)>,
     mut boat: Single<(&mut Visibility, &mut Transform, &mut Boat), (With<BoatSlot>, Without<MainCamera>, Without<Sun>)>,
-    mut ocean_vis: Query<(&Name, &mut Visibility), (Without<IslandRoot>, Without<BoatSlot>)>,
+    mut ocean_vis: Query<(&Name, &mut Visibility), (Without<IslandRoot>, Without<BoatSlot>, Without<UnderBox>)>,
     mut exit: MessageWriter<AppExit>,
     textures: Res<OceanTextures>,
 ) {
@@ -538,6 +574,7 @@ fn drive(
             &mut atmo,
         );
         *island.as_mut() = if s.island { Visibility::Visible } else { Visibility::Hidden };
+        *under.as_mut() = if s.underwater { Visibility::Visible } else { Visibility::Hidden };
         *boat.0 = if s.boat { Visibility::Visible } else { Visibility::Hidden };
         if s.boat {
             *boat.1 = Transform::from_xyz(0.0, 1.0, 0.0).with_rotation(Quat::from_rotation_y(0.3));
@@ -733,6 +770,7 @@ fn keys(keyboard: Res<ButtonInput<KeyCode>>, mut run: ResMut<Run>) {
         KeyCode::Digit4,
         KeyCode::Digit5,
         KeyCode::Digit6,
+        KeyCode::Digit7,
     ];
     for (i, k) in digits.iter().enumerate() {
         if keyboard.just_pressed(*k) && i < run.scenes.len() {
