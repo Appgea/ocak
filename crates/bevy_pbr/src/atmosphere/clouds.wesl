@@ -14,11 +14,12 @@ fn density(pos: vec3<f32>) -> f32 {
     let tower = saturate(settings.cloud_weather.z + weather.b*0.4-0.2);
     let cap = mix(0.35,1.0,tower);
     let profile = smoothstep(0.0,0.11,h)*(1.0-smoothstep(0.25*cap,cap,h));
-    let shape = textureSampleLevel(noise, periodic, p/12100.0, 0.0);
-    let detail = textureSampleLevel(noise, periodic, p/1780.0, 0.0);
-    let body = shape.r*0.8 + shape.g*0.2 + (weather.r-0.5)*0.95;
+    let warp = textureSampleLevel(noise, periodic, p/7300.0, 0.0).gba;
+    let shape = textureSampleLevel(noise, periodic, p/14200.0 + 0.045*warp, 0.0);
+    let detail = textureSampleLevel(noise, periodic, p/3600.0, 0.0);
+    let body = shape.r*0.66 + shape.g*0.34 + (weather.r-0.5)*0.95;
     let threshold = mix(0.82,0.14,layer.w);
-    return saturate((body-threshold-(1.0-profile)*0.55-(1.0-detail.b)*0.075)*5.5);
+    return saturate((body-threshold-(1.0-profile)*0.55-(1.0-detail.g)*0.13-(detail.b-0.5)*0.09)*5.5);
 }
 
 fn hg(mu: f32, g: f32) -> f32 {
@@ -26,14 +27,14 @@ fn hg(mu: f32, g: f32) -> f32 {
     return (1.0-g*g)/(12.56637*d*sqrt(d));
 }
 
-fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>) -> vec4<f32> {
+fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>, limit: f32) -> vec4<f32> {
     let layer = settings.cloud_layer;
     if layer.z <= 0.0 || layer.w <= 0.0 || abs(ray.y)<0.001 { return vec4(sky,1.0); }
     let origin = vec3(view.world_position.x, length(cam)-atmosphere.inner_radius, view.world_position.z);
     let a = (layer.x-origin.y)/ray.y;
     let b = (layer.x+layer.y-origin.y)/ray.y;
     let start = max(0.0,min(a,b));
-    let end = min(78000.0,max(a,b));
+    let end = min(min(limit,78000.0),max(a,b));
     if end <= start { return vec4(sky,1.0); }
     let ds = (end-start)/48.0;
     var sun = vec3(0.0,1.0,0.0);
@@ -62,7 +63,8 @@ fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>) -> vec4<f32> {
                 step_light *= 1.85;
             }
             tau *= layer.z*0.004;
-            let source = ambient + direct*(phase*exp(-tau)+0.046*exp(-tau*0.45)+0.018*exp(-tau*0.18))*(1.0-0.45*exp(-extinction*300.0));
+            let sky_visibility = mix(0.28,1.25,smoothstep(0.0,0.65,(p.y-layer.x)/layer.y));
+            let source = ambient*sky_visibility + direct*(phase*exp(-tau)+0.046*exp(-tau*0.45)+0.018*exp(-tau*0.18))*(1.0-0.45*exp(-extinction*300.0));
             let opacity = 1.0-exp(-extinction*ds);
             radiance += tr*opacity*source;
             tr *= 1.0-opacity;
@@ -70,5 +72,5 @@ fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>) -> vec4<f32> {
         }
     }
     let haze = exp(-start/44000.0);
-    return vec4(mix(sky,radiance+tr*sky,haze), mix(1.0,tr,haze));
+    return vec4(mix(sky,radiance+tr*sky,haze), tr);
 }

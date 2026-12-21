@@ -1,3 +1,4 @@
+import package::atmosphere::clouds::cloud_sky;
 import package::atmosphere::{
     bindings::{view, settings},
     bruneton_functions::sample_transmittance_lut_segment,
@@ -51,10 +52,10 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
         transmittance = sample_transmittance_lut(r, mu);
         let sky = sample_cloud_sky_lut(r, ray_dir_as);
         inscattering = sky.rgb;
-        if should_raymarch && settings.cloud_layer.z <= 0.0 {
+        if should_raymarch {
             let t_max = max_atmosphere_distance(r, mu);
             let result = raymarch_atmosphere(world_pos, ray_dir_ws, t_max, max_samples, in.uv, true);
-            inscattering = result.inscattering;
+            inscattering = cloud_sky(world_pos, ray_dir_ws, result.inscattering, t_max).rgb;
             transmittance = result.transmittance;
         }
         inscattering += sun_radiance * transmittance * sky.a;
@@ -66,6 +67,11 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
             let result = raymarch_atmosphere(world_pos, ray_dir_ws, t, max_samples, in.uv, false);
             inscattering = result.inscattering;
             transmittance = result.transmittance;
+        }
+        if settings.cloud_layer.z > 0.0 {
+            let cloud = cloud_sky(world_pos, ray_dir_ws, inscattering, t);
+            inscattering = cloud.rgb;
+            transmittance *= cloud.a;
         }
     }
 

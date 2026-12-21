@@ -1,11 +1,15 @@
 //! Four deterministic volumetric cloud studies. Press 1 through 4 to change views.
-use std::{path::PathBuf, time::Instant};
+use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 use bevy::{
     camera::{Exposure, RenderTarget},
     core_pipeline::tonemapping::Tonemapping,
     diagnostic::DiagnosticsStore,
-    light::{atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, SunDisk},
+    light::{
+        atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+        SunDisk,
+    },
+    mesh::VertexAttributeValues,
     pbr::{AtmosphereSettings, CloudLayer},
     prelude::*,
     render::{
@@ -29,7 +33,7 @@ struct Study {
     seconds: f64,
     waiting: bool,
     clear: bool,
-    gpu: Vec<f64>,
+    gpu: BTreeMap<String, Vec<f64>>,
 }
 
 fn main() {
@@ -58,6 +62,31 @@ fn main() {
         .run();
 }
 
+fn foothills() -> Mesh {
+    let mut terrain = Plane3d::default()
+        .mesh()
+        .size(42000.0, 42000.0)
+        .subdivisions(220)
+        .build();
+    if let Some(VertexAttributeValues::Float32x3(vertices)) =
+        terrain.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        for [x, y, z] in vertices {
+            let distant = ((-*z - 1400.0) / 6500.0).clamp(0.0, 1.0);
+            let mut height = 0.0;
+            let mut p = Vec2::new(*x, *z) / 3900.0;
+            for octave in 0..5 {
+                height += (p.x.sin() * 0.58 + (p.y * 1.3 + p.x.sin()).cos() * 0.42).abs()
+                    * 0.49_f32.powi(octave);
+                p = Vec2::new(p.x * 1.67 - p.y * 1.24, p.x * 1.24 + p.y * 1.67) + Vec2::splat(1.7);
+            }
+            *y = height * distant * 930.0 - 20.0;
+        }
+    }
+    terrain.compute_smooth_normals();
+    terrain
+}
+
 fn setup(
     mut commands: Commands,
     mut media: ResMut<Assets<ScatteringMedium>>,
@@ -77,12 +106,17 @@ fn setup(
         SunDisk::EARTH,
     ));
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(80000.0, 80000.0))),
+        Mesh3d(meshes.add(foothills())),
         MeshMaterial3d(materials.add(Color::srgb(0.27, 0.31, 0.21))),
     ));
     let mut camera = commands.spawn((
         Camera3d::default(),
         AtmosphereSettings::default(),
+        AtmosphereEnvironmentMapLight::default(),
+        Projection::Perspective(PerspectiveProjection {
+            far: 90000.0,
+            ..default()
+        }),
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
         Msaa::Off,
@@ -132,9 +166,14 @@ fn run(
                 "frame time average: {:.4} ms",
                 study.seconds * 1000.0 / (4.0 * 48.0)
             );
-            if !study.gpu.is_empty() {
-                study.gpu.sort_by(f64::total_cmp);
-                println!("GPU frame median: {:.4} ms", study.gpu[study.gpu.len() / 2]);
+            for (name, samples) in &mut study.gpu {
+                samples.sort_by(f64::total_cmp);
+                let median = samples[samples.len() / 2];
+                if name == "gpu_frame" {
+                    println!("gpu frame: {median:.4} ms");
+                } else {
+                    println!("gpu pass {name}: {median:.4} ms");
+                }
             }
         }
         exit.write(AppExit::Success);
@@ -151,7 +190,7 @@ fn run(
         settings.clouds = (!study.clear).then(|| CloudLayer {
             coverage,
             cloud_type: kind,
-            seed: 41,
+            seed: [99, 57, 13, 57][study.view],
             ..default()
         });
         **transform = Transform::from_xyz(0.0, 42.0, 0.0)
@@ -175,12 +214,15 @@ fn run(
         study.start = Some(Instant::now());
     }
     if study.frame > 64 {
-        for d in diagnostics
-            .iter()
-            .filter(|d| d.path().as_str() == "render/gpu_frame/elapsed_gpu")
-        {
-            if let Some(value) = d.value() {
-                study.gpu.push(value);
+        for d in diagnostics.iter() {
+            if let Some(name) = d
+                .path()
+                .as_str()
+                .strip_prefix("render/")
+                .and_then(|s| s.strip_suffix("/elapsed_gpu"))
+                && let Some(value) = d.value()
+            {
+                study.gpu.entry(name.to_string()).or_default().push(value);
             }
         }
     }

@@ -25,7 +25,7 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) idx: vec3<u32>) {
     if any(idx.xy >= settings.sky_view_lut_size) { return; }
-    let uv = (vec2<f32>(idx.xy) + 0.5) / vec2<f32>(settings.sky_view_lut_size);
+    let uv = (vec2<f32>(idx.xy) + select(0.0, 0.5, settings.cloud_layer.z > 0.0)) / vec2<f32>(settings.sky_view_lut_size);
 
     let cam_pos = get_view_position();
     let r = length(cam_pos);
@@ -58,5 +58,5 @@ fn main(@builtin(global_invocation_id) idx: vec3<u32>) {
 
     let result = raymarch_atmosphere(world_pos, ray_dir_ws, t_max, settings.sky_view_lut_samples, uv, true);
 
-    textureStore(sky_view_lut_out, idx.xy, cloud_sky(cam_pos, ray_dir_ws, result.inscattering));
+    textureStore(sky_view_lut_out, idx.xy, cloud_sky(cam_pos, ray_dir_ws, result.inscattering, 78000.0));
 }

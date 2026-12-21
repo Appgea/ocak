@@ -194,6 +194,8 @@ impl FromWorld for RenderSkyBindGroupLayouts {
                     (10, texture_2d(TextureSampleType::default())), // sky view
                     (11, texture_3d(TextureSampleType::default())), // aerial view
                     (12, sampler(SamplerBindingType::Filtering)),
+                    (14, texture_3d(TextureSampleType::default())),
+                    (15, sampler(SamplerBindingType::Filtering)),
                     // view depth texture
                     (13, texture_2d(TextureSampleType::Depth)),
                 ),
@@ -220,6 +222,8 @@ impl FromWorld for RenderSkyBindGroupLayouts {
                     (10, texture_2d(TextureSampleType::default())), // sky view
                     (11, texture_3d(TextureSampleType::default())), // aerial view
                     (12, sampler(SamplerBindingType::Filtering)),
+                    (14, texture_3d(TextureSampleType::default())),
+                    (15, sampler(SamplerBindingType::Filtering)),
                     // view depth texture
                     (13, texture_2d_multisampled(TextureSampleType::Depth)),
                 ),
@@ -929,6 +933,8 @@ pub(super) fn prepare_atmosphere_bind_groups(
                 (12, &**atmosphere_sampler),
                 // view depth texture
                 (13, depth_view),
+                (14, &cloud_pipelines.noise_view),
+                (15, &cloud_pipelines.noise_sampler),
             )),
         );
 
