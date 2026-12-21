@@ -18,7 +18,7 @@ Decided: make the preset a game-level choice. Existing games keep their authored
 From the repository root in PowerShell:
 
 ```powershell
-$env:CARGO_BUILD_JOBS = '8'
+$env:CARGO_BUILD_JOBS = '6'
 $env:RUSTC_WRAPPER = 'sccache'
 $env:WGPU_BACKEND = 'vulkan'
 cargo build --example ocak_realism --no-default-features --features ocak,png
@@ -35,3 +35,28 @@ The example generates every mesh and material. Both modes use identical geometry
 ## DLSS
 
 The Windows wrapper requires Vulkan and a separately licensed NVIDIA SDK. This PC had no configured DLSS SDK path. The SDK and DLLs were skipped. DLSS image quality and timing remain unmeasured. To run a licensed build, use the SDK revision listed for the installed wrapper, configure the Vulkan SDK and clang, enable the additional Cargo feature `dlss`, and place both runtime DLLs next to the executable. Games supply their own `DlssProjectId` before adding default plugins. [Wrapper setup and redistribution instructions](https://github.com/bevyengine/dlss_wgpu#downloading-the-dlss-sdk).
+
+## Pictures and cost
+
+| View | Stock | Automatic (Solari) | Raster preset |
+| --- | --- | --- | --- |
+| Courtyard | ![Stock courtyard](shots/ocak-realism/stock/courtyard.png) | ![Solari courtyard](shots/ocak-realism/auto/courtyard.png) | ![Raster courtyard](shots/ocak-realism/raster/courtyard.png) |
+| Arcade | ![Stock arcade](shots/ocak-realism/stock/arcade.png) | ![Solari arcade](shots/ocak-realism/auto/arcade.png) | ![Raster arcade](shots/ocak-realism/raster/arcade.png) |
+
+On the polished middle sphere, Solari reflects the arcade and the ground. Raster reflects the sky. Both presets cast the pillars' shadows across the ground. Solari retains visible grain on the shaded wall and spheres.
+
+Windows 11, RTX 4080, NVIDIA 610.88, Vulkan. Each row is a separate process, in execution order. GPU medians use timestamp queries across the two views. Concurrent jobs shared this PC.
+
+| Mode | GPU median (ms) | Wall average (ms) |
+| --- | ---: | ---: |
+| Stock A | 0.750 | 79.007 |
+| Solari B | 13.897 | 126.216 |
+| Solari B | 14.093 | 173.997 |
+| Stock A | 0.752 | 94.377 |
+| Forced raster | 11.722 | 149.311 |
+
+Solari cost about 13.2 ms more GPU time than stock. Stock used the default sun with shadow maps off. Raster was 2.2 ms cheaper than the first Solari run. The whole preset changes together, so these numbers cannot isolate the cost of GI.
+
+All ten A/B and raster captures contained visible geometry. Stock repeats were pixel-identical. Solari repeat RGB root-mean-square differences were 0.30% of full scale in the courtyard and 0.59% in the arcade. This measures still-frame repeatability. Motion stability and native 1080p cost remain open.
+
+Best next step: benchmark a moving camera at 1080p in a textured game scene, including the transition from sunlight into an interior. Test exposure and temporal noise there before making this the global default for existing games.
