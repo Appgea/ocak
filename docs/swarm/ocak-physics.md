@@ -15,6 +15,7 @@ cargo run --release --no-default-features --features ocak,ocak_physics,png --exa
 cargo run --release --no-default-features --features ocak,ocak_physics,png --example ocak_physics_playground -- --bench --shoot docs/swarm/shots/ocak-physics
 cargo test --release --lib --no-default-features --features ocak,ocak_physics,png ocak_physics::tests
 cargo test --release -p ocak_game --lib --features ocak_physics
+cargo test --release -p ocak_game --lib
 ```
 
 The scripted run warms up for 30 fixed steps, measures 120 frames, then holds simulation time still while capturing both views at step 150. The GPU median comes from the hardware frame timer when available. The frame average includes physics and the wait for GPU completion.
@@ -54,6 +55,6 @@ Both captures are 960�540. The committed PNGs use 256 colors to keep them smal
 
 ## Verification
 
-Three release engine tests passed. The falling body replay matched at all 120 updates, the ray hit the nearest surface and the hanging weight stayed within 2 cm of its joint limit. All 100 game-kit tests passed with physics enabled, including the moving platform and box push.
+Three release engine tests passed. The falling body replay matched at all 120 updates, the ray hit the nearest surface and the hanging weight stayed within 2 cm of its joint limit. All 100 game-kit tests passed with physics enabled, including the moving platform and box push. With physics disabled, all 98 existing game-kit tests passed.
 
 The best next step is a longer run on an idle machine that records 99th-percentile frame time and physics step time separately. That would show whether active contact solving or another part of the frame accounts for the slowest frames.
