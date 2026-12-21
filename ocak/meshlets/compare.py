@@ -14,11 +14,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("vulkan", "dx12"))
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "coastal-comparison")
+    parser.add_argument("--exe", type=Path, help="Path to the built coastal_meshlets executable")
     args = parser.parse_args()
     output = args.out / args.backend
     output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, WGPU_BACKEND=args.backend, BEVY_ASSET_ROOT=str(ROOT))
-    exe = ROOT / "target" / "release" / "examples" / ("coastal_meshlets.exe" if os.name == "nt" else "coastal_meshlets")
+    cargo_target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    exe = args.exe or cargo_target / "release" / "examples" / ("coastal_meshlets.exe" if os.name == "nt" else "coastal_meshlets")
+    exe = exe.resolve(strict=True)
     for mode in ("regular-a", "meshlet-a", "meshlet-b", "regular-b"):
         folder = output / mode
         command = [str(exe), "--bench", "--shoot", str(folder)]
