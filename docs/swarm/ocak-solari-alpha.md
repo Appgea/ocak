@@ -1,4 +1,4 @@
-Solari ray queries now test leaf coverage and transmit light through thin tinted windows. GPU verification is pending.
+Solari ray queries now test leaf coverage and transmit light through thin tinted windows. The RTX 4080 courtyard shows dappled leaf shadows and a tinted sun patch in both real-time lighting and the reference path tracer.
 
 ## Try the courtyard
 
@@ -29,3 +29,19 @@ Decided: model the pane as one thin interface. The transmitted beam continues st
 ## Measurements
 
 The courtyard has 42 cards and one pane. The benchmark warms up for 160 updates and times the next 64. A keeps the cards and pane opaque. B changes only the cards to a mask. The full scene adds glass. GPU timestamps cover the whole frame, including rasterization in the real-time view.
+
+## Pictures
+
+| Opaque cards and pane | Masked cards and opaque pane |
+| --- | --- |
+| ![Solid card silhouettes and dark window shadow](shots/ocak-solari-alpha/realtime-opaque.png) | ![Cutout leaves and dappled ground](shots/ocak-solari-alpha/realtime-mask.png) |
+
+| Real-time lighting with glass | Reference path tracer with glass |
+| --- | --- |
+| ![Sun passes through the thin window](shots/ocak-solari-alpha/realtime-filtered.png) | ![The path tracer reproduces the sun patch](shots/ocak-solari-alpha/path-filtered.png) |
+
+The stepped red wall is visible through the window. A 28 × 13 pixel region of the floor starting at (385, 253) averaged RGB (15, 16, 9) with an opaque pane. With glass it reached (126, 188, 179) in real time and (126, 189, 179) in the path tracer. These are stored 8-bit screenshot values.
+
+## What remains
+
+The real-time result still shows sampling noise in shadow. The flagship scene itself was not changed or measured. The next step is to assign masked materials to the showcase trees and single-sheet transmission to its windows, then compare the same showcase camera positions.
