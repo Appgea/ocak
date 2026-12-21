@@ -80,6 +80,18 @@ pub fn ground(z: f32) -> (f32, Vec3) {
     (0.44 + step.clamp(0, 6) as f32 * 0.09, Vec3::Y)
 }
 
+fn course_ray(origin: Vec3, direction: Vec3, max: f32) -> Option<(f32, Vec3)> {
+    debug_assert_eq!(direction, Vec3::NEG_Y);
+    if origin.x.abs() > 0.825 || !(-4.0..12.0).contains(&origin.z) {
+        return None;
+    }
+    let (height, normal) = ground(origin.z);
+    let distance = origin.y - height;
+    (0.0..=max)
+        .contains(&distance)
+        .then_some((distance, normal))
+}
+
 pub fn path(t: f32) -> (Vec3, f32) {
     let z = 0.72 * t - 0.16 * (1.15 * t).sin();
     let x = 0.28 * (0.8 * z).sin();
@@ -272,7 +284,7 @@ impl Actor {
         self.age += DT;
         self.tick += 1;
         self.pose = global(&self.current);
-        self.ground_feet(lib, facing);
+        self.ground_feet(lib, facing, course_ray);
         let gaze = look_at(Vec3::new((t * 1.1).sin(), 0.18, 1.0), PI / 5.0, PI / 9.0);
         self.rotate_branch(9, Quat::IDENTITY.slerp(gaze, 0.25));
         self.rotate_branch(17, Quat::IDENTITY.slerp(gaze, 0.75));
@@ -292,7 +304,12 @@ impl Actor {
         }
     }
 
-    fn ground_feet(&mut self, lib: &Library, facing: Quat) {
+    fn ground_feet(
+        &mut self,
+        lib: &Library,
+        facing: Quat,
+        ray_cast_normal: impl Fn(Vec3, Vec3, f32) -> Option<(f32, Vec3)>,
+    ) {
         let mut targets = [Vec3::ZERO; 2];
         let mut normals = [Vec3::Y; 2];
         let mut drop = 0.0_f32;
@@ -304,7 +321,7 @@ impl Actor {
             }
             if self.planted[i] {
                 let mut anchor = self.anchors[i];
-                anchor.y = ground(anchor.z).0 + 0.089;
+                anchor.y += 0.089;
                 let hip = self.root + facing * self.pose[bone - 2].p - Vec3::Y * 0.10;
                 let reach = self.pose[bone - 2].p.distance(self.pose[bone - 1].p)
                     + self.pose[bone - 1].p.distance(ankle);
@@ -316,11 +333,22 @@ impl Actor {
                 !self.released[i] && ankle.y < if self.planted[i] { 0.146 } else { 0.113 };
             if contact && !self.planted[i] {
                 self.anchors[i] = world;
+                let origin = world + Vec3::Y * 0.35;
+                if let Some((distance, _)) = ray_cast_normal(origin, Vec3::NEG_Y, 0.9) {
+                    self.anchors[i].y = origin.y - distance;
+                }
             }
             self.planted[i] = contact;
             self.weights[i] += (f32::from(contact) - self.weights[i]) * 0.42;
             let mut hit = world.lerp(self.anchors[i], self.weights[i]);
-            let (height, normal) = ground(hit.z);
+            let origin = Vec3::new(hit.x, world.y + 0.35, hit.z);
+            let Some((distance, normal)) = ray_cast_normal(origin, Vec3::NEG_Y, 0.9) else {
+                self.planted[i] = false;
+                self.weights[i] *= 0.58;
+                targets[i] = ankle;
+                continue;
+            };
+            let height = origin.y - distance;
             let weight = self.weights[i];
             hit.y = height + 0.089 + (ankle.y - 0.089).max(0.0) * (1.0 - weight);
             targets[i] = facing.inverse() * (hit - self.root);
