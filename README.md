@@ -14,6 +14,39 @@ ocak = { package = "bevy", git = "https://github.com/Appgea/ocak", rev = "<commi
 Code then reads `use ocak::prelude::*;`. The `ocak` feature is native 3D with raytraced light (Solari), glTF, text and HUD.
 A product adds any other Bevy feature it needs by name.
 
+## Driving a running game
+
+Use `ocak_dev` for a native development build that uses `DefaultPlugins`. It serves JSON-RPC on loopback at port 15702. Use `ocak` for shipping builds.
+
+Start the lighting example from the repository root and leave it running.
+
+```sh
+cargo run --example lighting --no-default-features --features ocak_dev
+```
+
+In a second terminal, capture the scene, change it and capture it again. The client needs only Python 3.
+
+```sh
+python ocak/remote.py pause
+python ocak/remote.py query DirectionalLight
+python ocak/remote.py shot before.png
+python ocak/remote.py set "Sun/DirectionalLight.illuminance" 50000
+python ocak/remote.py camera --position -3 2 4 --look-at 0 0.6 0
+python ocak/remote.py shot after.png
+python ocak/remote.py step 10
+python ocak/remote.py stats
+python ocak/remote.py scale 1
+```
+
+- `query [Component]` returns entity IDs, optional names and registered component names. Use an ID when names repeat. Field values use JSON. Nested fields use Bevy reflection paths.
+- `camera` edits the active camera with the highest order. Use `--entity ID` to choose another. Positions, look-at coordinates and xyzw rotations are local to the parent.
+- `shot FILE` captures the selected camera target, including an existing offscreen image. For a covered window, `shot FILE --offscreen` temporarily renders the camera to an image of the same size. The client retries an all-black window capture this way.
+- `pause` freezes virtual time. `step N` schedules N rendered-loop updates with virtual time running, then pauses it. Systems that ignore virtual time still run. `scale FACTOR` resumes at the requested speed.
+- `spawn models/torus/torus.gltf --position 0 1 0` starts loading scene zero from the asset directory and returns its root entity ID. Use `despawn ID` to remove it.
+- `stats` reports real frame milliseconds, live entities, GPU pass milliseconds where timestamps are available, and draw submissions through Bevy's tracked render passes. A multidraw counts once. Direct wgpu commands bypass the counter.
+
+For another client, POST a JSON-RPC 2.0 request with an `id`, a method such as `ocak.set` and an object of parameters. For example, use `{"entity":"Sun","component":"DirectionalLight","path":"illuminance","value":50000}`. Methods are `ocak.screenshot`, `ocak.camera.set`, `ocak.time.pause`, `ocak.time.step`, `ocak.time.scale`, `ocak.query`, `ocak.set`, `ocak.spawn_gltf`, `ocak.despawn` and `ocak.stats`. Screenshots return a ticket. Poll the same method with that ticket until it returns base64 PNG data in `png`. A new capture replaces the previous ticket.
+
 ## Rules
 
 - Crates keep their `bevy_*` names, so Bevy releases merge. The product name is Ocak.
