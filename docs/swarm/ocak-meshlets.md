@@ -24,3 +24,5 @@ The source has 1,291,146 triangles. The two generated whole-patch LODs have 129,
 ## Verification
 
 The source download and both conventional LOD conversions ran on Windows. GPU performance, pictures and backend compatibility are pending verification.
+
+To collect two timed runs of each renderer in A B B A order, install Pillow and run `python ocak/meshlets/compare.py vulkan` or `python ocak/meshlets/compare.py dx12`. It keeps each run's log and two full-resolution images under `target/coastal-comparison`. It rejects flat captures and missing GPU frame timestamps. Add `--solari` to a direct showcase invocation to test the far LOD as secondary-ray geometry.
