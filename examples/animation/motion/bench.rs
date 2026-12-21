@@ -20,3 +20,57 @@ pub(super) fn cpu_bench(lib: &Library) {
     println!("{} motion frames; search {:.3} us/query; 100 characters {:.4} ms/character ({:.3} ms/tick)",lib.frames.len(),start.elapsed().as_secs_f64()*1e6/3000.0,per,100.0*per);
 }
 
+/// Evaluate speed changes independently of the renderer on level ground.
+pub(super) fn speed_change_skate(lib: &Library) {
+    use super::actor::predict;
+    use glam::{Quat, Vec3};
+    let mut actor = Actor::new(lib, 0);
+    let mut root = Vec3::ZERO;
+    let mut speed = 0.0_f32;
+    let mut anchors = [None; 2];
+    let mut peak = 0.0_f32;
+    let mut samples = 0;
+    for tick in 0..420 {
+        let desired = match tick {
+            60..150 => 3.6,
+            150..240 => 6.4,
+            _ => 0.0,
+        };
+        let last = speed;
+        speed += (desired - speed).clamp(-12.0 * DT, 9.0 * DT);
+        let velocity = Vec3::Z * speed;
+        root += velocity * DT;
+        let future = predict(root, 0.0, velocity, Vec3::Z * desired);
+        actor.drive(
+            lib,
+            root,
+            0.0,
+            velocity,
+            future,
+            None,
+            DT,
+            Vec3::Z,
+            |origin, _, max| {
+                (0.0..=max)
+                    .contains(&origin.y)
+                    .then_some((origin.y, Vec3::Y))
+            },
+        );
+        for (i, bone) in [4, 8].into_iter().enumerate() {
+            if actor.weights[i] < 0.95 {
+                anchors[i] = None;
+                continue;
+            }
+            let toe = root + Quat::from_rotation_y(actor.yaw) * actor.pose[bone].p;
+            let anchor = *anchors[i].get_or_insert(toe);
+            if (speed - last).abs() > 0.01 {
+                peak = peak.max((toe - anchor).with_y(0.0).length() * 100.0);
+                samples += 1;
+            }
+        }
+    }
+    println!(
+        "flat acceleration and braking: {peak:.3} cm peak planted toe drift ({samples} samples)"
+    );
+    assert!(samples > 0 && peak.is_finite());
+}

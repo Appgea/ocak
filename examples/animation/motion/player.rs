@@ -15,6 +15,9 @@ pub(super) struct Motion {
     pub changing_speed_samples: usize,
     last_speed: f32,
     pub clips: [usize; 14],
+    pub stair_samples: usize,
+    pub stair_peak_cm: f32,
+    pub trace: u64,
     lib: Library,
     actor: Actor,
     bones: Vec<Entity>,
@@ -37,6 +40,9 @@ pub fn install(app: &mut App) {
         changing_speed_samples: 0,
         peak_cm: 0.0,
         clips: [0; 14],
+        stair_samples: 0,
+        stair_peak_cm: 0.0,
+        trace: 0,
         lib,
         actor,
         bones: Vec::new(),
@@ -172,6 +178,15 @@ fn animate(
         );
         let clip = starts.partition_point(|&start| start <= m.actor.frame) - 1;
         m.clips[clip] += 1;
+        for value in [
+            root.x.to_bits(),
+            root.y.to_bits(),
+            root.z.to_bits(),
+            yaw.to_bits(),
+            m.actor.frame as u32,
+        ] {
+            m.trace = m.trace.wrapping_mul(16777619) ^ u64::from(value);
+        }
         for (i, bone) in [4, 8].into_iter().enumerate() {
             if state.grounded && m.actor.weights[i] >= 0.95 {
                 let toe = root + Quat::from_rotation_y(yaw) * m.actor.pose[bone].p;
@@ -181,6 +196,10 @@ fn animate(
                 if (velocity.length() - m.last_speed).abs() > 0.01 {
                     m.changing_speed_samples += 1;
                     m.changing_speed_cm = m.changing_speed_cm.max(drift);
+                }
+                if (toe.x + 6.0).abs() <= 1.5 && (-1.6..2.0).contains(&toe.z) {
+                    m.stair_samples += 1;
+                    m.stair_peak_cm = m.stair_peak_cm.max(drift);
                 }
                 m.samples += 1;
             } else {

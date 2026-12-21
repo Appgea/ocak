@@ -79,10 +79,12 @@ fn main() {
     let motion = run.motion;
 
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(AssetPlugin {
-        file_path: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").canonicalize().unwrap().to_string_lossy().into_owned(),
-        ..default()
-    }).set(WindowPlugin {
+    let mut assets = AssetPlugin::default();
+    if motion {
+        assets.file_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets").to_string_lossy().into_owned();
+    }
+    app.add_plugins(DefaultPlugins.set(assets).set(WindowPlugin {
         primary_window: Some(Window {
             title: "Ocak Starter".into(),
             resolution: WindowResolution::new(run.size.0, run.size.1),
@@ -721,7 +723,8 @@ fn scripted_run(
             if let Some(m) = motion {
                 println!("planted toe peak {:.3} cm, {} full-contact foot samples; ticks per clip {:?}", m.peak_cm, m.samples, m.clips);
                 println!("changing speed peak {:.3} cm, {} full-contact foot samples", m.changing_speed_cm, m.changing_speed_samples);
-                report.failed |= m.samples == 0;
+                println!("stairs peak {:.3} cm, {} full-contact foot samples; replay signature {:016x}", m.stair_peak_cm, m.stair_samples, m.trace);
+                report.failed |= m.samples == 0 || m.stair_samples == 0;
             }
             match report.load_distance {
                 Some((flat, vertical)) if flat < 0.02 && vertical < 0.1 => {

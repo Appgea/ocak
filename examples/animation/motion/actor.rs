@@ -365,7 +365,9 @@ impl Actor {
             }
             self.planted[i] = contact;
             self.weights[i] += (f32::from(contact) - self.weights[i]) * 0.42;
-            let mut hit = world.lerp(self.anchors[i], self.weights[i]);
+            // Finish settling before the full-support interval starts.
+            let lock = (self.weights[i] / 0.95).min(1.0);
+            let mut hit = world.lerp(self.anchors[i], lock);
             let origin = Vec3::new(hit.x, world.y + 0.35, hit.z);
             let Some((distance, normal)) = ray_cast_normal(origin, Vec3::NEG_Y, 0.9) else {
                 self.planted[i] = false;
@@ -384,7 +386,8 @@ impl Actor {
             let available = (reach * reach - d.x * d.x - d.z * d.z).max(0.0).sqrt();
             drop = drop.min(d.y + available - 0.005);
         }
-        self.pelvis += (drop.max(-0.15) - self.pelvis) * 0.38;
+        let lowest_reachable = drop.max(-0.15);
+        self.pelvis = (self.pelvis + (lowest_reachable - self.pelvis) * 0.38).min(lowest_reachable);
         for p in &mut self.pose {
             p.p.y += self.pelvis;
         }
@@ -408,7 +411,7 @@ impl Actor {
             self.rotate_branch(knee, lower);
             let flat = Quat::from_rotation_arc(Vec3::Y, normals[i]) * facing.inverse() * self.plant_facing[i] * lib.flat_feet[i];
             let angle =
-                self.pose[ankle].r.slerp(flat, self.weights[i]) * self.pose[ankle].r.inverse();
+                self.pose[ankle].r.slerp(flat, (self.weights[i] / 0.95).min(1.0)) * self.pose[ankle].r.inverse();
             self.rotate_branch(ankle, angle);
         }
     }

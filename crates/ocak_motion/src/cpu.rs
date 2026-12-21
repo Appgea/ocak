@@ -9,7 +9,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "--motion") {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/ocak_motion/locomotion.bin");
         let bytes = std::fs::read(path).expect("Run python ocak/bake_locomotion.py");
-        bench::cpu_bench(&actor::Library::locomotion(&bytes));
+        let library = actor::Library::locomotion(&bytes);
+        bench::cpu_bench(&library);
+        bench::speed_change_skate(&library);
         return;
     }
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/ocak_motion/walk.bin");
