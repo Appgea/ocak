@@ -116,6 +116,19 @@ readers. RMSE uses normalized 8-bit RGB. `changed_pixels` counts pixels whose RG
 difference exceeds 6%. `changed_px` is that count divided by the number of pixels. Missing views,
 size mismatches, and blank shots invalidate a run.
 
+## Game kit
+
+`crates/ocak_game` is the starter every new game copies: rebindable input actions (keyboard, mouse, gamepad), a kinematic
+third-person character (slopes, steps, jump, coyote time), an orbit camera that stays out of walls, Boot/Menu/Playing/
+Paused states, menus (pause, settings, key binds), HUD, volume mix, and versioned settings and save files. It adds no
+physics dependency. Level geometry is oriented boxes marked `Solid`.
+
+- Play: `cargo run -p ocak_game --release --example ocak_starter`
+- Bench and pictures: `... --example ocak_starter -- --bench --shoot DIR`
+- Tests: `cargo test -p ocak_game --lib`
+- Products can use the `ocak_game` feature profile (the `ocak` set plus PNG, audio, gamepads and serde on engine types).
+- Notes and numbers: `docs/swarm/ocak-gamekit.md`.
+
 ## Who uses it
 
 - Constantinople's Mese slice: `sevres/tools/engine/city/bevy`, run with `--bench` and `--shoot DIR`.
