@@ -36,13 +36,26 @@ fn main() {
             .map(|i| args.get(i + 1).expect("missing argument").as_str())
     };
     let Some(name) = value("--view") else {
+        let mut total = 0.0;
         for name in VIEWS {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(&args)
                 .args(["--view", name])
-                .status()
+                .stderr(std::process::Stdio::inherit())
+                .output()
                 .unwrap();
-            assert!(status.success(), "{name} failed");
+            assert!(child.status.success(), "{name} failed");
+            for line in String::from_utf8(child.stdout).unwrap().lines() {
+                if let Some(time) = line.strip_prefix("frame time average: ") {
+                    total += time.trim_end_matches(" ms").parse::<f64>().unwrap();
+                    println!("{name} wall mean: {time}");
+                } else {
+                    println!("{line}");
+                }
+            }
+        }
+        if args.iter().any(|a| a == "--bench") {
+            println!("frame time average: {:.3} ms", total / VIEWS.len() as f64);
         }
         return;
     };
@@ -81,9 +94,9 @@ fn main() {
             None,
         ));
     let (eye, look) = match name {
-        "fire" => (Vec3::new(4.6, 2.1, 5.5), Vec3::new(0., 1.4, 0.)),
+        "fire" => (Vec3::new(2.2, 1.55, 4.65), Vec3::new(0., 1.36, 0.)),
         "sparks" => (Vec3::new(3.2, 1.2, 4.6), Vec3::new(0., 0.7, 0.)),
-        "dust" => (Vec3::new(4.8, 2.8, 7.3), Vec3::new(0., 1.9, -0.5)),
+        "dust" => (Vec3::new(-4.2, 2.2, 6.7), Vec3::new(0., 1.9, -0.5)),
         _ => (Vec3::new(0., 0., 12.), Vec3::ZERO),
     };
     world.spawn((
@@ -96,6 +109,7 @@ fn main() {
         Hdr,
         Msaa::Off,
         ParticleCamera,
+        bevy::camera::ShadowLodOrigin,
         Tonemapping::AcesFitted,
         Transform::from_translation(eye).looking_at(look, Vec3::Y),
     ));
@@ -104,7 +118,14 @@ fn main() {
     }
     match name {
         "fire" => fire(world),
-        "sparks" => sparks(world),
+        "sparks" => sparks(
+            world,
+            if args.iter().any(|a| a == "--no-bounce") {
+                0.
+            } else {
+                0.68
+            },
+        ),
         "dust" => dust(world),
         _ => million(world),
     }
@@ -215,6 +236,34 @@ fn block(
             .with_rotation(Quat::from_rotation_y(angle)),
     ));
 }
+fn masonry(w: &mut World) -> Handle<Image> {
+    use bevy::render::render_resource::{Extent3d, TextureDimension};
+    let mut pixels = Vec::with_capacity(128 * 128 * 4);
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let hash = ocak_particles::stream_seed(x, y);
+            let grain = (hash & 31) as f32;
+            let vein = ((x as f32 * 0.13 + (y as f32 * 0.12).sin() * 2.8).sin()
+                + (y as f32 * 0.16 + x as f32 * 0.071).cos())
+                * 14.;
+            let pit = if hash % 41 == 0 { 53. } else { 0. };
+            let value = (197. + grain + vein - pit) as u8;
+            pixels.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    w.resource_mut::<Assets<Image>>().add(Image::new(
+        Extent3d {
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    ))
+}
+
 fn workshop(w: &mut World, name: &str) {
     let cube = w.resource_mut::<Assets<Mesh>>().add(Cuboid::default());
     let metal = material(w, Color::srgb(0.22, 0.23, 0.24), 0.65, 0.42);
@@ -231,6 +280,13 @@ fn workshop(w: &mut World, name: &str) {
             )
         })
         .collect();
+    let grain = masonry(w);
+    for handle in bricks.iter().chain([&slab]) {
+        w.resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(handle)
+            .unwrap()
+            .base_color_texture = Some(grain.clone());
+    }
     block(
         w,
         &cube,
@@ -299,7 +355,7 @@ fn workshop(w: &mut World, name: &str) {
     ));
     w.insert_resource(GlobalAmbientLight {
         color: Color::srgb(0.72, 0.78, 1.),
-        brightness: if daylight { 140. } else { 75. },
+        brightness: if daylight { 540. } else { 150. },
         ..default()
     });
     if name == "fire" {
@@ -312,12 +368,15 @@ fn workshop(w: &mut World, name: &str) {
             Vec3::new(2.4, 0.3, 1.65),
             0.,
         );
+        let clinker = w
+            .resource_mut::<Assets<Mesh>>()
+            .add(Sphere::new(0.5).mesh().ico(1).unwrap());
         for i in 0..19 {
             let t = i as f32 * 2.39996;
-            let r = 0.17 * (i as f32).sqrt();
+            let r = 0.18 * (i as f32).sqrt();
             block(
                 w,
-                &cube,
+                &clinker,
                 &coal,
                 Vec3::new(
                     r * t.cos(),
@@ -333,7 +392,7 @@ fn workshop(w: &mut World, name: &str) {
         w.spawn((
             PointLight {
                 color: Color::srgb(1., 0.42, 0.095),
-                intensity: if name == "fire" { 35000. } else { 10000. },
+                intensity: if name == "fire" { 145000. } else { 10000. },
                 range: 10.,
                 shadow_maps_enabled: true,
                 ..default()
@@ -372,7 +431,7 @@ fn fire(w: &mut World) {
             w,
             Emitter {
                 seed: ocak_particles::stream_seed(97, i),
-                rate: 154.,
+                rate: 124.,
                 origin: [0.34 * a.cos(), 0.48, 0.27 * a.sin()],
                 extent: [0.16, 0.08, 0.13],
                 velocity: [-0.12 * a.cos(), 1.72, -0.10 * a.sin()],
@@ -384,7 +443,7 @@ fn fire(w: &mut World) {
                 radius: [0.19, 0.14, 0.018],
                 emissive: true,
                 color: [
-                    [2.8, 1.18, 0.19, 0.47],
+                    [2.4, 0.88, 0.11, 0.42],
                     [2.5, 0.32, 0.023, 0.46],
                     [0.78, 0.027, 0.002, 0.],
                 ],
@@ -415,7 +474,7 @@ fn fire(w: &mut World) {
         0,
     );
 }
-fn sparks(w: &mut World) {
+fn sparks(w: &mut World, bounce: f32) {
     effect(
         w,
         Emitter {
@@ -428,7 +487,7 @@ fn sparks(w: &mut World) {
             gravity: [0., -9.8, 0.],
             drag: 0.34,
             turbulence: 0.1,
-            bounce: 0.68,
+            bounce,
             radius: [0.013, 0.011, 0.006],
             stretch: 0.020,
             emissive: true,
@@ -516,4 +575,3 @@ fn million(w: &mut World) {
         1_000_000,
     );
 }
-

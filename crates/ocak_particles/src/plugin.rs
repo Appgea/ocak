@@ -188,4 +188,3 @@ fn draw(
     }
     span.end(ctx.command_encoder());
 }
-

@@ -289,7 +289,7 @@ impl ParticlePool {
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Draw particles"),
             layout: &self.render.get_bind_group_layout(0),
-            entries: if self.points { &entries[..1] } else { &entries },
+            entries: &entries,
         });
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("Particle drawing"),
@@ -336,11 +336,21 @@ mod tests {
     }
     #[test]
     fn seeds_repeat_and_streams_differ() {
-        let series = |seed| (0..256).map(|stream| stream_seed(seed, stream)).collect::<Vec<_>>();
+        let series = |seed| {
+            (0..256)
+                .map(|stream| stream_seed(seed, stream))
+                .collect::<Vec<_>>()
+        };
         let first = series(17);
         assert_eq!(first, series(17));
         assert_ne!(first, series(18));
-        assert_eq!(first.into_iter().collect::<std::collections::HashSet<_>>().len(), 256);
+        assert_eq!(
+            first
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            256
+        );
     }
     #[test]
     fn curve_endpoints_and_midpoints() {
@@ -353,4 +363,3 @@ mod tests {
 
 mod plugin;
 pub use plugin::{ParticleCamera, ParticleEffect, ParticlePlugin};
-

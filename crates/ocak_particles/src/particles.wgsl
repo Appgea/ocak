@@ -82,7 +82,7 @@ fn sprite(i:u32, pos:vec4f, vel:vec4f, corner:vec2f) -> Out {
     }
     var h = p.clip*vec4f(pos.xyz + delta,1.);
     if pos.w>=vel.w { h=vec4f(2.,2.,2.,1.); }
-    return Out(h,corner,mix(p.color[k],p.color[k+1u],t-f32(k)),rand(i)*32.+pos.w*0.8,radius);
+    return Out(h,corner,mix(p.color[k],p.color[k+1u],t-f32(k)),rand(bitcast<u32>(vel.w))*32.+pos.w*0.8,radius);
 }
 @vertex fn billboard(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32,@location(0) pos:vec4f,@location(1) vel:vec4f)->Out {
     let corners=array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1));
@@ -91,7 +91,10 @@ fn sprite(i:u32, pos:vec4f, vel:vec4f, corner:vec2f) -> Out {
 @vertex fn point(@builtin(instance_index) i:u32,@location(0) pos:vec4f,@location(1) vel:vec4f)->Out {
     return sprite(i,pos,vel,vec2f(0.));
 }
-@fragment fn point_color(s:Out)->@location(0) vec4f {return vec4f(s.color.rgb*s.color.a,0.);}
+@fragment fn point_color(s:Out)->@location(0) vec4f {
+    if textureLoad(depth,vec2i(s.clip.xy),0)>s.clip.z {discard;}
+    return vec4f(s.color.rgb*s.color.a,0.);
+}
 fn noise(q:vec2f)->f32 {
     let cell=vec2u(vec2i(floor(q)));
     let a=cell.x*1973u+cell.y*9277u;
