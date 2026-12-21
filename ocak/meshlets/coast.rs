@@ -3,18 +3,19 @@ use anyhow::{ensure, Context, Result};
 use bevy::{
     app::PluginsState,
     asset::UntypedAssetId,
-    camera::RenderTarget,
+    camera::{CameraMainTextureUsages, RenderTarget},
     diagnostic::DiagnosticsStore,
     gltf::GltfAssetLabel,
     pbr::experimental::meshlet::{MeshletMesh, MeshletMesh3d, MeshletPlugin},
     prelude::*,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
-        render_resource::{PollType, TextureFormat},
+        render_resource::{PollType, TextureFormat, TextureUsages},
         renderer::RenderDevice,
         view::screenshot::{Screenshot, ScreenshotCaptured},
         RenderPlugin,
     },
+    solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
     window::ExitCondition,
     winit::WinitPlugin,
 };
@@ -48,11 +49,13 @@ fn tick(app: &mut App) {
 
 fn main() -> Result<()> {
     let mut regular = false;
+    let mut solari = false;
     let mut shots = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--regular" => regular = true,
+            "--solari" => solari = true,
             "--bench" => (),
             "--shoot" => {
                 shots = Some(PathBuf::from(
@@ -82,6 +85,9 @@ fn main() -> Result<()> {
             .disable::<WinitPlugin>(),
     );
     app.add_plugins(RenderDiagnosticsPlugin);
+    if solari {
+        app.add_plugins(SolariPlugins);
+    }
     if !regular {
         app.add_plugins(MeshletPlugin {
             cluster_buffer_slots: 1 << 20,
@@ -111,6 +117,12 @@ fn main() -> Result<()> {
             Transform::default(),
         ))
         .id();
+    if solari {
+        world.entity_mut(camera).insert((
+            SolariLighting::default(),
+            CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
+        ));
+    }
     world.insert_resource(ClearColor(Color::srgb(0.52, 0.65, 0.75)));
     world.insert_resource(GlobalAmbientLight {
         brightness: 550.,
@@ -152,6 +164,18 @@ fn main() -> Result<()> {
         required.push(handle.id().into());
         handle
     });
+    // Solari traces regular mesh geometry. Share the far LOD for secondary rays.
+    let proxy = solari.then(|| {
+        let handle: Handle<Mesh> = server.load(
+            GltfAssetLabel::Primitive {
+                mesh: 0,
+                primitive: 0,
+            }
+            .from_asset("ocak_meshlets/far.glb"),
+        );
+        required.push(handle.id().into());
+        handle
+    });
     let mut patches = vec![];
     for z in 0..8 {
         for x in 0..10 {
@@ -181,6 +205,23 @@ fn main() -> Result<()> {
             "timed out loading coastal assets"
         );
         tick(&mut app);
+    }
+    if let Some(proxy) = proxy {
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let mesh = meshes.get_mut(&proxy).context("missing raytracing proxy")?;
+        if !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
+            mesh.generate_tangents()?;
+        }
+        if let Some(indices) = mesh.indices_mut() {
+            if matches!(indices, bevy::mesh::Indices::U16(_)) {
+                *indices = bevy::mesh::Indices::U32(indices.iter().map(|i| i as u32).collect());
+            }
+        }
+        for &(entity, _) in &patches {
+            app.world_mut()
+                .entity_mut(entity)
+                .insert(RaytracingMesh3d(proxy.clone()));
+        }
     }
     let mut total = Duration::ZERO;
     for (name, eye, aim) in VIEWS {
