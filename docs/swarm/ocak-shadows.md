@@ -33,6 +33,8 @@ commands.spawn((Camera3d::default(), bevy::daylight::camera_shadows()));
 
 The yard looks over the fence at the house. The shift view translates both eye and target 2.5 cm to the right. The valley looks along the distant rows of buildings. Each view warms up for 40 frames and measures 60. The GPU frame time spans the first and last recorded GPU timestamp. The allocator reading counts live allocations reported by wgpu. Driver overhead and allocations outside that allocator are excluded.
 
+The native run has no verified measurements or crops yet. Its first link terminated and its retry is queued behind the shared build memory limit. The pictures and timings below come from the separate OpenGL renderer. Native cascade seams, shimmer, acne, foot separation and contact hardening still need a matched capture before judging the preset.
+
 ## Virtual pages on the RTX 4080
 
 The standalone raster probe reads the same house, fence, ground, leaf cards and distant buildings as the native benchmark. It also accepts exported Ocak triangles. Five world-centred directional levels each expose a 16,384 × 16,384 depth map. They share 2,304 physical 128 × 128 tiles. Visible camera depth requests all four filter taps. Moving the figure invalidates pages at both its old and new positions. The design follows the page marking and cache model in [Epic’s Virtual Shadow Maps](https://dev.epicgames.com/documentation/unreal-engine/virtual-shadow-maps-in-unreal-engine?application_version=5.9).
