@@ -27,13 +27,25 @@ use tracing::warn;
 /// and is not intended to be used by games.
 pub struct PathtracingPlugin;
 
+/// Number of path samples rendered per update. Defaults to one when omitted.
+/// Insert this resource before plugin initialization for offline reference captures.
+#[derive(bevy_ecs::resource::Resource, Clone, Copy)]
+pub struct PathtracerSamplesPerFrame(pub core::num::NonZeroU32);
+
 impl Plugin for PathtracingPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "pathtracer.wesl");
     }
 
     fn finish(&self, app: &mut App) {
+        let batch = app
+            .world()
+            .get_resource::<PathtracerSamplesPerFrame>()
+            .copied();
         let render_app = app.sub_app_mut(RenderApp);
+        if let Some(batch) = batch {
+            render_app.insert_resource(batch);
+        }
 
         let render_device = render_app.world().resource::<RenderDevice>();
         let features = render_device.features();
