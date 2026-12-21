@@ -106,7 +106,7 @@ fn main() {
         frame(&mut app);
         serde_json::to_writer(
             std::fs::File::create(path).unwrap(),
-            scene_vertices(app.world_mut()),
+            &scene_vertices(app.world_mut()),
         )
         .unwrap();
         return;
