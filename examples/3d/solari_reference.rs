@@ -1,4 +1,7 @@
 //! Capture a fixed ray-traced room to an offscreen sRGB image.
+#[path = "solari_reference/filter.rs"]
+mod filter;
+
 use argh::FromArgs;
 use bevy::{
     app::ScheduleRunnerPlugin,
@@ -34,6 +37,12 @@ struct Args {
     /// paths per pixel per reference update
     #[argh(option, default = "std::num::NonZeroU32::MIN")]
     samples_per_frame: std::num::NonZeroU32,
+    /// capture exposed linear RGB to a Radiance HDR file
+    #[argh(switch)]
+    hdr: bool,
+    /// spatial denoiser radius in pixels (0, 1 or 2)
+    #[argh(option, default = "0")]
+    filter_radius: u32,
     /// use reference renderer
     #[argh(switch)]
     reference: bool,
@@ -108,6 +117,11 @@ fn main() {
         app.insert_resource(PathtracerSamplesPerFrame(args.samples_per_frame))
             .add_plugins(PathtracingPlugin);
     }
+    assert!(args.filter_radius <= 2);
+    if args.filter_radius > 0 {
+        assert!(!args.reference, "Filter applies only to real-time captures");
+        app.add_plugins(filter::SpatialFilter(args.filter_radius));
+    }
     app.insert_resource(args)
         .add_systems(Startup, setup)
         .add_systems(Update, capture)
@@ -125,7 +139,11 @@ fn setup(
     let target = images.add(Image::new_target_texture(
         320,
         192,
-        TextureFormat::Rgba8UnormSrgb,
+        if args.hdr {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8UnormSrgb
+        },
         None,
     ));
     let mut camera = commands.spawn((
@@ -139,6 +157,9 @@ fn setup(
         CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
         Msaa::Off,
     ));
+    if args.hdr {
+        camera.insert(bevy::core_pipeline::tonemapping::Tonemapping::None);
+    }
     if args.reference {
         camera.insert(Pathtracer::default());
     } else {
@@ -276,13 +297,33 @@ fn capture(
             }
         }
     }
+    let hdr = args.hdr;
+    let extension = if hdr { "hdr" } else { "png" };
     let path = args
         .shoot
         .as_ref()
-        .map(|dir| dir.join(format!("{}.png", args.scene.as_deref().unwrap())));
+        .map(|dir| dir.join(format!("{}.{extension}", args.scene.as_deref().unwrap())));
     commands.spawn(Screenshot::image(target.0.clone())).observe(
         move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
-            let rgb = event.image.clone().try_into_dynamic().unwrap().to_rgb8();
+            let image = event.image.clone().try_into_dynamic().unwrap();
+            if hdr {
+                let rgb = image.into_rgb32f();
+                let mut low = f32::INFINITY;
+                let mut high = f32::NEG_INFINITY;
+                for &value in rgb.as_raw() {
+                    assert!(value.is_finite(), "Nonfinite HDR channel");
+                    low = low.min(value);
+                    high = high.max(value);
+                }
+                assert!(high - low > 0.001, "Invalid flat HDR screenshot");
+                println!("HDR channel range: {low:.5} to {high:.5}");
+                if let Some(path) = path.as_ref() {
+                    rgb.save(path).unwrap();
+                }
+                exit.write(AppExit::Success);
+                return;
+            }
+            let rgb = image.into_rgb8();
             let (lo, hi) = rgb
                 .pixels()
                 .map(|p| p.0.iter().map(|&v| u16::from(v)).sum::<u16>())
