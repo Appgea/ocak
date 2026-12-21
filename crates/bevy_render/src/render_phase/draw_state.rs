@@ -125,6 +125,15 @@ impl DrawState {
     }
 }
 
+#[cfg(feature = "ocak_draw_counts")]
+static DRAW_CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Returns and resets the number of tracked draw submissions since the last call.
+#[cfg(feature = "ocak_draw_counts")]
+pub fn take_tracked_draw_calls() -> u32 {
+    DRAW_CALLS.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// A [`RenderPass`], which tracks the current pipeline state to skip redundant operations.
 ///
 /// It is used to set the current [`RenderPipeline`], [`BindGroup`]s and [`Buffer`]s.
@@ -273,6 +282,8 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// The active vertex buffer(s) can be set with [`TrackedRenderPass::set_vertex_buffer`].
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
         self.pass.draw(vertices, instances);
@@ -286,6 +297,8 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// If the mesh pipeline has *no* task shader, this runs the mesh shader with every workgroup specified
     pub fn draw_mesh_tasks(&mut self, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw_mesh_tasks: x:{:?} y:{:?} z:{:?}",
@@ -312,6 +325,8 @@ impl<'a> TrackedRenderPass<'a> {
     /// }
     /// ```
     pub fn draw_mesh_tasks_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: u64) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw_mesh_tasks indirect: {:?} {}",
@@ -340,6 +355,8 @@ impl<'a> TrackedRenderPass<'a> {
         indirect_offset: u64,
         count: u32,
     ) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw mesh tasks indirect: {:?} {}, {}x",
@@ -373,6 +390,8 @@ impl<'a> TrackedRenderPass<'a> {
         count_offset: u64,
         max_count: u32,
     ) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw mesh tasks indirect count: {:?} {}, ({:?} {})x, max {}x",
@@ -396,6 +415,8 @@ impl<'a> TrackedRenderPass<'a> {
     /// The active index buffer can be set with [`TrackedRenderPass::set_index_buffer`], while the
     /// active vertex buffer(s) can be set with [`TrackedRenderPass::set_vertex_buffer`].
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw indexed: {:?} {} {:?}",
@@ -424,6 +445,8 @@ impl<'a> TrackedRenderPass<'a> {
     /// }
     /// ```
     pub fn draw_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!("draw indirect: {:?} {}", indirect_buffer, indirect_offset);
         self.pass.draw_indirect(indirect_buffer, indirect_offset);
@@ -449,6 +472,8 @@ impl<'a> TrackedRenderPass<'a> {
     /// }
     /// ```
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw indexed indirect: {:?} {}",
@@ -482,6 +507,8 @@ impl<'a> TrackedRenderPass<'a> {
         indirect_offset: u64,
         count: u32,
     ) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indirect: {:?} {}, {}x",
@@ -523,6 +550,8 @@ impl<'a> TrackedRenderPass<'a> {
         count_offset: u64,
         max_count: u32,
     ) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indirect count: {:?} {}, ({:?} {})x, max {}x",
@@ -566,6 +595,8 @@ impl<'a> TrackedRenderPass<'a> {
         indirect_offset: u64,
         count: u32,
     ) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indexed indirect: {:?} {}, {}x",
@@ -609,6 +640,8 @@ impl<'a> TrackedRenderPass<'a> {
         count_offset: u64,
         max_count: u32,
     ) {
+        #[cfg(feature = "ocak_draw_counts")]
+        DRAW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indexed indirect count: {:?} {}, ({:?} {})x, max {}x",

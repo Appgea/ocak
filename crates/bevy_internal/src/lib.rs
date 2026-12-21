@@ -11,6 +11,9 @@
 /// `use bevy::prelude::*;` to import common components, bundles, and plugins.
 pub mod prelude;
 
+#[cfg(all(feature = "ocak_dev", not(target_arch = "wasm32")))]
+mod ocak_remote;
+
 mod default_plugins;
 pub use default_plugins::*;
 

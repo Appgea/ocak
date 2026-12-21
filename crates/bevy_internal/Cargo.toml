@@ -10,6 +10,7 @@ keywords = ["game", "engine", "gamedev", "graphics", "bevy"]
 categories = ["game-engines", "graphics", "gui", "rendering"]
 
 [features]
+ocak_dev = ["bevy_remote", "dep:serde_json", "dep:base64", "dep:png_image", "bevy_render/ocak_draw_counts"]
 trace = [
   "bevy_anti_alias?/trace",
   "bevy_app/trace",
@@ -506,6 +507,9 @@ schedule_data = ["bevy_dev_tools/schedule_data"]
 bevy_settings = ["bevy-settings"]
 
 [dependencies]
+base64 = { version = "0.23", optional = true }
+png_image = { package = "image", version = "0.25", default-features = false, features = ["png"], optional = true }
+serde_json = { version = "1", optional = true }
 # bevy (no_std)
 bevy_app = { path = "../bevy_app", version = "0.20.1", default-features = false, features = [
   "bevy_reflect",

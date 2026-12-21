@@ -168,6 +168,9 @@ ocak = [
   "hdr",
 ]
 
+# Live controls for native development builds.
+ocak_dev = ["ocak", "png", "bevy_remote", "reflect_auto_register", "bevy_internal/ocak_dev"]
+
 # COLLECTION: Ocak strategy profile. Native 3D, raytraced light, HUD, picking, audio, PNG/WebP, and 3D gizmos for grand strategy games like Sèvres.
 ocak_strategy = [
   "ocak",

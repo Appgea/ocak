@@ -188,6 +188,7 @@ fn setup(
 
     // directional 'sun' light
     commands.spawn((
+        Name::new("Sun"),
         DirectionalLight {
             illuminance: light_consts::lux::OVERCAST_DAY,
             shadow_maps_enabled: true,

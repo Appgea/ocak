@@ -102,6 +102,9 @@ plugin_group! {
         #[cfg(feature = "bevy_picking")]
         bevy_picking:::DefaultPickingPlugins,
         #[doc(hidden)]
+        #[custom(cfg(all(feature = "ocak_dev", not(target_arch = "wasm32"))))]
+        crate::ocak_remote:::OcakRemotePlugin,
+        #[doc(hidden)]
         :IgnoreAmbiguitiesPlugin,
     }
     /// [`DefaultPlugins`] obeys *Cargo* *feature* flags. Users may exert control over this plugin group
