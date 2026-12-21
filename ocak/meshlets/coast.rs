@@ -208,16 +208,18 @@ fn main() -> Result<()> {
         tick(&mut app);
     }
     if let Some(proxy) = proxy {
-        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
-        let mesh = meshes
-            .get_mut(&proxy)
-            .ok_or_else(|| anyhow::anyhow!("missing raytracing proxy"))?;
-        if !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
-            mesh.generate_tangents()?;
-        }
-        if let Some(indices) = mesh.indices_mut() {
-            if matches!(indices, bevy::mesh::Indices::U16(_)) {
-                *indices = bevy::mesh::Indices::U32(indices.iter().map(|i| i as u32).collect());
+        {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            let mut mesh = meshes
+                .get_mut(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("missing raytracing proxy"))?;
+            if !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
+                mesh.generate_tangents()?;
+            }
+            if let Some(indices) = mesh.indices_mut() {
+                if matches!(indices, bevy::mesh::Indices::U16(_)) {
+                    *indices = bevy::mesh::Indices::U32(indices.iter().map(|i| i as u32).collect());
+                }
             }
         }
         for &(entity, _) in &patches {
