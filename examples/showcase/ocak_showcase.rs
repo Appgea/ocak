@@ -43,7 +43,7 @@ use bevy::{
         CascadeShadowConfigBuilder, FogVolume, SunDisk, VolumetricFog, VolumetricLight,
     },
     mesh::{Indices, VertexAttributeValues},
-    pbr::AtmosphereSettings,
+    pbr::{AtmosphereSettings, CloudLayer},
     post_process::bloom::Bloom,
     prelude::*,
     render::{
@@ -1323,6 +1323,15 @@ fn setup_camera(
         AtmosphereSettings {
             // 32 slices over this range. The default 32 km gives hills at 1 km no haze at all.
             aerial_view_lut_max_distance: knob("AERIAL", 24000.0),
+            // Volumetric sky clouds (ocak-clouds). They live in the sky-view LUT, so the sky,
+            // the sun glow and the ambient light Solari samples all see them.
+            // SHOWCASE_SKYCLOUDS=0 turns them off.
+            clouds: (knob("SKYCLOUDS", 1.0) > 0.5).then(|| CloudLayer {
+                coverage: knob("CLOUD_COVER", 0.4),
+                cloud_type: 0.7,
+                seed: 57,
+                ..default()
+            }),
             ..default()
         },
         AtmosphereEnvironmentMapLight::default(),

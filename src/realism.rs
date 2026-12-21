@@ -122,6 +122,9 @@ fn configure_cameras<const RAY: bool>(
             camera.insert((
                 SolariLighting {
                     restir: true,
+                    // Measured (ocak-integrate): halves the error against the path-traced
+                    // reference for about 0.4 ms at 1080p.
+                    denoise: true,
                     ..default()
                 },
                 (*usages).with(TextureUsages::STORAGE_BINDING),
