@@ -388,7 +388,15 @@ fn spawn_scene(
     };
 
     // Two heads, left without the blur and right with it.
-    for (blur, x) in [(false, -HEAD_OFFSET), (true, HEAD_OFFSET)] {
+    // `--both off` or `--both on` gives both heads the same setting, to check the comparison.
+    let both = std::env::args().skip_while(|a| a != "--both").nth(1);
+    let flip = if std::env::args().any(|a| a == "--swap") { -1.0 } else { 1.0 };
+    for (blur, x) in [(false, -HEAD_OFFSET * flip), (true, HEAD_OFFSET * flip)] {
+        let blur = match both.as_deref() {
+            Some("on") => true,
+            Some("off") => false,
+            _ => blur,
+        };
         commands.spawn((
             Name::new(if blur { "head with blur" } else { "head without blur" }),
             Head(blur),
