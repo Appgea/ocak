@@ -66,7 +66,7 @@ impl Default for SkinExtension {
             reflectance: 0.42,
             roughness_dark: 0.62,
             roughness_bright: 0.34,
-            transmission_strength: 0.7,
+            transmission_strength: 0.5,
             transmission_sigma: Vec3::new(90.0, 520.0, 1100.0),
             thickness_scale: 0.05,
             transmission_bias: 0.002,

@@ -139,8 +139,8 @@ pub struct SubsurfaceScattering {
 impl Default for SubsurfaceScattering {
     fn default() -> Self {
         Self {
-            scatter_distance: Vec3::new(0.0011, 0.0004, 0.0002),
-            strength: 0.85,
+            scatter_distance: Vec3::new(0.0010, 0.00036, 0.00018),
+            strength: 0.55,
             range: 10.0,
             jitter: 0.35,
             depth_slope: 2.0,

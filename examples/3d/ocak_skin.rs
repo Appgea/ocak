@@ -25,7 +25,7 @@
 use bevy::{
     camera::{Exposure, RenderTarget},
     diagnostic::{DiagnosticPath, DiagnosticsStore},
-    light::TransmittedShadowReceiver,
+    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, TransmittedShadowReceiver},
     mesh::VertexAttributeValues,
     pbr::{SkinExtension, SkinMaterial, SubsurfaceScattering},
     core_pipeline::tonemapping::Tonemapping,
@@ -80,16 +80,16 @@ fn views() -> Vec<View> {
     vec![
         View {
             name: "key",
-            camera: (0.0, 4.0, 0.62),
+            camera: (0.0, 4.0, 0.84),
             look_x: 0.0,
-            key: (-38.0, 24.0, 6500.0, warm),
+            key: (-24.0, 26.0, 6500.0, warm),
             rim: (150.0, 18.0, 0.0, cool),
             ambient: 90.0,
             single: false,
         },
         View {
             name: "rim",
-            camera: (62.0, 6.0, 0.62),
+            camera: (62.0, 6.0, 0.84),
             look_x: 0.0,
             key: (-30.0, 30.0, 1200.0, warm),
             rim: (128.0, 12.0, 11000.0, white),
@@ -98,7 +98,7 @@ fn views() -> Vec<View> {
         },
         View {
             name: "overcast",
-            camera: (14.0, 3.0, 0.62),
+            camera: (14.0, 3.0, 0.84),
             look_x: 0.0,
             key: (-10.0, 70.0, 2400.0, white),
             rim: (180.0, 40.0, 0.0, white),
@@ -107,7 +107,7 @@ fn views() -> Vec<View> {
         },
         View {
             name: "closeup",
-            camera: (-18.0, 2.0, 0.34),
+            camera: (-18.0, 2.0, 0.46),
             look_x: HEAD_OFFSET,
             key: (-48.0, 20.0, 6500.0, warm),
             rim: (140.0, 15.0, 9000.0, cool),
@@ -382,6 +382,11 @@ fn spawn_scene(
         extension: SkinExtension {
             specular_map: Some(assets.specular.clone()),
             thickness_scale: THICKNESS_RANGE,
+            transmission_strength: if std::env::args().any(|a| a == "--no-transmission") {
+                0.0
+            } else {
+                SkinExtension::default().transmission_strength
+            },
             subsurface_scattering: blur,
             ..default()
         },
@@ -418,12 +423,25 @@ fn spawn_scene(
         Transform::from_xyz(0.0, 0.0, -0.45),
     ));
 
+    // One tight cascade around the heads. The default one is 5 m deep, which is coarse for a face.
+    let cascade = || {
+        CascadeShadowConfigBuilder {
+            num_cascades: 1,
+            minimum_distance: 0.1,
+            maximum_distance: 1.4,
+            first_cascade_far_bound: 1.4,
+            ..default()
+        }
+        .build()
+    };
+    commands.insert_resource(DirectionalLightShadowMap { size: 4096 });
     commands.spawn((
         KeyLight,
         DirectionalLight {
             shadow_maps_enabled: true,
             ..default()
         },
+        cascade(),
         Transform::default(),
     ));
     commands.spawn((
@@ -432,6 +450,7 @@ fn spawn_scene(
             shadow_maps_enabled: true,
             ..default()
         },
+        cascade(),
         Transform::default(),
     ));
 
@@ -439,7 +458,7 @@ fn spawn_scene(
         MainCamera,
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
-            fov: 24.0_f32.to_radians(),
+            fov: 18.0_f32.to_radians(),
             ..default()
         }),
         Msaa::Off,
