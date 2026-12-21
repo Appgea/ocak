@@ -43,7 +43,7 @@ On the RTX 4080 the light scene averaged 48.54 ms per frame. Its median GPU span
 
 ![Fixed camera inside the sphere of colored lights](shots/ocak-perf-many_lights.png)
 
-![Fixed camera looking out at the field of meshes](shots/ocak-perf-many_cubes.png)
+![Fixed camera looking out at the field of meshes](shots/ocak-perf-many_cubes.png)
 
 ## CPU profile
 
@@ -57,7 +57,7 @@ cargo build --release --example many_cubes --example many_lights --no-default-fe
 # In the terminal that launches the example
 $env:TRACY_PORT = "17681"
 $env:RUST_LOG = "info"
-```
+```
 
 ## Repeat the comparison
 
