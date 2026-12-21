@@ -42,7 +42,7 @@ use bevy::{
         ImageSamplerDescriptor, ImageType, MaterialMip,
     },
     light::{
-        atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
+        atmosphere::{Falloff, PhaseFunction, ScatteringMedium, ScatteringTerm}, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
         CascadeShadowConfigBuilder, DirectionalLightShadowMap, NotShadowCaster, SunDisk,
     },
     mesh::{Indices, PrimitiveTopology},
@@ -2116,7 +2116,36 @@ fn setup(
     ));
 
     // --- sky and sun
-    let earth = scattering_mediums.add(ScatteringMedium::earth(256, 256));
+    // Earth's air with more haze: the Mie (dust and moisture) term is boosted so mountains that
+    // are a few km away lose contrast and turn blue, as they do in a photo of a valley.
+    let haze: f32 = std::env::var("OCAK_HAZE").ok().and_then(|v| v.parse().ok()).unwrap_or(14.0);
+    let earth = scattering_mediums.add(
+        ScatteringMedium::new(
+            256,
+            256,
+            [
+                ScatteringTerm {
+                    absorption: Vec3::ZERO,
+                    scattering: Vec3::new(5.802e-6, 13.558e-6, 33.100e-6) * 1.3,
+                    falloff: Falloff::Exponential { scale: 8.0 / 60.0 },
+                    phase: PhaseFunction::Rayleigh,
+                },
+                ScatteringTerm {
+                    absorption: Vec3::splat(0.444e-6) * haze,
+                    scattering: Vec3::splat(3.996e-6) * haze,
+                    falloff: Falloff::Exponential { scale: 1.2 / 60.0 },
+                    phase: PhaseFunction::Mie { asymmetry: 0.76 },
+                },
+                ScatteringTerm {
+                    absorption: Vec3::new(0.650e-6, 1.881e-6, 0.085e-6),
+                    scattering: Vec3::ZERO,
+                    falloff: Falloff::Tent { center: 0.75, width: 0.3 },
+                    phase: PhaseFunction::Isotropic,
+                },
+            ],
+        )
+        .with_label("ocak_valley_air"),
+    );
     commands.spawn(Atmosphere::earth(earth));
     commands.spawn((
         Sun,
@@ -2165,6 +2194,8 @@ fn setup(
         }),
         AtmosphereSettings {
             aerial_view_lut_max_distance: 6.0e3,
+            // More depth slices, so strong haze does not show as layers.
+            aerial_view_lut_size: UVec3::new(48, 48, 96),
             ..default()
         },
         Exposure { ev100: 13.2 },

@@ -1,5 +1,9 @@
-Textures in this folder are CC0 1.0 (public domain) from Poly Haven, https://polyhaven.com
-  grass_*  = "Leafy Grass"      (leafy_grass)
-  rock_*   = "Rock Boulder Dry" (rock_boulder_dry)
-  dirt_*   = "Brown Mud Dry"    (brown_mud_dry)
-_diff = base color (sRGB), _nor_gl = normal map (OpenGL, +Y up), 1k JPG.
+Textures in this folder are CC0 1.0 (public domain) from Poly Haven, https://polyhaven.com/license
+Downloaded with ocak/fetch_landscape_textures.py (1k JPG).
+  grass_*  = "Grass Ground"     (grass_ground)
+  rock_*   = "Aerial Rocks 02"  (aerial_rocks_02), a 50 m photo scan of mountain rock
+  dirt_*   = "Brown Mud Dry"     (brown_mud_dry)
+  snow_*   = "Snow 02"           (snow_02)
+  scree_*  = "Rock Ground 02"    (rock_ground_02), loose stones
+_diff = base colour (sRGB), _nor_gl = normal map (OpenGL, +Y up),
+_arm  = R ambient occlusion, G roughness, B metal (unused), _disp = height (used for blending).
