@@ -133,6 +133,7 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_qualifications = "warn"
 
 [features]
+ocak_physics = ["dep:avian3d", "std"]
 default = ["2d", "3d", "ui", "audio"]
 
 # PROFILE: The default 2D Bevy experience. This includes the core Bevy framework, 2D functionality, scenes and picking.
@@ -168,7 +169,7 @@ ocak = [
   "hdr",
 ]
 
-# COLLECTION: Ocak strategy profile. Native 3D, raytraced light, HUD, picking, audio, PNG/WebP, and 3D gizmos for grand strategy games like Sèvres.
+# COLLECTION: Ocak strategy profile. Native 3D, raytraced light, HUD, picking, audio, PNG/WebP, and 3D gizmos for grand strategy games like SÃ¨vres.
 ocak_strategy = [
   "ocak",
   "png",
@@ -793,6 +794,7 @@ hotpatching = ["bevy_internal/hotpatching"]
 debug = ["bevy_internal/debug"]
 
 [dependencies]
+avian3d = { version = "=0.8.0", optional = true, default-features = false, features = ["3d", "parry-f32", "collider-from-mesh", "xpbd_joints", "enhanced-determinism"] }
 bevy_internal = { path = "crates/bevy_internal", version = "0.20.1", default-features = false }
 tracing = { version = "0.1", default-features = false, optional = true }
 
@@ -5851,3 +5853,14 @@ bevy_pbr = { path = "crates/bevy_pbr" }
 bevy_core_pipeline = { path = "crates/bevy_core_pipeline" }
 bevy_sprite_render = { path = "crates/bevy_sprite_render" }
 bevy_ui_render = { path = "crates/bevy_ui_render" }
+
+[patch.crates-io]
+bevy_internal = { path = "crates/bevy_internal" }
+bevy_math = { path = "crates/bevy_math" }
+bevy_curve = { path = "crates/bevy_curve" }
+bevy_shape = { path = "crates/bevy_shape" }
+bevy_reflect = { path = "crates/bevy_reflect" }
+bevy_app = { path = "crates/bevy_app" }
+bevy_ecs = { path = "crates/bevy_ecs" }
+bevy_transform = { path = "crates/bevy_transform" }
+bevy_time = { path = "crates/bevy_time" }
