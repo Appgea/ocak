@@ -29,22 +29,23 @@ The baseline disables ReSTIR, caps confidence at 8, traces up to 3 bounces and r
 
 ## Window
 
-Reference capture: reference-spp-1048576. Successive-reference RGB RMSE: 0.00555.
+Reference capture: reference-spp-2097152. Successive-reference RGB RMSE: 0.00428.
 
-Measured Pareto front (RMSE and GPU frame time): restir, cap4, bounce2, restir-taa. The right-hand image shows cap4, the lowest RMSE within the measured baseline frame time.
+Measured Pareto front (RMSE and GPU frame time): restir, cap4, restir-taa, bounce2-taa. The right-hand image shows cap4, the lowest RMSE within the measured baseline frame time.
 
 ![Reference, baseline and selected result for window](shots/ocak-solari/window.png)
 
 | Preset | Runs | RMSE | SSIM | Shade ms | Presample ms | Cache ms | Lighting ms | Frame ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| default | 2 | 0.2259 | 0.1088 | 0.3098 | 0.1423 | 0.5878 | 1.0399 | 2.3096 |
-| restir | 2 | 0.1350 | 0.2246 | 0.7670 | 0.1418 | 0.5883 | 1.4971 | 2.7889 |
-| cap4 | 2 | 0.1412 | 0.1940 | 0.6072 | 0.1147 | 0.4716 | 1.1935 | 2.2595 |
-| bounce2 | 2 | 0.2214 | 0.1124 | 0.2263 | 0.1275 | 0.5100 | 0.8637 | 2.0188 |
-| cache16 | 2 | 0.2260 | 0.1087 | 0.3113 | 0.1444 | 0.5960 | 1.0516 | 2.3951 |
-| taa | 2 | 0.1594 | 0.6005 | 0.3144 | 0.1469 | 0.7363 | 1.1976 | 2.5180 |
-| restir-taa | 2 | 0.0819 | 0.8401 | 0.7854 | 0.1490 | 0.5862 | 1.5206 | 2.8636 |
-| cache16-taa | 2 | 0.1582 | 0.6011 | 0.3103 | 0.1418 | 0.5903 | 1.0424 | 2.3818 |
+| default | 2 | 0.2260 | 0.1090 | 0.3098 | 0.1423 | 0.5878 | 1.0399 | 2.3096 |
+| restir | 2 | 0.1350 | 0.2244 | 0.7670 | 0.1418 | 0.5883 | 1.4971 | 2.7889 |
+| cap4 | 2 | 0.1412 | 0.1937 | 0.6072 | 0.1147 | 0.4716 | 1.1935 | 2.2595 |
+| bounce2 | 2 | 0.2214 | 0.1127 | 0.2263 | 0.1275 | 0.5100 | 0.8637 | 2.0188 |
+| cache16 | 2 | 0.2260 | 0.1089 | 0.3113 | 0.1444 | 0.5960 | 1.0516 | 2.3951 |
+| taa | 2 | 0.1595 | 0.6051 | 0.3144 | 0.1469 | 0.7363 | 1.1976 | 2.5180 |
+| restir-taa | 2 | 0.0819 | 0.8478 | 0.7854 | 0.1490 | 0.5862 | 1.5206 | 2.8636 |
+| bounce2-taa | 2 | 0.1583 | 0.6113 | 0.1075 | 0.0584 | 0.2529 | 0.4188 | 1.0977 |
+| cache16-taa | 2 | 0.1582 | 0.6058 | 0.3103 | 0.1418 | 0.5903 | 1.0424 | 2.3818 |
 
 ## Panels
 
@@ -63,6 +64,7 @@ Measured Pareto front (RMSE and GPU frame time): taa, restir-taa. The right-hand
 | cache16 | 2 | 0.1370 | 0.1310 | 0.0681 | 0.0241 | 0.1050 | 0.1971 | 1.2221 |
 | taa | 2 | 0.0467 | 0.7979 | 0.0451 | 0.0169 | 0.0732 | 0.1352 | 0.4675 |
 | restir-taa | 2 | 0.0292 | 0.9354 | 0.1213 | 0.0174 | 0.0722 | 0.2109 | 0.5509 |
+| bounce2-taa | 1 | 0.0467 | 0.8001 | 0.1239 | 0.0522 | 0.2437 | 0.4198 | 1.0916 |
 | cache16-taa | 2 | 0.0466 | 0.7979 | 0.0425 | 0.0154 | 0.0655 | 0.1234 | 1.0235 |
 
 ## Metal
