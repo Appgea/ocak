@@ -40,6 +40,8 @@ The yard looks over the fence at the house. The shift view translates both eye a
 
 The RTX 4080 rendered all three Vulkan views at 1920 × 1080. The native cascade regression passed in isolation. Each table cell below contains two independent run medians from a serial A B B A comparison. Each median covers 180 measured frames. Other swarm jobs used the GPU during these trials.
 
+A final Cargo build from the committed engine source reproduced all three daylight PNGs byte for byte. It measured 0.694 GPU ms in a single run and reproduced the wall motion error of 1.017. The repeated comparisons below show the timing spread.
+
 [Download all 36 native timing and memory readings](shots/ocak-shadows/native-timings.csv).
 
 | Comparison | A: GPU frame ms | B: GPU frame ms | A → B: wgpu allocation MiB |
