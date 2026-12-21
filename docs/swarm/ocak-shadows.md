@@ -51,7 +51,7 @@ python ocak/shadow_pages.py --dense-reference --shoot target/dense-A2
 
 At 1920 × 1080 the dense reference redrew five 2k maps in 0.137 GPU ms. The virtual map redrew zero pages in a stationary yard. In the initial version, warm page marking took 1.25–1.35 GPU ms, its raster pass 0.001 ms and its resolve 0.040 ms. The dense resolve took 0.019 ms. These are medians over 12 warm frames in each of the two runs. OpenGL timer queries cover each pass independently. They exclude the CPU page allocator and its synchronous readback.
 
-| Change | Needed pages | Pages redrawn | Raster GPU ms across both runs |
+| Change | Needed pages | Pages redrawn | Initial per-page raster GPU ms |
 | --- | ---: | ---: | ---: |
 | Enter the yard | 468 | 468 | 2.00–2.74 |
 | Translate camera 2.5 cm | 470 | 2 | 0.002 |
@@ -62,6 +62,8 @@ Windows reported 145.57 MiB of dedicated process video memory for the dense refe
 
 With the sun, camera and caster fixed, the prototype now reuses the visible page set. In a separate A B B A run, repeatedly marking those pages took 2.217 and 2.138 ms per warm frame. Reuse took 0.416 and 0.384 ms. Each cached image still matched a forced full redraw. Moving the camera or figure triggers fresh marking.
 
+Dirty tiles now clear in one instanced draw and render in a second draw. Four clip planes contain each instance within its physical tile. In a separate A B B A run, cold yard raster time fell from 1.98–2.98 to 0.305 GPU ms. For the 972-page valley change it fell from 4.48–6.33 to 0.593–0.604 GPU ms. A two-page camera update took 0.004 GPU ms in both versions. These are raster times only. Marking visible pages during a continuous 2.5 cm camera walk still took 0.88–1.03 GPU ms in two trials. At most 15 of 2,073,600 pixels changed between the old and batched rasterizers in any of the four views. Cached frames still matched forced full redraws exactly.
+
 ![Yard under the virtual shadow map](shots/ocak-shadows/vsm-yard.png)
 
 The following pairs use the same camera, geometry, material, four-tap filter and clip coverage. The left image uses full 2k maps. The right uses 16k virtual maps. These pairs isolate the prototype's resolution advantage. The native Ocak benchmark uses view-fitted cascades and different shading.
@@ -71,4 +73,4 @@ The following pairs use the same camera, geometry, material, four-tap filter and
 ![Character feet](shots/ocak-shadows/vsm-feet.png)
 ![Distant building shadows](shots/ocak-shadows/vsm-distant.png)
 
-The prototype currently targets this fixture and one fixed sun. It submits the scene once per dirty page and reads page requests back to the CPU when the camera or figure moves. It has no production PBR integration, rotating-sun invalidation, streaming or animated foliage. The next step is GPU-side page allocation and indirect caster draws before considering a game default.
+The prototype currently targets this fixture and one fixed sun. It instances the scene once per dirty page and reads page requests back to the CPU when the camera or figure moves. It has no production PBR integration, rotating-sun invalidation, streaming or animated foliage. The next step is GPU-side page allocation and per-page caster culling before considering a game default.

@@ -114,6 +114,30 @@ void main(){
     gl_Position=vec4((p.xy-tile_center)*2.0/tile_span,p.z/3000.0,1.0);
 }
 """
+BATCH_VERTEX = HEADER + VERTEX_INPUT + """
+uniform mat3 light;
+in vec4 tile; // xy = lower virtual origin, z = inverse tile span, w = physical slot
+uniform float pool;
+void main(){
+    vec3 p=light*vertex_world();
+    vec2 local=(p.xy-tile.xy)*tile.z;
+    vec2 physical=vec2(mod(tile.w,pool),floor(tile.w/pool));
+    gl_ClipDistance[0]=local.x;
+    gl_ClipDistance[1]=local.y;
+    gl_ClipDistance[2]=1.0-local.x;
+    gl_ClipDistance[3]=1.0-local.y;
+    gl_Position=vec4((physical+local)*2.0/pool-1.0,p.z/3000.0,1.0);
+}
+"""
+CLEAR_VERTEX = HEADER + """
+in vec4 tile;
+uniform float pool;
+void main(){
+    vec2 physical=vec2(mod(tile.w,pool),floor(tile.w/pool));
+    vec2 corner=vec2(gl_VertexID%2,gl_VertexID/2);
+    gl_Position=vec4((physical+corner)*2.0/pool-1.0,1.0,1.0);
+}
+"""
 MARK = HEADER + COMMON + """
 layout(local_size_x=8,local_size_y=8) in;
 layout(std430,binding=0) buffer Marked {uint requested[];};
@@ -313,6 +337,8 @@ class Probe:
             self.pages,
             [(buffer, "3f 12x 2f 12x f f", "position", "uv", "mask", "moving")],
         )
+        if not dense:
+            self.prepare_page_instances(buffer)
         self.quad = ctx.vertex_array(self.shade, [])
         self.depth = ctx.depth_texture((WIDTH, HEIGHT))
         self.depth.compare_func = ""
@@ -329,6 +355,30 @@ class Probe:
         self.table.bind_to_storage_buffer(1)
         self.reset()
         self.last_actor = 0.0
+
+    def prepare_page_instances(self, buffer):
+        ctx = self.ctx
+        self.batched = ctx.program(
+            vertex_shader=BATCH_VERTEX,
+            fragment_shader=HEADER + ALPHA + "void main(){cutout();}",
+        )
+        self.tilebuffer = ctx.buffer(reserve=POOL**2 * 16)
+        self.batched_vao = ctx.vertex_array(
+            self.batched,
+            [
+                (buffer, "3f 12x 2f 12x f f", "position", "uv", "mask", "moving"),
+                (self.tilebuffer, "4f /i", "tile"),
+            ],
+        )
+        self.clear = ctx.program(
+            vertex_shader=CLEAR_VERTEX, fragment_shader=HEADER + "void main(){}"
+        )
+        self.clear_vao = ctx.vertex_array(
+            self.clear, [(self.tilebuffer, "4f /i", "tile")]
+        )
+        for program in (self.batched, self.clear):
+            program["pool"] = float(POOL)
+        matrix(self.batched, "light", LIGHT)
 
     def reset(self):
         self.last_inputs = None
@@ -436,22 +486,34 @@ class Probe:
                 : len(missing) - len(self.free)
             ]:
                 self.free.append(self.slots.pop(key))
+        dirty = sorted(requested) if redraw else missing
+        for key in missing:
+            self.slots[key] = self.free.pop()
+        if dirty:
+            keys = np.array(dirty)
+            span = BASE_SPAN * 2.0 ** (keys // GRID**2) / GRID
+            x = (keys % GRID - GRID / 2) * span
+            y = (keys // GRID % GRID - GRID / 2) * span
+            tile_data = np.column_stack(
+                [x, y, 1 / span, [self.slots[k] for k in dirty]]
+            )
+            self.tilebuffer.write(tile_data.astype("f4").tobytes())
         self.atlas_target.use()
+        ctx.viewport = (0, 0, POOL * PAGE, POOL * PAGE)
         with ctx.query(time=True) as raster:
-            for key in (sorted(requested) if redraw else missing):
-                if key not in self.slots:
-                    self.slots[key] = self.free.pop()
-                slot = self.slots[key]
-                level, tile = divmod(key, GRID**2)
-                span = BASE_SPAN * 2**level
-                self.pages["tile_span"] = span / GRID
-                self.pages["tile_center"] = tuple(
-                    ((np.array([tile % GRID, tile // GRID]) + 0.5) / GRID - 0.5) * span
+            if dirty:
+                ctx.depth_func = "1"
+                self.clear_vao.render(
+                    mode=gl.TRIANGLE_STRIP, vertices=4, instances=len(dirty)
                 )
-                rect = (slot % POOL * PAGE, slot // POOL * PAGE, PAGE, PAGE)
-                ctx.viewport = rect
-                self.atlas_target.clear(depth=1.0, viewport=rect)
-                self.page_vao.render()
+                ctx.depth_func = "<"
+                # GL_CLIP_DISTANCE0 through 3 isolate each tile in the atlas.
+                for plane in range(4):
+                    ctx.enable_direct(0x3000 + plane)
+                self.batched["actor_x"] = self.last_actor
+                self.batched_vao.render(instances=len(dirty))
+                for plane in range(4):
+                    ctx.disable_direct(0x3000 + plane)
         slots = np.full(LEVELS * GRID**2, -1, dtype="i4")
         for key, slot in self.slots.items():
             slots[key] = slot
