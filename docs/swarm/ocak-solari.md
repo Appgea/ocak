@@ -121,7 +121,7 @@ The observed Pareto front includes bounce2, bounce2-taa, cache16-taa, filter2, c
 
 ## Repeatability
 
-Fresh holdout captures ran in baseline, candidate, candidate, baseline order. Each cell averages the two runs for the named preset. The sweep and holdout use independent GPU timings.
+Fresh holdout captures ran in baseline, candidate, candidate, baseline order. Each cell averages the two runs for the named preset. The sweep and holdout use independent GPU timings. A machine interruption split the last metal holdout between the two candidate captures. The final candidate and baseline ran after recovery, so interpret that timing pair with extra caution.
 
 | Scene | Candidate | Baseline RMSE | Candidate RMSE | Baseline frame ms | Candidate frame ms |
 |---|---|---:|---:|---:|---:|
