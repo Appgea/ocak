@@ -7,6 +7,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["bevy", "ocak", "gamedev"]
 publish = false
 
+[features]
+ocak_physics = ["bevy/ocak_physics"]
+
 [dependencies]
 # The engine itself. A game picks its own render features; the kit only needs these.
 bevy = { path = "../..", version = "0.20.1", default-features = false, features = [

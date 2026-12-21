@@ -462,13 +462,19 @@ pub struct Facing {
     pub yaw: f32,
 }
 
+#[cfg(feature = "ocak_physics")]
+mod physics_contact;
+
 /// Plugin-side system: read actions, move every character, write transforms.
 pub fn drive_characters(
     time: Res<Time>,
     world: Res<CollisionWorld>,
     actions: Res<ActionState>,
+    #[cfg(feature = "ocak_physics")] spatial: bevy::ocak_physics::SpatialQuery,
+    #[cfg(feature = "ocak_physics")] mut bodies: Query<(&bevy::ocak_physics::RigidBody, &mut bevy::ocak_physics::LinearVelocity)>,
     mut cameras: Query<&crate::camera::OrbitCamera>,
     mut query: Query<(
+        Entity,
         &ControllerConfig,
         &mut CharacterState,
         &mut CharacterInput,
@@ -477,12 +483,18 @@ pub fn drive_characters(
     ), With<PlayerControlled>>,
 ) {
     let yaw = cameras.iter_mut().next().map(|c| c.yaw).unwrap_or(0.0);
-    for (cfg, mut state, mut input, mut facing, mut transform) in &mut query {
+    for (_entity, cfg, mut state, mut input, mut facing, mut transform) in &mut query {
         input.wish = camera_relative(actions.move_axis(), yaw);
         input.sprint = actions.pressed(Action::Sprint);
         input.jump_pressed = actions.just_pressed(Action::Jump);
         input.jump_held = actions.pressed(Action::Jump);
+        #[cfg(feature = "ocak_physics")]
+        let previous = state.clone();
         step_character(&mut state, &input, cfg, &world, time.delta_secs());
+        #[cfg(feature = "ocak_physics")]
+        {
+            physics_contact::resolve(_entity, cfg, &previous, &mut state, time.delta_secs().min(0.1), &spatial, &mut bodies);
+        }
         facing.yaw = turn_towards(facing.yaw, input.wish, 14.0, time.delta_secs());
         transform.translation = state.feet;
         transform.rotation = Quat::from_rotation_y(facing.yaw);

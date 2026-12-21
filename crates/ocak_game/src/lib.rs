@@ -149,6 +149,10 @@ impl OcakGamePlugin {
 
 impl Plugin for OcakGamePlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(feature = "ocak_physics")]
+        if !app.is_plugin_added::<bevy::ocak_physics::OcakPhysicsPlugin>() {
+            app.add_plugins(bevy::ocak_physics::OcakPhysicsPlugin);
+        }
         let data_dir = match &self.config.data_dir {
             Some(path) => DataDir(path.clone()),
             None => DataDir::for_game(&self.config.folder),
