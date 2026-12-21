@@ -612,7 +612,7 @@ pub struct GpuAtmosphere {
     pub ground_albedo: Vec3,
     pub inner_radius: f32,
     pub outer_radius: f32,
-    pub cloud_shadow: u32,
+    pub cloud_shadow_heights: bevy_math::Vec2,
     pub world_to_atmosphere: Mat4,
 }
 
@@ -625,7 +625,14 @@ pub fn prepare_atmosphere_uniforms(
             ground_albedo: atmosphere.ground_albedo,
             inner_radius: atmosphere.inner_radius,
             outer_radius: atmosphere.outer_radius,
-            cloud_shadow: u32::from(settings.cloud_layer.z > 0.0 && settings.cloud_layer.w > 0.0),
+            cloud_shadow_heights: if settings.cloud_layer.z > 0.0 && settings.cloud_layer.w > 0.0 {
+                bevy_math::Vec2::new(
+                    settings.cloud_layer.x,
+                    settings.cloud_layer.x + settings.cloud_layer.y,
+                )
+            } else {
+                bevy_math::Vec2::ZERO
+            },
             world_to_atmosphere: atmosphere.world_to_atmosphere,
         });
     }

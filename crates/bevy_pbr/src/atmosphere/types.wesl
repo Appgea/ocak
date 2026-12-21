@@ -6,7 +6,7 @@ struct Atmosphere {
     /// Radius at which we consider the atmosphere to 'end' for out calculations (from center of planet)
     /// Units: m
     outer_radius: f32,
-    cloud_shadow: u32,
+    cloud_shadow_heights: vec2<f32>,
     /// Transform from world space to atmosphere space, inverse of the atmosphere entity's transform
     world_to_atmosphere: mat4x4<f32>,
 }
