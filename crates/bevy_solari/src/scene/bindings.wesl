@@ -48,7 +48,9 @@ struct Material {
     perceptual_roughness: f32,
     emissive: vec3<f32>,
     metallic: f32,
-    _padding: vec3<f32>,
+    alpha_cutoff: f32,
+    base_alpha: f32,
+    transmission: f32,
     reflectance: f32,
 }
 
@@ -103,19 +105,84 @@ const RAY_T_MAX = 100000.0f;
 
 const RAY_NO_CULL = 0xFFu;
 
-fn trace_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
-    let ray = RayDesc(ray_flag | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
+fn candidate_filter(hit: RayIntersection, direction: vec3<f32>) -> vec3<f32> {
+    let material = materials[material_ids[hit.instance_custom_data]];
+    let vertices = load_vertices(geometry_ids[hit.instance_custom_data], hit.primitive_index);
+    var rgba = vec4(material.base_color, material.base_alpha);
+    if material.base_color_texture_id != TEXTURE_MAP_NONE {
+        let weights = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
+        let uv = mat3x2(vertices[0].uv, vertices[1].uv, vertices[2].uv) * weights;
+        let id = material.base_color_texture_id;
+        rgba *= textureSampleLevel(textures[id], samplers[id], uv, 0.0);
+    }
+    if rgba.a < material.alpha_cutoff { return vec3(-1.0); }
+    if material.transmission <= 0.0 { return vec3(0.0); }
+    let e1 = (hit.object_to_world * vec4(vertices[1].position - vertices[0].position, 0.0)).xyz;
+    let e2 = (hit.object_to_world * vec4(vertices[2].position - vertices[0].position, 0.0)).xyz;
+    let cosine = saturate(abs(dot(normalize(cross(e1, e2)), direction)));
+    let f0 = 0.16 * material.reflectance * material.reflectance;
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - cosine, 5.0);
+    return saturate(rgba.rgb) * material.transmission * (1.0 - fresnel);
+}
+
+@if(!MATERIAL_CANDIDATES)
+fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
     var rq: ray_query;
-    rayQueryInitialize(&rq, tlas, ray);
+    rayQueryInitialize(&rq, tlas, RayDesc(flags | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_min, ray_max, origin, direction));
     rayQueryProceed(&rq);
     return rayQueryGetCommittedIntersection(&rq);
 }
 
-fn trace_ray_previous_frame(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> RayIntersection {
-    let ray = RayDesc(ray_flag | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_t_min, ray_t_max, ray_origin, ray_direction);
+@if(!MATERIAL_CANDIDATES)
+fn trace_ray_previous_frame(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
     var rq: ray_query;
-    rayQueryInitialize(&rq, previous_frame_tlas, ray);
+    rayQueryInitialize(&rq, previous_frame_tlas, RayDesc(flags | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_min, ray_max, origin, direction));
     rayQueryProceed(&rq);
+    return rayQueryGetCommittedIntersection(&rq);
+}
+
+@if(MATERIAL_CANDIDATES)
+fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
+    var start = ray_min;
+    let shadow = (flags & RAY_FLAG_TERMINATE_ON_FIRST_HIT) != 0u;
+    loop {
+        var glass_t = -1.0;
+        var glass_filter = vec3(1.0);
+        var rq: ray_query;
+        rayQueryInitialize(&rq, tlas, RayDesc(flags | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, start, ray_max, origin, direction));
+        while rayQueryProceed(&rq) {
+            let hit = rayQueryGetCandidateIntersection(&rq);
+            let tint = candidate_filter(hit, direction);
+            if tint.x < 0.0 { continue; }
+            if any(tint > vec3(0.0)) {
+                if shadow {
+                    *attenuation *= tint;
+                    continue;
+                }
+                glass_t = hit.t;
+                glass_filter = tint;
+            }
+            rayQueryConfirmIntersection(&rq);
+        }
+        let hit = rayQueryGetCommittedIntersection(&rq);
+        if hit.kind == RAY_QUERY_INTERSECTION_NONE || hit.t != glass_t { return hit; }
+        *attenuation *= glass_filter;
+        if hit.t >= ray_max { break; }
+        start = bitcast<f32>(bitcast<u32>(hit.t) + 1u);
+    }
+    var miss: RayIntersection;
+    return miss;
+}
+
+@if(MATERIAL_CANDIDATES)
+fn trace_ray_previous_frame(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, previous_frame_tlas, RayDesc(flags | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_min, ray_max, origin, direction));
+    if rayQueryProceed(&rq) {
+        // Material and mesh bindings belong to this frame. Previous instance slots may have been reused.
+        rayQueryTerminate(&rq);
+        return trace_ray(origin, direction, ray_min, ray_max, flags, attenuation);
+    }
     return rayQueryGetCommittedIntersection(&rq);
 }
 

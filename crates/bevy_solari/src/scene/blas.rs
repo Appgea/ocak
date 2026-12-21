@@ -1,3 +1,4 @@
+use super::RaytracingSceneBindings;
 use alloc::collections::VecDeque;
 use bevy_asset::AssetId;
 use bevy_ecs::{
@@ -28,8 +29,8 @@ const TLAS_BUILDS_BEFORE_DELETION_ALLOWED: usize = 2;
 
 #[derive(Resource, Default)]
 pub struct BlasManager {
-    blas: HashMap<AssetId<Mesh>, Blas>,
-    compaction_queue: VecDeque<(AssetId<Mesh>, u32, bool)>,
+    blas: HashMap<(AssetId<Mesh>, bool), Blas>,
+    compaction_queue: VecDeque<((AssetId<Mesh>, bool), u32, bool)>,
     changed: Vec<AssetId<Mesh>>,
     /// BLAS that are pending deletion, one batch per TLAS build. The back batch collects
     /// retirements since the last build, and every batch ahead of it has one more build to wait
@@ -38,12 +39,12 @@ pub struct BlasManager {
 }
 
 impl BlasManager {
-    pub fn get(&self, mesh: &AssetId<Mesh>) -> Option<&Blas> {
-        self.blas.get(mesh)
+    pub fn get(&self, mesh: &AssetId<Mesh>, candidate: bool) -> Option<&Blas> {
+        self.blas.get(&(*mesh, candidate))
     }
 
-    pub fn device_address(&self, mesh: &AssetId<Mesh>) -> Option<u64> {
-        self.blas.get(mesh)?.handle()
+    pub fn device_address(&self, mesh: &AssetId<Mesh>, candidate: bool) -> Option<u64> {
+        self.blas.get(&(*mesh, candidate))?.handle()
     }
 
     pub fn changed_meshes(&self) -> &[AssetId<Mesh>] {
@@ -56,19 +57,22 @@ impl BlasManager {
         }
     }
 
-    fn insert(&mut self, mesh: AssetId<Mesh>, blas: Blas) {
+    fn insert(&mut self, mesh: (AssetId<Mesh>, bool), blas: Blas) {
         if let Some(old) = self.blas.insert(mesh, blas) {
             self.retire(old);
         }
 
-        self.changed.push(mesh);
+        self.changed.push(mesh.0);
     }
 
     fn remove(&mut self, mesh: AssetId<Mesh>) {
         self.changed.push(mesh);
 
-        if let Some(removed) = self.blas.remove(&mesh) {
-            self.retire(removed);
+        self.compaction_queue.retain(|(key, _, _)| key.0 != mesh);
+        for candidate in [false, true] {
+            if let Some(removed) = self.blas.remove(&(mesh, candidate)) {
+                self.retire(removed);
+            }
         }
     }
 
@@ -82,6 +86,7 @@ impl BlasManager {
 
 pub fn prepare_raytracing_blas(
     mut blas_manager: ResMut<BlasManager>,
+    mut bindings: ResMut<RaytracingSceneBindings>,
     extracted_meshes: Res<ExtractedAssets<RenderMesh>>,
     mesh_allocator: Res<MeshAllocator>,
     render_device: Res<RenderDevice>,
@@ -99,28 +104,43 @@ pub fn prepare_raytracing_blas(
         blas_manager.remove(*asset_id);
     }
 
-    if extracted_meshes.extracted.is_empty() {
-        return;
-    }
-
-    // Create new BLAS for added or changed meshes
-    let blas_resources = extracted_meshes
+    let mut builds: Vec<_> = extracted_meshes
         .extracted
         .iter()
         .filter(|(_, mesh)| is_mesh_raytracing_compatible(mesh))
-        .map(|(asset_id, _)| {
+        .map(|(id, _)| (*id, false))
+        .collect();
+    builds.extend(
+        core::mem::take(&mut bindings.instances.requested_candidate_meshes)
+            .into_iter()
+            .filter(|id| {
+                blas_manager.get(id, false).is_some() && blas_manager.get(id, true).is_none()
+            })
+            .map(|id| (id, true)),
+    );
+    if builds.is_empty() {
+        return;
+    }
+    let blas_resources = builds
+        .iter()
+        .map(|key @ (asset_id, candidate)| {
             let vertex_slice = mesh_allocator.mesh_vertex_slice(asset_id).unwrap();
             let index_slice = mesh_allocator.mesh_index_slice(asset_id).unwrap();
 
-            let (blas, blas_size) =
-                allocate_blas(&vertex_slice, &index_slice, asset_id, &render_device);
+            let (blas, blas_size) = allocate_blas(
+                &vertex_slice,
+                &index_slice,
+                asset_id,
+                *candidate,
+                &render_device,
+            );
 
-            blas_manager.insert(*asset_id, blas);
+            blas_manager.insert(*key, blas);
             blas_manager
                 .compaction_queue
-                .push_back((*asset_id, blas_size.vertex_count, false));
+                .push_back((*key, blas_size.vertex_count, false));
 
-            (*asset_id, vertex_slice, index_slice, blas_size)
+            (*key, vertex_slice, index_slice, blas_size)
         })
         .collect::<Vec<_>>();
 
@@ -175,7 +195,7 @@ pub fn compact_raytracing_blas(
         let (mesh, vertex_count, compaction_started) =
             blas_manager.compaction_queue.pop_front().unwrap();
 
-        let Some(blas) = blas_manager.get(&mesh) else {
+        let Some(blas) = blas_manager.blas.get(&mesh) else {
             continue;
         };
 
@@ -219,6 +239,7 @@ fn allocate_blas(
     vertex_slice: &MeshBufferSlice,
     index_slice: &MeshBufferSlice,
     asset_id: &AssetId<Mesh>,
+    candidate: bool,
     render_device: &RenderDevice,
 ) -> (Blas, BlasTriangleGeometrySizeDescriptor) {
     let blas_size = BlasTriangleGeometrySizeDescriptor {
@@ -226,7 +247,11 @@ fn allocate_blas(
         vertex_count: vertex_slice.range.len() as u32,
         index_format: Some(IndexFormat::Uint32),
         index_count: Some(index_slice.range.len() as u32),
-        flags: AccelerationStructureGeometryFlags::OPAQUE,
+        flags: if candidate {
+            AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION
+        } else {
+            AccelerationStructureGeometryFlags::OPAQUE
+        },
     };
 
     // TODO: If we ever introduce BLAS refits, we need to be aware of the TLAS double-buffer

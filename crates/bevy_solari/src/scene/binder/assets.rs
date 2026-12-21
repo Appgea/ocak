@@ -38,7 +38,9 @@ pub struct GpuMaterial {
     perceptual_roughness: f32,
     emissive: Vec3,
     metallic: f32,
-    _padding: Vec3,
+    alpha_cutoff: f32,
+    base_alpha: f32,
+    transmission: f32,
     reflectance: f32,
 }
 
@@ -50,6 +52,7 @@ pub struct AssetState {
     pub materials: AtomicSparseBufferVec<GpuMaterial>,
     pub material_slots: SlotAllocator<AssetId<StandardMaterial>>,
     material_textures: HashMap<AssetId<StandardMaterial>, MaterialTextures>,
+    pub candidate_materials: HashSet<AssetId<StandardMaterial>>,
     pub emissive_materials: HashSet<AssetId<StandardMaterial>>,
     /// Materials to retry because at least one required texture is not on the GPU yet.
     unresolved_materials: HashSet<AssetId<StandardMaterial>>,
@@ -64,6 +67,7 @@ impl AssetState {
             materials: AtomicSparseBufferVec::new(BufferUsages::STORAGE, "solari_materials".into()),
             material_slots: SlotAllocator::new(),
             material_textures: HashMap::default(),
+            candidate_materials: HashSet::default(),
             emissive_materials: HashSet::default(),
             unresolved_materials: HashSet::default(),
             pending_texture_updates: HashSet::default(),
@@ -191,6 +195,20 @@ impl AssetState {
         let slot = self.material_slots.get_or_allocate(material_id);
         let emissive = material.emissive.to_vec3();
         let is_emissive = emissive != Vec3::ZERO;
+        let cutoff = match material.alpha_mode {
+            bevy_material::AlphaMode::Mask(value) => value,
+            _ => -1.0,
+        };
+        let transmission = if material.thickness == 0.0 {
+            material.specular_transmission
+        } else {
+            0.0
+        };
+        let candidate_changed = if cutoff >= 0.0 || transmission > 0.0 {
+            self.candidate_materials.insert(material_id)
+        } else {
+            self.candidate_materials.remove(&material_id)
+        };
         self.materials.grow_and_set(
             slot,
             GpuMaterial {
@@ -203,7 +221,9 @@ impl AssetState {
                 emissive,
                 metallic: material.metallic.clamp(0.0, 1.0),
                 reflectance: material.reflectance,
-                _padding: Vec3::ZERO,
+                alpha_cutoff: cutoff,
+                base_alpha: LinearRgba::from(material.base_color).alpha,
+                transmission,
             },
         );
 
@@ -212,7 +232,7 @@ impl AssetState {
         } else {
             self.emissive_materials.remove(&material_id)
         };
-        if !was_resolved || was_emissive != is_emissive {
+        if candidate_changed || !was_resolved || was_emissive != is_emissive {
             instances.invalidate_material(material_id);
         }
     }
@@ -250,6 +270,7 @@ impl AssetState {
 
         self.release_material_textures(material_id);
         self.material_textures.remove(&material_id);
+        self.candidate_materials.remove(&material_id);
         self.emissive_materials.remove(&material_id);
         instances.invalidate_material(material_id);
     }

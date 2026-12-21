@@ -12,6 +12,8 @@ pub use types::RaytracingMesh3d;
 use crate::SolariPlugins;
 use bevy_app::{App, Plugin};
 use bevy_ecs::schedule::IntoScheduleConfigs;
+use bevy_platform::collections::HashMap;
+use bevy_render::render_resource::{CachedComputePipelineId, ComputePipeline, PipelineCache};
 use bevy_render::{
     extract_component::ExtractComponentPlugin,
     mesh::{
@@ -33,6 +35,30 @@ use extract::{
     extract_raytracing_scene_transforms, ExtractedEnvironmentMapLight, StandardMaterialAssets,
 };
 use tracing::warn;
+
+/// Compile the material-aware variant only when a scene uses it.
+#[derive(Default)]
+pub(crate) struct RayQueryPipelines(HashMap<CachedComputePipelineId, CachedComputePipelineId>);
+
+impl RayQueryPipelines {
+    pub(crate) fn get<'a>(
+        &mut self,
+        cache: &'a PipelineCache,
+        opaque: CachedComputePipelineId,
+        candidates: bool,
+    ) -> Option<&'a ComputePipeline> {
+        let pipeline = cache.get_compute_pipeline(opaque)?;
+        if !candidates {
+            return Some(pipeline);
+        }
+        let filtered = self.0.entry(opaque).or_insert_with(|| {
+            let mut descriptor = cache.get_compute_pipeline_descriptor(opaque).clone();
+            descriptor.shader_defs.push("MATERIAL_CANDIDATES".into());
+            cache.queue_compute_pipeline(descriptor)
+        });
+        cache.get_compute_pipeline(*filtered)
+    }
+}
 
 /// Creates acceleration structures and binding arrays of resources for raytracing.
 pub struct RaytracingScenePlugin;

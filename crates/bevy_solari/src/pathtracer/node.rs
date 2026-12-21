@@ -1,5 +1,5 @@
 use super::{prepare::PathtracerAccumulationTexture, Pathtracer};
-use crate::scene::RaytracingSceneBindings;
+use crate::scene::{RayQueryPipelines, RaytracingSceneBindings};
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
 use bevy_render::{
@@ -71,6 +71,7 @@ pub fn pathtracer(
     view_uniforms: Res<ViewUniforms>,
     render_device: Res<RenderDevice>,
     batch: Option<Res<super::PathtracerSamplesPerFrame>>,
+    mut query_pipelines: Local<RayQueryPipelines>,
     mut ctx: RenderContext,
 ) {
     let (pathtracer_settings, accumulation_texture, camera, view_target, view_uniform_offset) =
@@ -81,7 +82,11 @@ pub fn pathtracer(
     };
 
     let (Some(pipeline), Some(scene_bind_group), Some(viewport), Some(view_uniforms_binding)) = (
-        pipeline_cache.get_compute_pipeline(pathtracer_pipelines.pipeline),
+        query_pipelines.get(
+            &pipeline_cache,
+            pathtracer_pipelines.pipeline,
+            scene_bindings.has_material_candidates(),
+        ),
         &scene_bindings.bind_group,
         camera.physical_viewport_size,
         view_uniforms.uniforms.binding(),

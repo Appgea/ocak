@@ -97,9 +97,11 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         generate_nee_candidate(&path, F_ab, p_nee, di_samples, workgroup_id, bounce, rng);
 
         // Sample the BRDF and trace the next ray
-        let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
+        var next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
-        let ray = trace_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE);
+        var tint = vec3(1.0);
+        let ray = trace_ray(path.ray_origin, next_bounce.wi, RAY_T_MIN, RAY_T_MAX, RAY_FLAG_NONE, &tint);
+        next_bounce.throughput *= tint;
 
         if ray.kind == RAY_QUERY_INTERSECTION_NONE {
             @if(DLSS_RR_GUIDE_BUFFERS)
@@ -109,7 +111,11 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
             let environment_map_light_radiance = sample_environment_map_light(next_bounce.wi);
             @if(RESTIR) {
-                generate_environment_map_light_candidate(&path, next_bounce, environment_map_light_radiance, primary_F_ab, bounce, rng);
+                if bounce == 0u && any(tint != vec3(1.0)) {
+                    path.radiance += next_bounce.throughput * environment_map_light_radiance;
+                } else {
+                    generate_environment_map_light_candidate(&path, next_bounce, environment_map_light_radiance, primary_F_ab, bounce, rng);
+                }
             } @else {
                 path.radiance += path.throughput_past_first_hit * next_bounce.throughput * environment_map_light_radiance;
             }
@@ -147,7 +153,7 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
                 path.x1_brdf = evaluate_brdf(wo, next_bounce.wi, world_normal, material, primary_F_ab);
 
-                path.x2_reusable = reconnection_reusable(ray.t, p_brdf, next_bounce.wi, next_bounce.diffuse_selected, ray_hit, world_position, material.perceptual_roughness, primary_NdotV);
+                path.x2_reusable = all(tint == vec3(1.0)) && reconnection_reusable(ray.t, p_brdf, next_bounce.wi, next_bounce.diffuse_selected, ray_hit, world_position, material.perceptual_roughness, primary_NdotV);
 
                 // The primary brdf*cos is applied at shade time, so divide it out of next_bounce.throughput
                 // to leave 1/pdf (or 1/specular_weight for mirrors, avoiding the 1/INF = 0 that would kill
@@ -239,6 +245,7 @@ fn generate_nee_candidate(
             (*path).weight_sum += resampling_weight;
             if rand_f(rng) * (*path).weight_sum < resampling_weight {
                 (*path).reservoir.light_sample = di.light_sample;
+                (*path).reservoir.radiance = di.visibility;
                 (*path).selected_target_function = target_function;
             }
         } @else {
@@ -261,6 +268,7 @@ struct DiSample {
     light_sample: LightSample,
     wi: vec3<f32>,
     brdf_radiance: vec3<f32>,
+    visibility: vec3<f32>,
     inverse_solid_angle_pdf: f32,
     brdf_rays_can_hit: bool,
 }
@@ -271,14 +279,16 @@ fn sample_light_ris(ray_origin: vec3<f32>, normal: vec3<f32>, wo: vec3<f32>, mat
         let resolved_light_sample = resolve_light_sample(light_sample, light_sources[0]);
         let light_contribution = calculate_resolved_light_contribution(resolved_light_sample, ray_origin, normal);
         if dot(normal, light_contribution.wi) < 0.0001 {
-            return DiSample(0.0, light_sample, light_contribution.wi, vec3(0.0), light_contribution.inverse_solid_angle_pdf, false);
+            return DiSample(0.0, light_sample, light_contribution.wi, vec3(0.0), vec3(0.0), light_contribution.inverse_solid_angle_pdf, false);
         }
         let brdf_radiance = evaluate_brdf(wo, light_contribution.wi, normal, material, F_ab) * light_contribution.radiance;
         var unbiased_contribution_weight = 0.0;
+        var visibility = vec3(0.0);
         if luminance(brdf_radiance) > 0.0 {
-            unbiased_contribution_weight = light_contribution.inverse_pdf * trace_visibility(ray_origin, resolved_light_sample.world_position);
+            unbiased_contribution_weight = light_contribution.inverse_pdf;
+            visibility = trace_visibility(ray_origin, resolved_light_sample.world_position);
         }
-        return DiSample(unbiased_contribution_weight, light_sample, light_contribution.wi, brdf_radiance, light_contribution.inverse_solid_angle_pdf, false);
+        return DiSample(unbiased_contribution_weight, light_sample, light_contribution.wi, brdf_radiance * visibility, visibility, light_contribution.inverse_solid_angle_pdf, false);
     }
 
     var workgroup_rng = (workgroup_id.x * 5782582u) + workgroup_id.y + bounce;
@@ -317,12 +327,13 @@ fn sample_light_ris(ray_origin: vec3<f32>, normal: vec3<f32>, wo: vec3<f32>, mat
     }
 
     var unbiased_contribution_weight = 0.0;
+    var visibility = vec3(0.0);
     if selected_target_function > 0.0 {
         unbiased_contribution_weight = weight_sum / selected_target_function;
-        unbiased_contribution_weight *= trace_visibility(ray_origin, selected_world_position);
+        visibility = trace_visibility(ray_origin, selected_world_position);
     }
 
-    return DiSample(unbiased_contribution_weight, light_tile_samples[selected_tile_sample], selected_wi, selected_brdf_radiance, selected_inverse_solid_angle_pdf, selected_brdf_rays_can_hit);
+    return DiSample(unbiased_contribution_weight, light_tile_samples[selected_tile_sample], selected_wi, selected_brdf_radiance * visibility, visibility, selected_inverse_solid_angle_pdf, selected_brdf_rays_can_hit);
 }
 
 fn generate_emissive_candidate(
