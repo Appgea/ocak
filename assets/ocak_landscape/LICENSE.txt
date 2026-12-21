@@ -1,0 +1,5 @@
+Textures in this folder are CC0 1.0 (public domain) from Poly Haven, https://polyhaven.com
+  grass_*  = "Leafy Grass"      (leafy_grass)
+  rock_*   = "Rock Boulder Dry" (rock_boulder_dry)
+  dirt_*   = "Brown Mud Dry"    (brown_mud_dry)
+_diff = base color (sRGB), _nor_gl = normal map (OpenGL, +Y up), 1k JPG.
