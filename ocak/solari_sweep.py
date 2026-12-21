@@ -16,6 +16,7 @@ PRESETS = {
     "restir": ["--restir"],
     "cap4": ["--restir", "--cap", "4"],
     "bounce2": ["--bounces", "2"],
+    "bounce6-taa": ["--bounces", "6", "--taa"],
     "cache16": ["--cache-samples", "16"],
     "taa": ["--taa"],
     "restir-taa": ["--restir", "--taa"],
