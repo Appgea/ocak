@@ -30,3 +30,13 @@ The bake produces 1,192 poses. The search covers 886 ground poses. The controlle
 ## CPU measurements
 
 A release build ran the same 180-tick course for 100 independent actors on one thread. In walk-only, multi-clip, multi-clip, walk-only order, the four runs took 0.127, 0.132, 0.136 and 0.127 ms per tick. The two multi-clip searches took 0.002005 and 0.001985 ms per query. This measures the pose search, blending and foot solver, excluding the game kit, renderer and skinning.
+
+The flat-ground test accelerated from rest to 3.6 m/s, then to 6.4 m/s, then braked. Peak horizontal toe drift rounded to 0.000 cm over 34 speed-changing samples with at least 95% plant weight. This figure excludes partial contacts, airborne frames and uneven ground.
+
+## Sequence proof
+
+These five offline images use the solved joint transforms from that test and the baked mannequin skin. They show [idle](shots/ocak-animation2/solver-030.png), [acceleration](shots/ocak-animation2/solver-110.png), [sprint](shots/ocak-animation2/solver-180.png), [braking](shots/ocak-animation2/solver-254.png) and [stopped](shots/ocak-animation2/solver-380.png).
+
+## Unfinished
+
+The Windows compiler exited with code 0xffffffff while building the graphical starter, including the inherited physics starter in isolation. Runtime daylight, shadows, stair contact, U-turn quality and repeatable replay hashes still need verification. The best next step is to run the graphical replay twice and compare the stage metrics, images and hashes.
