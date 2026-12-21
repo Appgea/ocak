@@ -19,7 +19,7 @@ target/release/examples/coastal_meshlets.exe --bench --shoot target/shots/meshle
 target/release/examples/coastal_meshlets.exe --regular --bench --shoot target/shots/regular
 ```
 
-The source has 1,291,146 triangles. The two generated whole-patch LODs have 129,113 and 21,569 triangles. All instances share the meshes. No scan downloads or build products are committed. The scan comes from Rob Tuytel and Rico Cilliers. [Poly Haven scan](https://polyhaven.com/a/coast_land_rocks_02) · [CC0 license](https://polyhaven.com/license)
+The source has 1,291,146 triangles. The two generated whole-patch LODs have 129,113 and 21,569 triangles. All instances share the meshes. No scan downloads or build products are committed. The scan comes from Rob Tuytel and Rico Cilliers. [Poly Haven scan](https://polyhaven.com/a/coast_land_rocks_02) | [CC0 license](https://polyhaven.com/license)
 
 ## Verification
 
