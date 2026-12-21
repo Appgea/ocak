@@ -42,6 +42,51 @@ pub fn inertial_offset(offset: Vec3, velocity: Vec3, time: f32, duration: f32) -
 /// The last five vectors use xyz with zero padding. Rows and queries use character space.
 pub type Feature = [Vec4; 8];
 
+/// World-space planar controller pose. Yaw zero faces +Z.
+#[derive(Clone, Copy, Debug)]
+pub struct RootPose {
+    pub position: Vec3,
+    pub yaw: f32,
+}
+
+impl RootPose {
+    /// Future displacement and heading in this root's horizontal frame.
+    pub fn trajectory_to(self, future: Self) -> Vec4 {
+        let local = Quat::from_rotation_y(-self.yaw) * (future.position - self.position);
+        let turn = future.yaw - self.yaw;
+        Vec4::new(local.x, local.z, turn.sin(), turn.cos())
+    }
+}
+
+/// One uniformly sampled clip frame. Joint positions are in root space.
+#[derive(Clone, Copy, Debug)]
+pub struct ClipSample {
+    pub root: RootPose,
+    pub feet: [Vec3; 2],
+    pub hip: Vec3,
+}
+
+impl ClipSample {
+    /// Build a search row from consecutive poses and three future root samples.
+    /// The caller samples within one clip and supplies unwrapped roots across loops.
+    pub fn feature(self, next: Self, future: [RootPose; 3], dt: f32) -> Feature {
+        assert!(dt > 0.0);
+        let mut row = [Vec4::ZERO; 8];
+        for (i, root) in future.into_iter().enumerate() {
+            row[i] = self.root.trajectory_to(root);
+        }
+        for i in 0..2 {
+            row[3 + i] = self.feet[i].extend(0.0);
+            row[5 + i] = ((next.feet[i] - self.feet[i]) / dt).extend(0.0);
+        }
+        let travel =
+            Quat::from_rotation_y(-self.root.yaw) * (next.root.position - self.root.position);
+        let turn = Quat::from_rotation_y(next.root.yaw - self.root.yaw);
+        row[7] = ((travel + turn * next.hip - self.hip) / dt).extend(0.0);
+        row
+    }
+}
+
 /// Exact nearest-frame search. Equal distances choose the earliest database row.
 pub struct Database {
     mean: Feature,

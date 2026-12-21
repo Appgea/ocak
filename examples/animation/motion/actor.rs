@@ -1,5 +1,5 @@
 use glam::{Quat, Vec3, Vec4};
-use ocak_motion::{inertial_offset, look_at, two_bone, Database, Feature};
+use ocak_motion::{inertial_offset, look_at, two_bone, ClipSample, Database, Feature, RootPose};
 use std::f32::consts::PI;
 
 pub const DT: f32 = 1.0 / 60.0;
@@ -98,14 +98,17 @@ pub fn path(t: f32) -> (Vec3, f32) {
     (Vec3::new(x, 0.0, z), (0.224 * (0.8 * z).cos()).atan())
 }
 
-fn trajectory(speed: f32, turn: f32, t: f32) -> Vec4 {
+fn clip_root(speed: f32, turn: f32, t: f32) -> RootPose {
     let a = turn * t;
     let (x, z) = if turn.abs() < 1e-5 {
         (0.0, speed * t)
     } else {
         (speed * (1.0 - a.cos()) / turn, speed * a.sin() / turn)
     };
-    Vec4::new(x, z, a.sin(), a.cos())
+    RootPose {
+        position: Vec3::new(x, 0.0, z),
+        yaw: a,
+    }
 }
 
 pub struct Library {
@@ -151,15 +154,17 @@ impl Library {
                 for i in 0..count {
                     let pose = sample(i);
                     let following = sample(i + 1);
-                    let mut row = [Vec4::ZERO; 8];
-                    for j in 0..3 {
-                        row[j] = trajectory(speed, turn, HORIZONS[j]);
-                    }
-                    for (j, bone) in [3, 7].into_iter().enumerate() {
-                        row[3 + j] = pose[bone].p.extend(0.0);
-                        row[5 + j] = ((following[bone].p - pose[bone].p) / DT).extend(0.0);
-                    }
-                    row[7] = ((following[0].p - pose[0].p) / DT + speed * Vec3::Z).extend(0.0);
+                    let t = i as f32 * DT;
+                    let sample_joints = |pose: &Pose, time| ClipSample {
+                        root: clip_root(speed, turn, time),
+                        feet: [pose[3].p, pose[7].p],
+                        hip: pose[0].p,
+                    };
+                    let row = sample_joints(&pose, t).feature(
+                        sample_joints(&following, t + DT),
+                        HORIZONS.map(|h| clip_root(speed, turn, t + h)),
+                        DT,
+                    );
                     frames.push(local(&pose));
                     features.push(row);
                     next.push(start + (i + 1) % count);
@@ -254,7 +259,11 @@ impl Actor {
             }
             self.last_query = query;
             let chosen = lib.db.nearest(&query);
-            self.chosen = chosen;
+            self.chosen = if chosen.abs_diff(next) > 4 {
+                chosen
+            } else {
+                next
+            };
             if chosen != next && chosen.abs_diff(next) > 4 {
                 next = chosen;
                 let incoming = &lib.frames[chosen];

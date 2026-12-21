@@ -7,3 +7,10 @@ description = "Deterministic locomotion search and character pose correction for
 
 [dependencies]
 glam = "0.33.2"
+
+[dev-dependencies]
+bevy = { path = "../..", default-features = false, features = ["std", "multi_threaded", "3d_bevy_render", "scene", "png", "jpeg", "ui_bevy_render", "default_font"] }
+
+[[example]]
+name = "ocak_motion"
+path = "../../examples/animation/ocak_motion.rs"
