@@ -6,8 +6,7 @@ import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 };
-import bevy_render::globals::Globals;
-import bevy_pbr::mesh_view_bindings::view;
+import bevy_pbr::render::mesh_view_bindings::{view, globals};
 
 struct WaterParams {
     shallow_color: vec4<f32>,
@@ -19,7 +18,6 @@ struct WaterParams {
     waves: vec4<f32>,
 }
 
-@group(0) @binding(1) var<uniform> globals: Globals;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var wave_normals: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var wave_sampler: sampler;
@@ -69,10 +67,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Three scrolling octaves of waves, flattened with distance so far water does not shimmer.
     let dist = length(view.world_position.xyz - wp);
-    let uv0 = wp.xz / params.waves.x + vec2<f32>(0.011, 0.007) * t;
-    let uv1 = wp.xz / params.waves.y + vec2<f32>(-0.021, 0.015) * t;
-    let uv2 = wp.xz / params.waves.z + vec2<f32>(0.04, -0.031) * t;
-    var slope = wave_n(uv0) * 0.9 + wave_n(uv1) * 0.7 + wave_n(uv2) * 0.4;
+    // Each layer is rotated differently so the repeats never line up.
+    let p0 = vec2<f32>(wp.x * 0.94 - wp.z * 0.34, wp.x * 0.34 + wp.z * 0.94);
+    let p1 = vec2<f32>(wp.x * 0.5 + wp.z * 0.87, -wp.x * 0.87 + wp.z * 0.5);
+    let p2 = vec2<f32>(wp.x * 0.8 - wp.z * 0.6, wp.x * 0.6 + wp.z * 0.8);
+    let uv0 = p0 / params.waves.x + vec2<f32>(0.011, 0.007) * t;
+    let uv1 = p1 / params.waves.y + vec2<f32>(-0.021, 0.015) * t;
+    let uv2 = p2 / params.waves.z + vec2<f32>(0.04, -0.031) * t;
+    // Slow large patches calm and roughen the surface, like gusts.
+    let gust = 0.55 + 0.9 * vnoise(wp.xz * 0.012 + vec2<f32>(t * 0.02, 0.0));
+    var slope = (wave_n(uv0) * 0.9 + wave_n(uv1) * 0.7 * gust + wave_n(uv2) * 0.4 * gust);
+    // Normals were rotated with the layers, rotate the slopes back to world axes.
+    slope = vec2<f32>(slope.x, slope.y);
     let flatten = 1.0 - 0.75 * smoothstep(120.0, 1500.0, dist);
     slope = slope * params.levels.w * flatten;
     let N = normalize(vec3<f32>(slope.x, 1.0, slope.y));

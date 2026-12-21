@@ -120,12 +120,12 @@ fn fragment(
     let r = sample_triplanar(rock_diff, rock_nor, wp, n, params.tiling.y);
     let d = sample_planar(dirt_diff, dirt_nor, wp, n, params.tiling.z);
 
-    var rock_w = smoothstep(0.12, 0.26, slope + (patch_noise - 0.5) * 0.10 + (fine_noise - 0.5) * 0.03);
+    var rock_w = smoothstep(0.17, 0.33, slope + (patch_noise - 0.5) * 0.10 + (fine_noise - 0.5) * 0.03);
     // Bare rock high up, even on gentle ground.
     rock_w = max(rock_w, smoothstep(210.0, 330.0, height + (patch_noise - 0.5) * 80.0) * 0.8);
     // Dirt: the beach and wet bank, plus patches in the meadow.
-    var dirt_w = 1.0 - smoothstep(0.8, 4.5, height + (patch_noise - 0.5) * 3.0);
-    dirt_w = max(dirt_w, smoothstep(0.62, 0.78, patch_noise) * 0.55);
+    var dirt_w = 1.0 - smoothstep(0.2, 2.2, height + (patch_noise - 0.5) * 2.0);
+    dirt_w = max(dirt_w, smoothstep(0.66, 0.80, patch_noise) * 0.35);
     dirt_w = dirt_w * (1.0 - rock_w);
     var grass_w = max(1.0 - rock_w - dirt_w, 0.0);
 
@@ -146,7 +146,12 @@ fn fragment(
     var bw = vec3<f32>(max(a_g - top, 0.0), max(a_r - top, 0.0), max(a_d - top, 0.0));
     bw = bw / max(bw.x + bw.y + bw.z, 0.0001);
 
-    var albedo = g.color * bw.x + r.color * bw.y + d.color * bw.z;
+    // The scanned grass is leaf litter and reads tan. Push it toward living green, tone the pale
+    // rock down, and warm the dirt.
+    let g_col = g.color * vec3<f32>(0.50, 0.92, 0.42);
+    let r_col = r.color * vec3<f32>(0.52, 0.52, 0.54);
+    let d_col = d.color * vec3<f32>(0.78, 0.76, 0.70);
+    var albedo = g_col * bw.x + r_col * bw.y + d_col * bw.z;
     var normal = normalize(g.normal * bw.x + r.normal * bw.y + d.normal * bw.z);
 
     // Tint: lush greens for the meadow, cooler greys for rock, wet dark sand at the water line.

@@ -177,10 +177,10 @@ fn terrain_height(p: Vec2, seed: u32) -> f32 {
 
     let m = smooth(0.40, 0.98, edge);
     let ridged = ridged_fbm(q * 0.0028, 6, seed ^ 0x71);
-    let mountains = m * (130.0 + 340.0 * ridged * (0.5 + 0.5 * north));
+    let mountains = m * (90.0 + 330.0 * ridged * (0.45 + 0.55 * north));
 
     let hills = fbm_eroded(q * 0.0042, 6, seed ^ 0x81);
-    let meadow = 9.0 + hills * 80.0 * (0.4 + 0.6 * smooth(0.1, 0.7, edge));
+    let meadow = 9.0 + hills * 48.0 * (0.4 + 0.6 * smooth(0.1, 0.7, edge));
 
     let mut h = meadow + mountains;
 
@@ -272,9 +272,16 @@ impl Heightfield {
     }
 
     fn normal_at_index(&self, ix: i32, iz: i32) -> Vec3 {
-        let dx = self.at(ix + 1, iz) - self.at(ix - 1, iz);
-        let dz = self.at(ix, iz + 1) - self.at(ix, iz - 1);
-        Vec3::new(-dx / (2.0 * CELL), 1.0, -dz / (2.0 * CELL)).normalize()
+        self.normal_at_index_step(ix, iz, 1)
+    }
+
+    /// Normal from differences over `s` cells. Coarse levels of detail use a wider step, which
+    /// filters the detail they cannot show and avoids aliased shading on distant slopes.
+    fn normal_at_index_step(&self, ix: i32, iz: i32, s: i32) -> Vec3 {
+        let dx = self.at(ix + s, iz) - self.at(ix - s, iz);
+        let dz = self.at(ix, iz + s) - self.at(ix, iz - s);
+        let k = 2.0 * CELL * s as f32;
+        Vec3::new(-dx / k, 1.0, -dz / k).normalize()
     }
 
     fn normal(&self, p: Vec2) -> Vec3 {
@@ -286,7 +293,7 @@ impl Heightfield {
     fn grass_mask(&self, p: Vec2) -> f32 {
         let h = self.sample(p);
         let slope = 1.0 - self.normal(p).y;
-        (1.0 - smooth(0.10, 0.20, slope)) * smooth(1.3, 3.0, h - WATER_Y) * (1.0 - smooth(150.0, 230.0, h))
+        (1.0 - smooth(0.15, 0.28, slope)) * smooth(1.3, 3.0, h - WATER_Y) * (1.0 - smooth(150.0, 230.0, h))
     }
 }
 
@@ -411,9 +418,9 @@ fn wave_normal_map(seed: u32) -> Image {
     const N: usize = 256;
     let mut rng = Rng::new(seed as u64 + 7);
     let mut waves = Vec::new();
-    for i in 0..48 {
-        let octave = i / 8;
-        let freq = (2 + octave * 3) as f32 + rng.range(0.0, 2.0).floor();
+    for i in 0..120 {
+        let octave = i / 15;
+        let freq = (3 + octave * 5) as f32 + rng.range(0.0, 3.0).floor();
         let angle = rng.range(0.0, TAU);
         let (kx, ky) = ((freq * angle.cos()).round(), (freq * angle.sin()).round());
         if kx == 0.0 && ky == 0.0 {
@@ -430,7 +437,7 @@ fn wave_normal_map(seed: u32) -> Image {
             for &(kx, ky, ph, amp) in &waves {
                 // Crest-sharpened wave: |sin| flipped gives choppy peaks.
                 let t = (TAU * (kx * u + ky * v) + ph).sin();
-                s += amp * (1.0 - t.abs() * 0.5 + t * 0.5 * 0.0);
+                s += amp * (1.0 - t.abs() * 0.5);
             }
             height[y * N + x] = s;
         }
@@ -604,7 +611,7 @@ fn build_chunk_mesh(hf: &Heightfield, cx: usize, cz: usize, lod: usize) -> Mesh 
             let (ix, iz) = ((gx0 + i * step) as i32, (gz0 + j * step) as i32);
             let y = hf.at(ix, iz);
             pos.push([ix as f32 * CELL - HALF, y, iz as f32 * CELL - HALF]);
-            nor.push(hf.normal_at_index(ix, iz).to_array());
+            nor.push(hf.normal_at_index_step(ix, iz, step as i32).to_array());
         }
     }
     let mut idx: Vec<u32> = Vec::with_capacity(n * n * 6 + 4 * n * 6);
@@ -704,8 +711,8 @@ fn pine_mesh(seed: u64, tiers: usize, ring: usize, variant: usize) -> MeshData {
     let bark0 = lin(0.20, 0.13, 0.08);
     let bark1 = lin(0.16, 0.11, 0.07);
     add_trunk(&mut m, 0.45, 0.15, 0.0, height * 0.9, 7, bark0, bark1);
-    let leaf_in = lin(0.045, 0.10, 0.04);
-    let leaf_out = lin(0.07, 0.17, 0.06);
+    let leaf_in = lin(0.075, 0.15, 0.06);
+    let leaf_out = lin(0.13, 0.27, 0.09);
     let first = height * 0.16;
     for t in 0..tiers {
         let f = t as f32 / (tiers - 1).max(1) as f32;
@@ -751,7 +758,7 @@ fn oak_mesh(seed: u64, subdiv: u32, blobs: usize) -> MeshData {
         );
         let radius = rng.range(2.6, 3.8);
         let phase = rng.range(0.0, 100.0);
-        let tint = lin(rng.range(0.10, 0.17), rng.range(0.24, 0.34), rng.range(0.05, 0.09));
+        let tint = lin(rng.range(0.17, 0.24), rng.range(0.30, 0.42), rng.range(0.06, 0.10));
         let base = m.pos.len() as u32;
         for p in &ico {
             let n = noised(Vec2::new(p.x + p.z, p.y + p.z) * 2.1 + Vec2::splat(phase), 5).x;
@@ -791,8 +798,8 @@ fn rock_mesh(seed: u64) -> MeshData {
 /// One grass tuft: a few bent blades. Colours go from dark roots to light tips.
 fn add_tuft(m: &mut MeshData, rng: &mut Rng, at: Vec3, size: f32, dry: f32) {
     let blades = 6;
-    let root = lin(0.05, 0.10, 0.025);
-    let tip_green = lin(0.30, 0.44, 0.11);
+    let root = lin(0.10, 0.18, 0.05);
+    let tip_green = lin(0.38, 0.52, 0.14);
     let tip_dry = lin(0.55, 0.50, 0.22);
     let tip = tip_green.lerp(tip_dry, dry);
     for _ in 0..blades {
@@ -824,8 +831,8 @@ fn add_tuft(m: &mut MeshData, rng: &mut Rng, at: Vec3, size: f32, dry: f32) {
 }
 
 fn build_grass_cell(hf: &Heightfield, cx: i32, cz: i32, level: u8, seed: u32) -> Option<Mesh> {
-    let spacing = if level == 0 { 0.85 } else { 1.9 };
-    let size = if level == 0 { 1.0 } else { 1.9 };
+    let spacing = if level == 0 { 0.6 } else { 1.5 };
+    let size = if level == 0 { 0.9 } else { 1.7 };
     let n = (GRASS_CELL / spacing) as i32;
     let mut m = MeshData::default();
     let mut rng = Rng::new(hash_u32(cx as u32 ^ hash_u32(cz as u32 ^ seed)) as u64 + 99);
@@ -843,7 +850,8 @@ fn build_grass_cell(hf: &Heightfield, cx: i32, cz: i32, level: u8, seed: u32) ->
             }
             let dry = (0.5 + 0.5 * noised(p * 0.015, seed ^ 0xb2).x).powf(2.0) * 0.8;
             let y = hf.sample(p) - 0.04;
-            add_tuft(&mut m, &mut rng, Vec3::new(p.x, y, p.y), size * rng.range(0.8, 1.3), dry);
+            let tuft_size = size * rng.range(0.8, 1.3);
+            add_tuft(&mut m, &mut rng, Vec3::new(p.x, y, p.y), tuft_size, dry);
         }
     }
     if m.pos.is_empty() {
@@ -994,14 +1002,20 @@ fn main() {
         .insert_resource(GlobalAmbientLight::NONE)
         .insert_resource(options)
         .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "Ocak landscape".into(),
-                    resolution: WindowResolution::new(size.x, size.y),
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Ocak landscape".into(),
+                        resolution: WindowResolution::new(size.x, size.y),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    // Works when the binary is started directly, not only through cargo.
+                    file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
                     ..default()
                 }),
-                ..default()
-            }),
             #[cfg(feature = "free_camera")]
             FreeCameraPlugin,
         ))
@@ -1147,11 +1161,11 @@ fn setup(
             normals: water_normals,
             heights: water_height,
             params: WaterParams {
-                shallow_color: Vec4::new(0.10, 0.28, 0.24, 1.0),
-                deep_color: Vec4::new(0.005, 0.045, 0.07, 1.0),
+                shallow_color: Vec4::new(0.07, 0.20, 0.17, 1.0),
+                deep_color: Vec4::new(0.003, 0.028, 0.045, 1.0),
                 foam_color: Vec4::new(0.9, 0.93, 0.95, 1.0),
                 levels: Vec4::new(WATER_Y, HALF, GRID as f32, 1.0),
-                waves: Vec4::new(23.0, 6.3, 1.9, 0.38),
+                waves: Vec4::new(43.0, 13.0, 3.7, 0.30),
             },
         },
     });
@@ -1402,19 +1416,22 @@ fn stream_terrain(
     let mut pending = 0usize;
     let Streaming { chunks, .. } = &mut *streaming;
     // Nearest chunks first.
+    let dists: Vec<f32> = chunks
+        .iter()
+        .map(|ch| {
+            chunk_info
+                .get(ch.entity)
+                .map(|c| {
+                    let d = (c.center - cam) * Vec3::new(1.0, 0.0, 1.0);
+                    (d.length() - CHUNK_SIZE * 0.7).max(0.0)
+                })
+                .unwrap_or(f32::MAX)
+        })
+        .collect();
     let mut order: Vec<usize> = (0..chunks.len()).collect();
-    let dist = |k: usize| {
-        chunk_info
-            .get(chunks[k].entity)
-            .map(|c| {
-                let d = (c.center - cam) * Vec3::new(1.0, 0.0, 1.0);
-                (d.length() - CHUNK_SIZE * 0.7).max(0.0)
-            })
-            .unwrap_or(f32::MAX)
-    };
-    order.sort_by(|&a, &b| dist(a).total_cmp(&dist(b)));
+    order.sort_by(|&a, &b| dists[a].total_cmp(&dists[b]));
     for k in order {
-        let d = dist(k);
+        let d = dists[k];
         let lod = LOD_DISTANCES.iter().position(|&t| d < t).unwrap_or(3);
         if chunks[k].lod == Some(lod) {
             continue;
@@ -1543,6 +1560,7 @@ struct Driver {
     shot_done: Arc<AtomicBool>,
     placed: bool,
     started: Instant,
+    view_started: Instant,
 }
 
 impl Driver {
@@ -1566,6 +1584,7 @@ impl Driver {
             shot_done: Arc::new(AtomicBool::new(false)),
             placed: false,
             started: Instant::now(),
+            view_started: Instant::now(),
         }
     }
 }
@@ -1633,6 +1652,7 @@ fn drive_views(
     if !driver.placed {
         place_view(view, &hf, &mut camera, &mut sun);
         driver.placed = true;
+        driver.view_started = Instant::now();
         driver.phase = Phase::Settle;
         driver.frames = 0;
     }
@@ -1647,7 +1667,9 @@ fn drive_views(
             if driver.frames > 20 && streaming.pending > 0 {
                 driver.frames = 20;
             }
-            if driver.frames >= 90 {
+            // The first view also waits for shaders to compile, which is asynchronous.
+            let min_secs = if driver.index == 0 { 8.0 } else { 1.5 };
+            if driver.frames >= 90 && driver.view_started.elapsed().as_secs_f32() >= min_secs {
                 if options.shoot.is_some() {
                     driver.phase = Phase::Capture;
                 } else {
