@@ -208,13 +208,16 @@ fn fragment(
     // Rock: big photo-scanned tile plus a finer one for close ups. Strata: bands that follow
     // altitude, wobbled by noise, like the layers the erosion treated as hard and soft.
     let wob = fbm2(wp.xz * 0.004) * 60.0 + fbm2(wp.xz * 0.02) * 9.0;
-    let band = 0.5 + 0.5 * sin((wp.y + wob) / 19.0 * 6.2831853);
-    let band2 = 0.5 + 0.5 * sin((wp.y * 0.7 + wob * 1.3) / 41.0 * 6.2831853 + 1.3);
+    let band = 0.5 + 0.5 * sin((wp.y + dot(wp.xz, vec2<f32>(0.11, 0.07)) + wob * 0.3) / 19.0 * 6.2831853);
+    let band2 = 0.5 + 0.5 * sin((wp.y * 0.7 + wob * 0.4) / 41.0 * 6.2831853 + 1.3);
     // Fine bands fade with distance (they would alias); broad bedding of 100 to 300 m stays.
     let fine_strata = 1.0 - smoothstep(150.0, 900.0, eye_dist);
-    let bed_wob = fbm2(wp.xz * 0.0011 + 4.0) * 180.0;
-    let bed1 = 0.5 + 0.5 * sin((wp.y + bed_wob) / 137.0 * 6.2831853);
-    let bed2 = 0.5 + 0.5 * sin((wp.y * 1.3 + bed_wob * 0.8) / 283.0 * 6.2831853 + 2.0);
+    // Bedding dips gently one way over the whole range, with a little wobble: real strata are
+    // near planes, not contour lines that follow the ground.
+    let dip = dot(wp.xz, vec2<f32>(0.11, 0.07));
+    let bed_wob = fbm2(wp.xz * 0.0016 + 4.0) * 24.0;
+    let bed1 = 0.5 + 0.5 * sin((wp.y + dip + bed_wob) / 137.0 * 6.2831853);
+    let bed2 = 0.5 + 0.5 * sin((wp.y * 1.3 + dip + bed_wob * 0.8) / 283.0 * 6.2831853 + 2.0);
     let strata = 0.92 + 0.16 * mix(bed1, bed2, 0.5) + 0.2 * fine_strata * (mix(band, band2, 0.5) - 0.5);
     let warm = mix(vec3<f32>(0.94, 0.97, 1.03), vec3<f32>(1.08, 1.0, 0.9), smoothstep(0.3, 0.9, band2 * band * fine_strata + bed1 * (1.0 - fine_strata)));
     // Big patches of lighter and darker rock, so a whole face is not one tone.
@@ -225,7 +228,7 @@ fn fragment(
     let grey = vec3<f32>(luma) * vec3<f32>(1.02, 1.0, 0.98);
     let mossy = (1.0 - smoothstep(tl * 0.3, tl + 120.0, height)) * (1.0 - smoothstep(0.25, 0.55, slope));
     r_col = mix(grey, r_col, 0.25 + 0.55 * mossy * big_noise);
-    r_col = r_col * strata * warm * 1.25 * mix(1.0, rock_macro, 0.5);
+    r_col = r_col * strata * mix(vec3<f32>(1.0), warm, 0.6) * 1.05 * mix(1.0, rock_macro, 0.5);
 
     // ---- weights
     // Rock: steep ground, ground the water cut down to bedrock, and the high peaks.
@@ -280,14 +283,14 @@ fn fragment(
     let macro_tint = mix(vec3<f32>(0.80, 1.0, 0.62), vec3<f32>(1.12, 1.02, 0.78), patch_noise);
     // Dry ground goes straw coloured, wet ground deep green, alpine turf olive and brown.
     let moist = eco.b;
-    let dry_tint = mix(vec3<f32>(1.35, 1.05, 0.55), vec3<f32>(0.82, 1.1, 0.8), smoothstep(0.2, 0.7, moist));
+    let dry_tint = mix(vec3<f32>(1.18, 1.02, 0.72), vec3<f32>(0.8, 1.08, 0.8), smoothstep(0.15, 0.6, moist));
     let alpine = smoothstep(tl - 100.0, tl + 380.0, height);
     let alpine_tint = mix(vec3<f32>(1.0), vec3<f32>(1.15, 0.95, 0.7), alpine);
     g_col = g_col * vec3<f32>(0.78, 1.18, 0.62) * macro_tint * dry_tint * alpine_tint;
     d_col = d_col * vec3<f32>(0.85, 0.8, 0.74);
     let c_tint = c_col * vec3<f32>(0.9, 0.9, 0.92);
 
-    var albedo = g_col * bw.x + r_col * bw.y + d_col * bw.z + c_tint * bw.w + s_col * 1.05 * bs;
+    var albedo = g_col * bw.x + r_col * bw.y + d_col * bw.z + c_tint * bw.w + s_col * 0.82 * bs;
     var normal = normalize(g0.normal * bw.x + mix(r0.normal, r1.normal, 0.3) * bw.y + d0.normal * bw.z + c0.normal * bw.w + s0.normal * bs);
     var rough = g0.rough * bw.x + r0.rough * bw.y + d0.rough * bw.z + c0.rough * bw.w + 0.75 * bs;
     var ao = g0.ao * bw.x + r0.ao * bw.y + d0.ao * bw.z + c0.ao * bw.w + 1.0 * bs;
@@ -329,28 +332,38 @@ fn fragment(
     // ridged noise stretched along the fall line (water runs downhill), only on steep rock.
     let rocky = clamp(bw.y + bw.w * 0.6, 0.0, 1.0) * smoothstep(0.12, 0.4, slope) * (1.0 - bs * 0.85);
     let mid_fade = smoothstep(90.0, 420.0, eye_dist) * (1.0 - smoothstep(3500.0, 10000.0, eye_dist));
-    let fall = normalize(n.xz + vec2<f32>(0.0001, 0.0));
-    let across = vec2<f32>(-fall.y, fall.x);
-    let rq = vec2<f32>(dot(wp.xz, across), dot(wp.xz, fall));
-    var rib = vec2<f32>(0.0);
+    // Biplanar noise on fixed world axes, stretched in height: on a steep face the ribs run
+    // down the fall line, and no direction field is needed (it would swirl).
+    var rib = vec3<f32>(0.0);
     if (rocky * mid_fade > 0.01 && is_object == false) {
-        // Two scales of ribs: about 22 m by 110 m, and 70 m by 400 m. Gradient by central differences.
+        let wx = n.z * n.z;
+        let wz = n.x * n.x;
+        let wsum = max(wx + wz, 0.0001);
+        // Two scales: ribs about 22 m wide and 110 m tall, and 70 m by 400 m.
         for (var o = 0; o < 2; o++) {
             let sc = select(vec2<f32>(1.0 / 22.0, 1.0 / 110.0), vec2<f32>(1.0 / 70.0, 1.0 / 400.0), o == 1);
             let amp = select(1.0, 1.6, o == 1);
-            let q0 = rq * sc + f32(o) * 7.0;
             let e = 0.12;
-            let rf = vnoise(q0);
-            // Ridged: crest lines where the noise is mid-valued.
-            let hx0 = 1.0 - abs(2.0 * vnoise(q0 + vec2<f32>(e, 0.0)) - 1.0);
-            let hx1 = 1.0 - abs(2.0 * vnoise(q0 - vec2<f32>(e, 0.0)) - 1.0);
-            let hy0 = 1.0 - abs(2.0 * vnoise(q0 + vec2<f32>(0.0, e)) - 1.0);
-            let hy1 = 1.0 - abs(2.0 * vnoise(q0 - vec2<f32>(0.0, e)) - 1.0);
-            let g = vec2<f32>(hx0 - hx1, hy0 - hy1) / (2.0 * e) * sc * amp;
-            rib += across * g.x + fall * g.y + vec2<f32>(0.0) * rf;
+            let off = f32(o) * 7.0;
+            for (var k = 0; k < 2; k++) {
+                // k 0: faces looking along z use x as the horizontal axis; k 1: along x use z.
+                let u = select(wp.x, wp.z, k == 1);
+                let w = select(wx, wz, k == 1) / wsum;
+                let q0 = vec2<f32>(u, wp.y) * sc + off + f32(k) * 3.0;
+                let hx0 = 1.0 - abs(2.0 * vnoise(q0 + vec2<f32>(e, 0.0)) - 1.0);
+                let hx1 = 1.0 - abs(2.0 * vnoise(q0 - vec2<f32>(e, 0.0)) - 1.0);
+                let hy0 = 1.0 - abs(2.0 * vnoise(q0 + vec2<f32>(0.0, e)) - 1.0);
+                let hy1 = 1.0 - abs(2.0 * vnoise(q0 - vec2<f32>(0.0, e)) - 1.0);
+                let g = vec2<f32>(hx0 - hx1, hy0 - hy1) / (2.0 * e) * sc * amp * w;
+                rib += select(vec3<f32>(g.x, g.y, 0.0), vec3<f32>(0.0, g.y, g.x), k == 1);
+            }
         }
+        // Keep only the part along the surface.
+        rib = rib - n * dot(rib, n);
     }
-    let n_mid = normalize(n - vec3<f32>(rib.x, 0.0, rib.y) * 14.0 * rocky * mid_fade);
+    // Some faces are smooth slabs, some are deeply cut: vary the strength over hundreds of metres.
+    let rib_macro = 0.25 + 1.1 * smoothstep(0.25, 0.75, fbm2(wp.xz * 0.0035 + 2.0));
+    let n_mid = normalize(n - rib * 13.0 * rib_macro * rocky * mid_fade);
     let n_base = n_mid;
     pbr_input.N = normalize(select(mix(n_base, normal, detail), n_base, params.levels.w > 0.5));
     // Ambient occlusion: the layers' own, hollows, and steep faces catch less sky.

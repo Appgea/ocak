@@ -83,7 +83,7 @@ const WATER_Y: f32 = 0.0;
 /// Distances at which a terrain chunk drops to the next level of detail.
 const LOD_DISTANCES: [f32; 3] = [260.0, 620.0, 1300.0];
 /// Snow starts around this altitude (metres above the lake), with noise, wind and a slope check.
-const SNOW_LINE: f32 = 1050.0;
+const SNOW_LINE: f32 = 880.0;
 /// Trees thin out around this altitude and stop about 150 m above it.
 const TREE_LINE: f32 = 640.0;
 /// The coarse "regional" world: a much larger square (28 km) with 28 m cells. It is eroded once
@@ -160,6 +160,26 @@ fn fbm_eroded(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
     sum
 }
 
+/// Shape knobs for the mountains. `OCAK_TUNE="decay=0.4,wall0=0.4"` overrides the defaults, so the
+/// shape can be tuned in the erosion lab without a rebuild.
+fn tune(name: &str, default: f32) -> f32 {
+    static MAP: std::sync::OnceLock<HashMap<String, f32>> = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut m = HashMap::new();
+        if let Ok(v) = std::env::var("OCAK_TUNE") {
+            for kv in v.split(',') {
+                if let Some((k, val)) = kv.split_once('=') {
+                    if let Ok(x) = val.parse::<f32>() {
+                        m.insert(k.to_string(), x);
+                    }
+                }
+            }
+        }
+        m
+    });
+    map.get(name).copied().unwrap_or(default)
+}
+
 /// Ridged multifractal in [0, 1]: crests where the noise crosses zero, and each octave is weighted
 /// by the one before, so fine detail lives on the ridges and the lower slopes stay calm. The
 /// crest is rounded afterwards (power above one on the sum), which gives broad shoulders, not spires.
@@ -168,6 +188,9 @@ fn ridged_mf(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
     let mut sum = 0.0;
     let mut norm = 0.0;
     let mut weight = 1.0;
+    // Each octave is 2 times finer; with decay 0.5 every octave would add the same slope, which
+    // is noise. A smaller decay makes the fine octaves quieter, so the big forms stay big.
+    let decay = tune("decay", 0.36);
     for i in 0..octaves {
         let n = noised(p, seed.wrapping_add(i * 1319)).x;
         let r = 1.0 - n.abs();
@@ -175,7 +198,7 @@ fn ridged_mf(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
         sum += r * amp * weight;
         norm += amp;
         weight = (r * 1.8 - 0.35).clamp(0.12, 1.0);
-        amp *= 0.5;
+        amp *= decay;
         p = Vec2::new(1.7 * p.x - 1.1 * p.y, 1.1 * p.x + 1.7 * p.y);
     }
     sum / norm
@@ -201,27 +224,29 @@ fn mountain_base(p: Vec2, seed: u32, octaves: u32) -> (f32, f32) {
     let w1 = Vec2::new(
         noised(p * 0.00019, seed ^ 0x51).x,
         noised(p * 0.00019 + Vec2::splat(31.7), seed ^ 0x52).x,
-    ) * 1100.0;
+    ) * tune("warp1", 1100.0);
     let w2 = Vec2::new(
         noised(p * 0.00075 + Vec2::splat(7.3), seed ^ 0x53).x,
         noised(p * 0.00075 + Vec2::splat(19.1), seed ^ 0x54).x,
-    ) * 260.0;
+    ) * tune("warp2", 260.0);
     let q = p + w1 + w2;
     let rel = q - VALLEY;
     let dist = rel.length();
 
     // 0 in the valley, 1 on the walls. The edge wobbles so the valley is not an oval.
-    let edge = (rel / Vec2::new(1500.0, 1400.0)).length() + 0.20 * noised(q * 0.0011, seed ^ 0x61).x;
-    let wall = smooth(0.30, 1.05, edge);
+    let edge = (rel / Vec2::new(1500.0, 1400.0)).length()
+        + tune("wobble", 0.34) * noised(q * 0.0011, seed ^ 0x61).x
+        + 0.14 * noised(q * 0.0034, seed ^ 0x62).x;
+    let wall = smooth(tune("wall0", 0.60), tune("wall1", 1.70), edge);
     // Height of the ranges: low walls near the valley, big ranges 4 to 9 km away, higher north.
     let reach = smooth(1200.0, 7500.0, dist);
     let region = 0.5 + 0.5 * noised(q * 0.00021, seed ^ 0x74).x;
     let north = 1.0 + 0.30 * smooth(-500.0, -7000.0, q.y) - 0.28 * smooth(1500.0, 8000.0, q.y);
-    let amp = lerp(760.0, 2500.0, reach) * (0.62 + 0.55 * region) * north;
+    let amp = lerp(tune("amp_near", 1800.0), tune("amp_far", 2000.0), reach) * (0.62 + 0.55 * region) * north;
 
     let r = ridged_mf(q * (1.0 / MOUNTAIN_WAVE), octaves, seed ^ 0x71);
     // Rounded crests, then a floor so the lowest ground between ranges is still foothills.
-    let mountains = wall * amp * (0.10 + 0.95 * r.powf(1.55));
+    let mountains = wall * amp * (0.10 + 0.95 * r.powf(tune("crest", 1.55)));
 
     let hills = fbm_eroded(q * 0.0042, 6, seed ^ 0x81);
     let meadow = 9.0 + hills * 48.0 * (0.4 + 0.6 * smooth(0.1, 0.7, edge));
@@ -750,8 +775,8 @@ fn forest_density(p: Vec2, h: f32, slope: f32, moisture: f32, seed: u32) -> f32 
     let patch = 0.5 + 0.5 * noised(p * 0.0055, seed ^ 0xc1).x + 0.25 * noised(p * 0.021, seed ^ 0xc2).x;
     let line = TREE_LINE + noised(p * 0.0021, seed ^ 0xc3).x * 80.0;
     let alt = 1.0 - smooth(line - 190.0, line + 70.0, h);
-    let steep = 1.0 - smooth(0.17, 0.32, slope);
-    smooth(0.40, 0.82, patch * (0.65 + 0.55 * moisture)) * alt * steep * smooth(1.5, 3.5, h)
+    let steep = 1.0 - smooth(0.25, 0.46, slope);
+    smooth(tune("f0", 0.12), tune("f1", 0.46), patch * (0.65 + 0.55 * moisture)) * alt * steep * smooth(1.5, 3.5, h)
 }
 
 /// Ecology per cell, RGBA8: R snow (altitude over the snow line, plus what the wind piles into
@@ -2063,6 +2088,14 @@ const VIEWS: &[View] = &[
         sun: Vec2::new(36.0, 235.0),
         ev100: 13.6,
     },
+    // `OCAK_VIEW="ex,ey,ez,tx,ty,tz,sun_elev,sun_azim,ev100"` sets this one without a rebuild.
+    View {
+        name: "custom",
+        eye: Vec3::new(0.0, 20.0, 600.0),
+        target: Vec3::new(0.0, 100.0, -800.0),
+        sun: Vec2::new(34.0, 215.0),
+        ev100: 13.4,
+    },
     View {
         name: "high_pano",
         eye: Vec3::new(380.0, 330.0, 560.0),
@@ -3066,6 +3099,28 @@ fn place_view(
     camera: &mut Query<(&mut Transform, &mut Exposure), (With<LandscapeCamera>, Without<Sun>)>,
     sun: &mut Query<&mut Transform, With<Sun>>,
 ) {
+    let custom_view;
+    let view = if view.name == "custom" {
+        let v: Vec<f32> = std::env::var("OCAK_VIEW")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        if v.len() >= 8 {
+            custom_view = View {
+                name: "custom",
+                eye: Vec3::new(v[0], v[1], v[2]),
+                target: Vec3::new(v[3], v[4], v[5]),
+                sun: Vec2::new(v[6], v[7]),
+                ev100: v.get(8).copied().unwrap_or(13.4),
+            };
+            &custom_view
+        } else {
+            view
+        }
+    } else {
+        view
+    };
     let ground = |x: f32, z: f32| hf.sample(Vec2::new(x, z)).max(WATER_Y);
     let eye = Vec3::new(
         view.eye.x,
