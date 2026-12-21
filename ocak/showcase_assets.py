@@ -30,6 +30,10 @@ TEXTURES = {
     "fabric": ("Fabric087", "1K"),
 }
 
+# Lowest roughness (0-255) allowed per texture. Grass and soil are never mirrors; at low sun
+# a glossy ground reads as water.
+MIN_ROUGH = {"grass": 235, "dirt": 220, "paving": 190, "rock": 170, "plaster": 200, "roof": 150}
+
 
 def fetch(asset_id, size):
     url = f"https://ambientcg.com/get?file={asset_id}_{size}-JPG.zip"
@@ -94,6 +98,8 @@ def main():
         normal = Image.open(io.BytesIO(z.read(find(z, "_NormalGL.jpg")))).convert("RGB")
         normal.save(os.path.join(out, "normal.jpg"), quality=95)
         rough = Image.open(io.BytesIO(z.read(find(z, "_Roughness.jpg")))).convert("L")
+        floor = MIN_ROUGH.get(name, 0)
+        rough = rough.point(lambda v: max(v, floor))
         ao_name = find(z, "_AmbientOcclusion.jpg")
         ao = Image.open(io.BytesIO(z.read(ao_name))).convert("L") if ao_name else Image.new("L", rough.size, 255)
         met_name = find(z, "_Metalness.jpg")

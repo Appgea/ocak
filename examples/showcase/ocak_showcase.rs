@@ -74,10 +74,10 @@ struct ViewDef {
 const VIEWS: [ViewDef; 6] = [
     ViewDef {
         name: "01_hero",
-        eye: Vec3::new(-6.0, 1.7, 15.0),
-        target: Vec3::new(0.5, 2.0, -1.0),
-        fov_deg: 42.0,
-        ev100: 13.5,
+        eye: Vec3::new(3.5, 1.7, 16.5),
+        target: Vec3::new(-0.8, 2.3, -1.0),
+        fov_deg: 40.0,
+        ev100: 13.0,
     },
     ViewDef {
         name: "02_doorway",
@@ -367,6 +367,9 @@ struct Mats {
     dirt: Handle<StandardMaterial>,
     fabric: Handle<StandardMaterial>,
     white: Handle<StandardMaterial>,
+    cypress: Handle<StandardMaterial>,
+    leaf: Handle<StandardMaterial>,
+    hill: Handle<StandardMaterial>,
 }
 
 struct Scene<'a, 'w, 's> {
@@ -396,6 +399,41 @@ impl Scene<'_, '_, '_> {
             mat,
             Transform::from_translation(center),
         );
+    }
+
+    /// A squashed, rotated sphere with tiled UVs: rocks, shrubs, tree crowns, hills.
+    fn blob(&mut self, c: Vec3, scale: Vec3, yaw: f32, mat: &Handle<StandardMaterial>, uv_tiles: f32) {
+        let mut m = Sphere::new(1.0).mesh().uv(48, 24);
+        if let Some(VertexAttributeValues::Float32x2(uv)) = m.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
+            for t in uv.iter_mut() {
+                t[0] *= uv_tiles * 2.0;
+                t[1] *= uv_tiles;
+            }
+        }
+        self.put(
+            finish(m),
+            mat,
+            Transform::from_translation(c)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(scale),
+        );
+    }
+
+    /// Mediterranean cypress: a tall dark spindle.
+    fn cypress(&mut self, base: Vec3, height: f32, mat: &Handle<StandardMaterial>) {
+        let w = height * 0.11;
+        self.blob(base + Vec3::Y * height * 0.5, Vec3::new(w, height * 0.5, w), 0.0, mat, 6.0);
+    }
+
+    /// Olive-like tree: trunk and a cluster of crowns.
+    fn tree(&mut self, base: Vec3, size: f32, trunk: &Handle<StandardMaterial>, leaf: &Handle<StandardMaterial>, seed: f32) {
+        let trunk_mesh = finish(Cylinder::new(0.14 * size, 2.2 * size).mesh().resolution(16).build());
+        self.put(trunk_mesh, trunk, Transform::from_translation(base + Vec3::Y * 1.1 * size));
+        for i in 0..6 {
+            let a = seed + i as f32 * 1.05;
+            let off = Vec3::new(a.cos() * 1.1, 2.6 + (i % 3) as f32 * 0.45, a.sin() * 1.1) * size;
+            self.blob(base + off, Vec3::new(1.5, 1.0, 1.5) * size, a, leaf, 5.0);
+        }
     }
 
     fn sphere(&mut self, c: Vec3, r: f32, mat: &Handle<StandardMaterial>) {
@@ -430,6 +468,9 @@ fn setup_scene(
         rust: textured(&mut materials, &tex("brass"), Color::WHITE, 1.0),
         dirt: textured(&mut materials, &tex("dirt"), Color::srgb(0.9, 0.85, 0.75), 1.0),
         fabric: textured(&mut materials, &tex("fabric"), Color::srgb(0.9, 0.55, 0.45), 1.0),
+        cypress: textured(&mut materials, &tex("grass"), Color::srgb(0.16, 0.26, 0.12), 1.0),
+        leaf: textured(&mut materials, &tex("grass"), Color::srgb(0.38, 0.5, 0.2), 1.0),
+        hill: textured(&mut materials, &tex("grass"), Color::srgb(0.5, 0.55, 0.3), 1.0),
         white: materials.add(StandardMaterial {
             base_color: Color::srgb(0.9, 0.88, 0.84),
             perceptual_roughness: 0.35,
@@ -472,13 +513,25 @@ fn setup_scene(
     s.commands.spawn((
         FogVolume {
             fog_color: Color::srgb(1.0, 0.85, 0.65),
-            density_factor: knob("FOG", 0.012),
+            density_factor: knob("FOG", 0.008),
             scattering: 0.6,
             absorption: 0.05,
             scattering_asymmetry: 0.55,
             ..default()
         },
         Transform::from_translation(Vec3::new(0.0, 4.0, 0.0)).with_scale(Vec3::new(60.0, 10.0, 60.0)),
+    ));
+    // Dust in the house: this is what makes the sun beams through the openings visible.
+    s.commands.spawn((
+        FogVolume {
+            fog_color: Color::srgb(1.0, 0.92, 0.8),
+            density_factor: knob("DUST", 0.06),
+            scattering: 0.8,
+            absorption: 0.02,
+            scattering_asymmetry: 0.7,
+            ..default()
+        },
+        Transform::from_translation(Vec3::new(0.0, 1.6, -3.0)).with_scale(Vec3::new(8.0, 3.2, 6.0)),
     ));
 
     // ---- Ground ----
@@ -698,14 +751,53 @@ fn setup_scene(
     .into_iter()
     .enumerate()
     {
-        let mesh = finish(Sphere::new(1.0).mesh().uv(48, 24));
-        s.put(
-            mesh,
+        s.blob(
+            Vec3::new(rx, r * 0.3, rz),
+            Vec3::new(r * 1.3, r * 0.75, r),
+            i as f32 * 1.3,
             &m.rock,
-            Transform::from_translation(Vec3::new(rx, r * 0.3, rz))
-                .with_rotation(Quat::from_rotation_y(i as f32 * 1.3))
-                .with_scale(Vec3::new(r * 1.3, r * 0.75, r)),
+            2.0,
         );
+    }
+
+    // ---- Landscape: cypresses, olive trees, hedges, hills ----
+    for (x, z, h) in [
+        (-6.5, -9.0, 9.0),
+        (5.5, -10.0, 8.0),
+        (-9.5, -4.0, 7.0),
+        (9.5, -6.0, 6.5),
+        (-13.0, 9.0, 8.0),
+        (14.0, 12.0, 9.0),
+        (-22.0, -12.0, 10.0),
+        (20.0, -14.0, 9.5),
+        (-3.0, 26.0, 7.0),
+        (3.8, 27.0, 7.5),
+        (-30.0, 20.0, 9.0),
+        (32.0, 6.0, 9.0),
+    ] {
+        s.cypress(Vec3::new(x, 0.0, z), h, &m.cypress);
+    }
+    for (x, z, sz, seed) in [
+        (10.5, 5.5, 1.3, 0.3),
+        (-14.5, 4.0, 1.5, 1.9),
+        (12.0, -9.0, 1.7, 4.0),
+        (-16.0, -9.0, 1.6, 2.7),
+        (-10.0, 20.0, 1.4, 5.1),
+    ] {
+        s.tree(Vec3::new(x, 0.0, z), sz, &m.dark_wood, &m.leaf, seed);
+    }
+    // Clipped hedges along the terrace edge.
+    s.block(Vec3::new(-8.5, 0.0, 6.0), Vec3::new(-2.6, 0.75, 6.7), &m.leaf, 0.5);
+    s.block(Vec3::new(0.9, 0.0, 6.0), Vec3::new(8.5, 0.75, 6.7), &m.leaf, 0.5);
+    // Hills on the horizon.
+    for (x, z, sx, sy, sz) in [
+        (-420.0, -520.0, 420.0, 70.0, 160.0),
+        (180.0, -600.0, 520.0, 110.0, 200.0),
+        (650.0, -300.0, 260.0, 60.0, 260.0),
+        (-650.0, 100.0, 220.0, 50.0, 300.0),
+        (-120.0, 700.0, 500.0, 40.0, 150.0),
+    ] {
+        s.blob(Vec3::new(x, -sy * 0.35, z), Vec3::new(sx, sy, sz), 0.0, &m.hill, 40.0);
     }
     // CC0 glTF props from the Khronos sample assets (see ocak/showcase_assets.py).
     let model = |name: &str| {
