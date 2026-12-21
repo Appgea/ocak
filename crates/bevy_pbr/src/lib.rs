@@ -516,3 +516,6 @@ impl SyncComponent<RenderApp, PbrPlugin> for AmbientLight {
 impl SyncComponent<RenderApp, PbrPlugin> for ShadowFilteringMethod {
     type Target = Self;
 }
+
+/// Software-traced diffuse lighting for native raster views.
+pub mod software_probes;
