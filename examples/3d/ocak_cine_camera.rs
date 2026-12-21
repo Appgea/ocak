@@ -124,7 +124,7 @@ const VIEWS: &[View] = &[
     },
     View {
         name: "03_pan_1_30s_motion_blur",
-        shot_frame: 100,
+        shot_frame: 45,
         script: view_pan,
     },
     View {
@@ -156,6 +156,11 @@ const VIEWS: &[View] = &[
         name: "09_auto_exposure_spot",
         shot_frame: 200,
         script: view_auto_exposed,
+    },
+    View {
+        name: "10_iso_6400_grain",
+        shot_frame: 90,
+        script: view_iso_grain,
     },
 ];
 
@@ -208,10 +213,13 @@ fn view_pan(frame: u32, cam: &mut OcakCineCamera, tf: &mut Transform, scene: &Sc
         cam.shutter_speed_s = 1.0 / 30.0;
         cam.iso = 50.0;
         cam.focus = CineFocus::Target(scene.hero);
-        *tf = Transform::from_translation(CAMERA_START).looking_to(Vec3::new(0.35, 0.0, -1.0), Vec3::Y);
+        // Start 20 degrees to the left of straight ahead.
+        *tf = Transform::from_translation(CAMERA_START)
+            .with_rotation(Quat::from_rotation_y(20.0f32.to_radians()));
+    } else {
+        // Then pan right at 40 degrees a second.
+        tf.rotate_y(-(40.0f32.to_radians()) * FRAME_DT);
     }
-    // Pan at 40 degrees a second.
-    tf.rotate_y(-(40.0f32.to_radians()) * FRAME_DT * if frame > 0 { 1.0 } else { 0.0 });
 }
 
 fn view_pull_mid(frame: u32, cam: &mut OcakCineCamera, tf: &mut Transform, scene: &SceneRefs) {
@@ -256,7 +264,7 @@ fn view_anamorphic(frame: u32, cam: &mut OcakCineCamera, tf: &mut Transform, sce
             anamorphic_squeeze: 2.0,
             ..CineLens::default()
         };
-        // A wider lens keeps the same framing on a 2x anamorphic.
+        // A 2x anamorphic sees twice the width at the same focal length.
         cam.focal_length_mm = 85.0;
         reset_pose(tf);
     }
@@ -266,9 +274,22 @@ fn view_manual_over(frame: u32, cam: &mut OcakCineCamera, tf: &mut Transform, sc
     if frame == 0 {
         *cam = base_camera();
         cam.focus = CineFocus::Target(scene.hero);
-        // f/2.8, 1/48 s, ISO 100 is EV 7.6: four stops too much light for this scene.
+        // f/2.8, 1/48 s, ISO 100 is EV 8.6: 3.3 stops too much light for this scene.
         cam.aperture = 2.8;
         cam.shutter_speed_s = 1.0 / 48.0;
+        reset_pose(tf);
+    }
+}
+
+fn view_iso_grain(frame: u32, cam: &mut OcakCineCamera, tf: &mut Transform, scene: &SceneRefs) {
+    if frame == 0 {
+        *cam = base_camera();
+        cam.focus = CineFocus::Target(scene.hero);
+        // ISO 6400 is six stops over ISO 100, so the shutter is six stops shorter than at 1/60 s:
+        // the same EV 11.9 as the other views, and a lot of grain.
+        cam.aperture = 8.0;
+        cam.shutter_speed_s = 1.0 / 3840.0;
+        cam.iso = 6400.0;
         reset_pose(tf);
     }
 }
@@ -281,7 +302,8 @@ fn view_auto_exposed(frame: u32, cam: &mut OcakCineCamera, tf: &mut Transform, s
         cam.aperture = 2.8;
         cam.shutter_speed_s = 1.0 / 48.0;
         cam.exposure = CineExposure::Auto;
-        cam.metering = CineMetering::CenterWeighted;
+        // Spot: meter only the hero in the middle, not the dark backdrop.
+        cam.metering = CineMetering::Spot;
         cam.adapt_speed_up = 6.0;
         cam.adapt_speed_down = 6.0;
         reset_pose(tf);
@@ -631,6 +653,10 @@ fn drive_view(
     }
     runner.total_frames += 1;
 
+    if runner.current >= runner.views.len() {
+        // Everything is shot; the exit message is on its way.
+        return;
+    }
     let view = &VIEWS[runner.views[runner.current]];
     let interactive = !args.headless();
 
@@ -699,7 +725,7 @@ fn update_hud(
         CineExposure::Auto => format!("auto exposure, {:?} meter", cam.metering),
     };
     let (near, far) = cam.depth_of_field_limits_m();
-    let view = VIEWS[runner.views[runner.current]].name;
+    let view = VIEWS[runner.views[runner.current.min(runner.views.len() - 1)]].name;
     text.0 = format!(
         "{view}\n{:.0}mm  f/{:.1}  {shutter}  ISO {:.0}  {exposure}\nfocus {:.1} m  sharp from {:.1} m to {}",
         cam.focal_length_mm,

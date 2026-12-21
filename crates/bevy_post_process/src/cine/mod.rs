@@ -603,9 +603,9 @@ fn apply_cine_camera(
 
         // Lens faults. They are strongest wide open.
         let open = wide_open_factor(cine.aperture);
-        vignette.intensity = (cine.lens.vignette * 0.75 * open).min(1.0);
-        vignette.radius = 1.05;
-        vignette.smoothness = 2.5;
+        vignette.intensity = (cine.lens.vignette * 0.9 * open).min(1.0);
+        vignette.radius = 0.8;
+        vignette.smoothness = 2.0;
         vignette.color = Color::BLACK;
         aberration.intensity = cine.lens.chromatic_aberration * 0.006 * (0.35 + 0.65 * open);
 
