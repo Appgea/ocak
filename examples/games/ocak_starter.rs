@@ -46,6 +46,7 @@ const SPAWN: Vec3 = Vec3::new(0.0, 0.0, 5.0);
 /// How the program was started.
 #[derive(Resource, Clone)]
 struct Run {
+    motion: bool,
     /// Run the script and print the frame time.
     bench: bool,
     /// Write one PNG per view into this folder.
@@ -63,6 +64,7 @@ impl Run {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let run = Run {
+        motion: args.iter().any(|a| a == "--motion"),
         bench: args.iter().any(|a| a == "--bench"),
         shoot: args.iter().position(|a| a == "--shoot").and_then(|i| args.get(i + 1)).map(PathBuf::from),
         size: args
@@ -74,7 +76,7 @@ fn main() {
             .unwrap_or(DEFAULT_SIZE),
     };
     let scripted = run.scripted();
-    let motion = args.iter().any(|a| a == "--motion");
+    let motion = run.motion;
 
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(AssetPlugin {
@@ -171,6 +173,7 @@ fn grid_texture(images: &mut Assets<Image>) -> Handle<Image> {
 }
 
 fn setup_level(
+    run: Res<Run>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -258,6 +261,8 @@ fn setup_level(
         block(&mut commands, &mut meshes, brick.clone(), Vec3::new(x, h * 0.5, z), Quat::IDENTITY, Vec3::new(w, h, w * 0.8));
     }
 
+    // The daylight preset supplies its own sun.
+    if run.motion { return; }
     // The sun.
     commands.spawn((
         DirectionalLight { illuminance: 14_000.0, shadow_maps_enabled: true, color: Color::srgb(1.0, 0.95, 0.85), ..default() },
@@ -290,11 +295,12 @@ fn setup_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ma
 struct OffscreenTarget(Handle<Image>);
 
 fn setup_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>, run: Res<Run>) {
+    let distance = if run.motion { 3.6 } else { 5.4 };
     let mut camera = commands.spawn((
         Camera3d::default(),
         Camera { clear_color: ClearColorConfig::Default, ..default() },
         IsDefaultUiCamera,
-        OrbitCamera { pitch: -0.36, distance: 5.4, current_distance: 5.4, ..default() },
+        OrbitCamera { pitch: -0.36, distance, current_distance: distance, ..default() },
         Transform::from_translation(SPAWN + Vec3::new(0.0, 3.0, 5.0)).looking_at(SPAWN, Vec3::Y),
         DistanceFog {
             color: Color::srgb(0.6, 0.72, 0.85),
@@ -714,6 +720,7 @@ fn scripted_run(
             }
             if let Some(m) = motion {
                 println!("planted toe peak {:.3} cm, {} full-contact foot samples; ticks per clip {:?}", m.peak_cm, m.samples, m.clips);
+                println!("changing speed peak {:.3} cm, {} full-contact foot samples", m.changing_speed_cm, m.changing_speed_samples);
                 report.failed |= m.samples == 0;
             }
             match report.load_distance {

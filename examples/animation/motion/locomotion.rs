@@ -1,12 +1,30 @@
 pub const PLAYER_BONES: [&str; BONES] = [
-    "pelvis", "thigh_r", "calf_r", "foot_r", "ball_r", "thigh_l", "calf_l", "foot_l",
-    "ball_l", "spine_01", "spine_03", "upperarm_r", "lowerarm_r", "hand_r", "upperarm_l",
-    "lowerarm_l", "hand_l", "neck_01", "Head",
+    "pelvis",
+    "thigh_r",
+    "calf_r",
+    "foot_r",
+    "ball_r",
+    "thigh_l",
+    "calf_l",
+    "foot_l",
+    "ball_l",
+    "spine_01",
+    "spine_03",
+    "upperarm_r",
+    "lowerarm_r",
+    "hand_r",
+    "upperarm_l",
+    "lowerarm_l",
+    "hand_l",
+    "neck_01",
+    "Head",
 ];
 
 impl Library {
     pub fn locomotion(bytes: &[u8]) -> Self {
-        let mut words = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+        let mut words = bytes
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()));
         let mut frames = Vec::new();
         let mut features = Vec::new();
         let mut next = Vec::new();
@@ -42,37 +60,62 @@ impl Library {
                     yaw: yaws[t],
                 }
             };
+            let pose_index = |i: usize| if looped { i % cycle } else { i.min(cycle) };
             let sample = |i: usize| ClipSample {
                 root: root(i),
-                feet: [poses[i % cycle][3].p, poses[i % cycle][7].p],
-                hip: poses[i % cycle][0].p,
+                feet: [poses[pose_index(i)][3].p, poses[pose_index(i)][7].p],
+                hip: poses[pose_index(i)][0].p,
             };
             for i in 0..cycle {
                 frames.push(local(&poses[i]));
-                next.push(if i+1 < cycle { start+i+1 } else { match clip {
-                    4 => clip_starts[3], 5..=7 | 13 => 0, 11 => start+cycle, _ => start,
-                } });
-                features.push(sample(i).feature(sample(i + 1),
-                    HORIZONS.map(|h| root(i + (h / DT).round() as usize)), DT));
+                next.push(if i + 1 < cycle {
+                    start + i + 1
+                } else {
+                    match clip {
+                        4 => clip_starts[3],
+                        5..=7 | 13 => 0,
+                        11 => start + cycle,
+                        _ => start,
+                    }
+                });
+                features.push(sample(i).feature(
+                    sample(i + 1),
+                    HORIZONS.map(|h| root(i + (h / DT).round() as usize)),
+                    DT,
+                ));
             }
         }
         assert_eq!(clip_starts.len(), 14);
         let db = Database::new(&features[..clip_starts[11]]);
         let sole = global(&frames[0])[3].p.y;
-        Self { frames, features, next, db, flat_feet, clip_starts, sole }
+        Self {
+            frames,
+            features,
+            next,
+            db,
+            flat_feet,
+            clip_starts,
+            sole,
+        }
     }
 }
 
 /// Closed-form displacement of a critically damped velocity spring, with zero initial acceleration.
 pub fn predict(root: Vec3, yaw: f32, velocity: Vec3, wish: Vec3) -> [(Vec3, f32); 3] {
-    let target = if wish.length_squared() > 0.001 { wish.x.atan2(wish.z) } else { yaw };
+    let target = if wish.length_squared() > 0.001 {
+        wish.x.atan2(wish.z)
+    } else {
+        yaw
+    };
     let delta = target - yaw;
     let angle = delta.sin().atan2(delta.cos());
     HORIZONS.map(|t| {
         let rate = 14.0;
         let decay = (-rate * t).exp();
         let integral = (2.0 - (2.0 + rate * t) * decay) / rate;
-        (root + wish * t + (velocity - wish) * integral,
-         yaw + angle * (1.0 - (1.0 + rate * t) * decay))
+        (
+            root + wish * t + (velocity - wish) * integral,
+            yaw + angle * (1.0 - (1.0 + rate * t) * decay),
+        )
     })
 }

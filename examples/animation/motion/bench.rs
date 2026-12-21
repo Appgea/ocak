@@ -17,5 +17,6 @@ pub(super) fn cpu_bench(lib: &Library) {
             std::hint::black_box(lib.db.nearest(std::hint::black_box(&a.last_query)));
         }
     }
-    println!("{} database frames; search {:.3} us/query; 100 characters {:.4} ms/character ({:.3} ms/tick)",lib.frames.len(),start.elapsed().as_secs_f64()*1e6/3000.0,per,100.0*per);
+    println!("{} motion frames; search {:.3} us/query; 100 characters {:.4} ms/character ({:.3} ms/tick)",lib.frames.len(),start.elapsed().as_secs_f64()*1e6/3000.0,per,100.0*per);
 }
+
