@@ -334,3 +334,40 @@ fn calculate_cascade(
         texel_size: cascade_texel_size,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_math::Vec3;
+
+    #[test]
+    fn cascade_moves_in_whole_shadow_texels() {
+        let corners = [
+            Vec3A::new(1.0, -1.0, -1.0),
+            Vec3A::new(1.0, 1.0, -1.0),
+            Vec3A::new(-1.0, 1.0, -1.0),
+            Vec3A::new(-1.0, -1.0, -1.0),
+            Vec3A::new(8.0, -8.0, -8.0),
+            Vec3A::new(8.0, 8.0, -8.0),
+            Vec3A::new(-8.0, 8.0, -8.0),
+            Vec3A::new(-8.0, -8.0, -8.0),
+        ];
+        let project = |offset| {
+            calculate_cascade(
+                corners,
+                2048.0,
+                Mat4::IDENTITY,
+                Mat4::from_translation(Vec3::X * offset),
+            )
+        };
+        let origin = project(0.0);
+        let within_cell = project(0.75 * origin.texel_size);
+        let next_cell = project(1.25 * origin.texel_size);
+        assert_eq!(within_cell.clip_from_world, origin.clip_from_world);
+        let origin_x = origin.world_from_cascade.w_axis.x;
+        assert_eq!(
+            next_cell.world_from_cascade.w_axis.x - origin_x,
+            origin.texel_size
+        );
+    }
+}
