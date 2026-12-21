@@ -1,8 +1,9 @@
-//! Ocak landscape terrain: grass, rock and dirt blended by slope, height and shoreline.
-//! Rock is triplanar so cliffs do not stretch. Grass and dirt use top-down mapping with a second,
-//! larger sample to hide repetition. With `mode` 1 the surface is plain triplanar rock (boulders).
+//! Ocak landscape terrain. Five PBR layers (grass, rock, dirt, snow, scree) from texture arrays,
+//! blended by what erosion left behind: slope, flow, deposit, cut, concavity, altitude and a snow
+//! line with a slope check. Blending is height based, so rock pokes through soil like in a photo.
+//! Rock and scree are triplanar. With `mode` 1 the surface is plain triplanar rock (boulders).
 
-import bevy_pbr::render::mesh_view_bindings::view;
+import bevy_pbr::render::mesh_view_bindings::{view, lights};
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
@@ -20,18 +21,27 @@ import bevy_pbr::render::{
 };
 
 struct TerrainParams {
+    // Metres per texture repeat: x grass, y rock, z dirt, w snow.
     tiling: vec4<f32>,
+    // x scree, y rock detail, z large-scale variation, w half world size.
+    tiling2: vec4<f32>,
+    // x water level, y mode (0 terrain, 1 rock object), z snow line, w debug (1 no normal map, 2 flat).
     levels: vec4<f32>,
 }
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(100) var grass_diff: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var diff_tex: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var tex_sampler: sampler;
-@group(constants::MATERIAL_BIND_GROUP) @binding(102) var grass_nor: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(103) var rock_diff: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(104) var rock_nor: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(105) var dirt_diff: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(106) var dirt_nor: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(107) var<uniform> params: TerrainParams;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var nor_tex: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var arm_tex: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var maps_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var<uniform> params: TerrainParams;
+@group(constants::MATERIAL_BIND_GROUP) @binding(106) var colors_tex: texture_2d<f32>;
+
+const L_GRASS: i32 = 0;
+const L_ROCK: i32 = 1;
+const L_DIRT: i32 = 2;
+const L_SNOW: i32 = 3;
+const L_SCREE: i32 = 4;
 
 fn hash21(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2<f32>(123.34, 456.21));
@@ -50,7 +60,7 @@ fn vnoise(p: vec2<f32>) -> f32 {
 }
 
 fn fbm2(p: vec2<f32>) -> f32 {
-    return vnoise(p) * 0.6 + vnoise(p * 2.13 + 17.0) * 0.3 + vnoise(p * 4.7 + 5.0) * 0.1;
+    return vnoise(p) * 0.55 + vnoise(p * 2.13 + 17.0) * 0.3 + vnoise(p * 4.7 + 5.0) * 0.15;
 }
 
 fn unpack_normal(c: vec4<f32>) -> vec3<f32> {
@@ -59,46 +69,86 @@ fn unpack_normal(c: vec4<f32>) -> vec3<f32> {
     return vec3<f32>(v.x, -v.y, v.z);
 }
 
-struct Sampled {
+struct Layer {
     color: vec3<f32>,
-    // World space normal for this layer.
-    normal: vec3<f32>,
+    normal: vec3<f32>,   // world space
+    rough: f32,
+    ao: f32,
+    height: f32,
 }
 
-// Top-down sample. A second, rotated and larger sample breaks up repetition.
-fn sample_planar(diff: texture_2d<f32>, nor: texture_2d<f32>, wp: vec3<f32>, n: vec3<f32>, tile: f32) -> Sampled {
-    let uv_a = wp.xz / tile;
-    let uv_b = vec2<f32>(wp.x * 0.8 - wp.z * 0.6, wp.x * 0.6 + wp.z * 0.8) / (tile * 5.3) + 0.37;
-    let ca = textureSample(diff, tex_sampler, uv_a).rgb;
-    let cb = textureSample(diff, tex_sampler, uv_b).rgb;
-    let na = unpack_normal(textureSample(nor, tex_sampler, uv_a));
-    let nb = unpack_normal(textureSample(nor, tex_sampler, uv_b));
-    // Detail times macro, kept at the mean brightness.
-    let color = ca * mix(vec3<f32>(1.0), cb * 1.35, 0.55);
-    let t = normalize(vec3<f32>(na.xy + nb.xy * 0.45, na.z));
-    // Whiteout blend with the geometric normal, top-down projection.
+// One planar (top-down) sample of a layer.
+fn layer_planar(layer: i32, wp: vec3<f32>, n: vec3<f32>, tile: f32, rot: f32) -> Layer {
+    let c = cos(rot);
+    let s = sin(rot);
+    let q = vec2<f32>(wp.x * c - wp.z * s, wp.x * s + wp.z * c) / tile;
+    let col = textureSample(diff_tex, tex_sampler, q, layer).rgb;
+    let arm = textureSample(arm_tex, tex_sampler, q, layer).rgb;
+    var t = unpack_normal(textureSample(nor_tex, tex_sampler, q, layer));
+    // Undo the layer rotation of the tangent xy, then whiteout with the geometric normal.
+    t = vec3<f32>(t.x * c + t.y * s, -t.x * s + t.y * c, t.z);
     let tn = vec3<f32>(t.xy + n.xz, abs(t.z) * n.y);
-    return Sampled(color, tn.xzy);
+    return Layer(col, normalize(tn.xzy), arm.g, arm.r, arm.b);
 }
 
-fn sample_triplanar(diff: texture_2d<f32>, nor: texture_2d<f32>, wp: vec3<f32>, n: vec3<f32>, tile: f32) -> Sampled {
-    var w = pow(abs(n), vec3<f32>(5.0));
+// Triplanar sample of a layer. Whiteout normals (Ben Golus).
+fn layer_triplanar(layer: i32, wp: vec3<f32>, n: vec3<f32>, tile: f32) -> Layer {
+    var w = pow(abs(n), vec3<f32>(6.0));
     w = w / (w.x + w.y + w.z);
     let ux = wp.zy / tile;
     let uy = wp.xz / tile;
     let uz = wp.xy / tile;
-    let cx = textureSample(diff, tex_sampler, ux).rgb;
-    let cy = textureSample(diff, tex_sampler, uy).rgb;
-    let cz = textureSample(diff, tex_sampler, uz).rgb;
-    var tx = unpack_normal(textureSample(nor, tex_sampler, ux));
-    var ty = unpack_normal(textureSample(nor, tex_sampler, uy));
-    var tz = unpack_normal(textureSample(nor, tex_sampler, uz));
-    // Whiteout blend (Ben Golus).
+    let cx = textureSample(diff_tex, tex_sampler, ux, layer).rgb;
+    let cy = textureSample(diff_tex, tex_sampler, uy, layer).rgb;
+    let cz = textureSample(diff_tex, tex_sampler, uz, layer).rgb;
+    let ax = textureSample(arm_tex, tex_sampler, ux, layer).rgb;
+    let ay = textureSample(arm_tex, tex_sampler, uy, layer).rgb;
+    let az = textureSample(arm_tex, tex_sampler, uz, layer).rgb;
+    var tx = unpack_normal(textureSample(nor_tex, tex_sampler, ux, layer));
+    var ty = unpack_normal(textureSample(nor_tex, tex_sampler, uy, layer));
+    var tz = unpack_normal(textureSample(nor_tex, tex_sampler, uz, layer));
     tx = vec3<f32>(tx.xy + n.zy, abs(tx.z) * n.x);
     ty = vec3<f32>(ty.xy + n.xz, abs(ty.z) * n.y);
     tz = vec3<f32>(tz.xy + n.xy, abs(tz.z) * n.z);
     let world_n = normalize(tx.zyx * w.x + ty.xzy * w.y + tz.xyz * w.z);
-    return Sampled(cx * w.x + cy * w.y + cz * w.z, world_n);
+    let arm = ax * w.x + ay * w.y + az * w.z;
+    return Layer(cx * w.x + cy * w.y + cz * w.z, world_n, arm.g, arm.r, arm.b);
+}
+
+fn layer_mean(layer: i32) -> vec3<f32> {
+    return textureSampleLevel(diff_tex, tex_sampler, vec2<f32>(0.5), layer, 10.0).rgb;
+}
+
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(hash21(p), hash21(p + vec2<f32>(37.7, 11.3)));
+}
+
+// Top view of a pine and oak forest: crowns of about 7 m on a jittered grid. Returns coverage,
+// light (sun side bright), and a per tree tint. Only used far away, where meshes are gone.
+fn crowns(p: vec2<f32>, density: f32, sun_xz: vec2<f32>) -> vec3<f32> {
+    let cell = floor(p / 7.0);
+    var cover = 0.0;
+    var light = 0.5;
+    var tint = 0.5;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let c = cell + vec2<f32>(f32(dx), f32(dy));
+            let r = hash22(c);
+            if (r.x > density) { continue; }
+            let jitter = hash22(c + 5.5);
+            let center = (c + 0.2 + 0.6 * jitter) * 7.0;
+            let radius = 2.6 + 2.6 * r.y;
+            let off = (p - center) / radius;
+            let d = length(off);
+            let cov = 1.0 - smoothstep(0.62, 1.0, d);
+            if (cov > cover) {
+                cover = cov;
+                light = clamp(0.5 + 0.5 * dot(off, sun_xz) - 0.25 * d, 0.0, 1.0);
+                tint = r.y;
+            }
+        }
+    }
+    return vec3<f32>(cover, light, tint);
 }
 
 @fragment
@@ -112,78 +162,141 @@ fn fragment(
     let n = normalize(in.world_normal);
     let slope = 1.0 - n.y;
     let height = wp.y - params.levels.x;
-
-    let patch_noise = fbm2(wp.xz / params.tiling.w);
-    let fine_noise = vnoise(wp.xz * 0.35);
-
-    // Always sample everything so derivatives stay valid.
-    let g0 = sample_planar(grass_diff, grass_nor, wp, n, params.tiling.x);
-    let r0 = sample_triplanar(rock_diff, rock_nor, wp, n, params.tiling.y);
-    let d0 = sample_planar(dirt_diff, dirt_nor, wp, n, params.tiling.z);
-
-    // Far away a repeating tile shows as a grid even at its lowest mips. Fade each layer to its
-    // mean colour, then bring back variation at a scale that suits the distance.
     let eye_dist = length(view.world_position.xyz - wp);
-    let far = smoothstep(30.0, 260.0, eye_dist);
-    let mean_g = textureSampleLevel(grass_diff, tex_sampler, vec2<f32>(0.5), 12.0).rgb;
-    let mean_r = textureSampleLevel(rock_diff, tex_sampler, vec2<f32>(0.5), 12.0).rgb;
-    let mean_d = textureSampleLevel(dirt_diff, tex_sampler, vec2<f32>(0.5), 12.0).rgb;
-    let macro_a = 0.6 + 0.8 * fbm2(wp.xz * 0.011);
-    let strata = fbm2(vec2<f32>((wp.x + wp.z) * 0.05, wp.y * 0.11)) * 0.6 + vnoise(vec2<f32>((wp.x - wp.z) * 0.9, wp.y * 0.35)) * 0.4;
-    let macro_r = 0.62 + 0.76 * strata;
-    let g = Sampled(mix(g0.color, mean_g * macro_a, far), g0.normal);
-    let r = Sampled(mix(r0.color, mean_r * macro_r, far), r0.normal);
-    let d = Sampled(mix(d0.color, mean_d * macro_a, far), d0.normal);
+    let is_object = params.levels.y > 0.5;
 
-    var rock_w = smoothstep(0.17, 0.33, slope + (patch_noise - 0.5) * 0.10 + (fine_noise - 0.5) * 0.03);
-    // Bare rock high up, even on gentle ground.
-    rock_w = max(rock_w, smoothstep(210.0, 330.0, height + (patch_noise - 0.5) * 80.0) * 0.8);
-    // Dirt: the beach and wet bank, plus patches in the meadow.
-    var dirt_w = 1.0 - smoothstep(0.2, 2.2, height + (patch_noise - 0.5) * 2.0);
+    // Erosion maps: flow, deposit, cut, concave.
+    let map_uv = clamp((wp.xz + params.tiling2.w) / (2.0 * params.tiling2.w), vec2<f32>(0.0), vec2<f32>(1.0));
+    let maps = textureSample(maps_tex, tex_sampler, map_uv);
+    // Outside the world the maps would be the edge texels stretched outward, which draws stripes.
+    let outside = max(abs(wp.x), abs(wp.z)) - params.tiling2.w;
+    let in_world = 1.0 - smoothstep(0.0, 80.0, outside);
+    let flow = maps.r * in_world;
+    let deposit = maps.g * in_world;
+    let cut = maps.b * in_world;
+    let concave = mix(0.5, maps.a, in_world);
+
+    let patch_noise = fbm2(wp.xz / params.tiling2.z);
+    let fine_noise = vnoise(wp.xz * 0.35);
+    let big_noise = fbm2(wp.xz * 0.0045 + 3.0);
+
+    // ---- layers. Always sample everything so derivatives stay valid.
+    let g0 = layer_planar(L_GRASS, wp, n, params.tiling.x, 0.0);
+    let g1 = layer_planar(L_GRASS, wp, n, params.tiling.x * 4.7, 0.9);
+    let d0 = layer_planar(L_DIRT, wp, n, params.tiling.z, 0.4);
+    let s0 = layer_planar(L_SNOW, wp, n, params.tiling.w, 0.0);
+    let c0 = layer_triplanar(L_SCREE, wp, n, params.tiling2.x);
+    let r0 = layer_triplanar(L_ROCK, wp, n, params.tiling.y);
+    let r1 = layer_triplanar(L_ROCK, wp, n, params.tiling2.y);
+
+    // Far away a repeating tile shows as a grid even at its lowest mip. Fade the small layers to
+    // their mean colour, and bring back variation at a scale that suits the distance.
+    let far = smoothstep(25.0, 220.0, eye_dist);
+    let macro_a = 0.62 + 0.76 * fbm2(wp.xz * 0.011);
+    let macro_b = 0.7 + 0.6 * fbm2(wp.xz * 0.037 + 9.0);
+    var g_col = mix(g0.color * mix(vec3<f32>(1.0), g1.color * 1.5, 0.45), layer_mean(L_GRASS) * macro_a * macro_b, far);
+    var d_col = mix(d0.color, layer_mean(L_DIRT) * macro_a, far);
+    let s_col = mix(s0.color, layer_mean(L_SNOW), far);
+    let c_col = mix(c0.color, layer_mean(L_SCREE) * macro_b, far * 0.8);
+
+    // Rock: big photo-scanned tile plus a finer one for close ups. Strata: bands that follow
+    // altitude, wobbled by noise, like the layers the erosion treated as hard and soft.
+    let wob = fbm2(wp.xz * 0.004) * 60.0 + fbm2(wp.xz * 0.02) * 9.0;
+    let band = 0.5 + 0.5 * sin((wp.y + wob) / 19.0 * 6.2831853);
+    let band2 = 0.5 + 0.5 * sin((wp.y * 0.7 + wob * 1.3) / 41.0 * 6.2831853 + 1.3);
+    let strata = 0.9 + 0.2 * mix(band, band2, 0.5);
+    let warm = mix(vec3<f32>(0.94, 0.97, 1.03), vec3<f32>(1.08, 1.0, 0.9), smoothstep(0.3, 0.9, band2 * band));
+    var r_col = mix(r0.color * mix(vec3<f32>(1.0), r1.color * 1.6, 0.4), layer_mean(L_ROCK) * 1.05, far * 0.5);
+    // The scan is mossy and green. Rock gets greyer with height and with steepness.
+    let luma = dot(r_col, vec3<f32>(0.3, 0.55, 0.15));
+    let grey = vec3<f32>(luma) * vec3<f32>(1.02, 1.0, 0.98);
+    let mossy = (1.0 - smoothstep(60.0, 260.0, height)) * (1.0 - smoothstep(0.25, 0.55, slope));
+    r_col = mix(grey, r_col, 0.25 + 0.55 * mossy * big_noise);
+    r_col = r_col * strata * warm * 1.25;
+
+    // ---- weights
+    // Rock: steep ground, ground the water cut down to bedrock, and the high peaks.
+    var rock_w = smoothstep(0.20, 0.36, slope + (patch_noise - 0.5) * 0.10 + (fine_noise - 0.5) * 0.03);
+    rock_w = max(rock_w, cut * smoothstep(0.06, 0.2, slope) * 0.9);
+    rock_w = max(rock_w, smoothstep(230.0, 360.0, height + (patch_noise - 0.5) * 70.0) * 0.8);
+    // Scree: loose stones at the foot of slopes where the soil settled, and on mid slopes.
+    var scree_w = smoothstep(0.12, 0.30, slope) * (1.0 - smoothstep(0.34, 0.5, slope));
+    scree_w = scree_w * (0.35 + 0.65 * max(deposit * 2.0, smoothstep(0.5, 0.7, concave))) * (1.0 - rock_w * 0.6);
+    scree_w = max(scree_w, deposit * smoothstep(0.05, 0.18, slope) * 0.8);
+    // Dirt: stream beds, the beach, and bare patches in the meadow.
+    var dirt_w = max(smoothstep(0.30, 0.75, flow) * (1.0 - smoothstep(0.15, 0.3, slope)), 1.0 - smoothstep(0.2, 2.4, height + (patch_noise - 0.5) * 2.0));
     dirt_w = max(dirt_w, smoothstep(0.66, 0.80, patch_noise) * 0.35);
-    dirt_w = dirt_w * (1.0 - rock_w);
-    var grass_w = max(1.0 - rock_w - dirt_w, 0.0);
-
-    if (params.levels.y > 0.5) {
-        rock_w = 1.0;
-        dirt_w = 0.0;
-        grass_w = 0.0;
+    // Snow above a line, thinner on steep faces, deeper in hollows.
+    let line = params.levels.z + (big_noise - 0.5) * 70.0 - (concave - 0.5) * 90.0;
+    let snow_w = smoothstep(line - 20.0, line + 35.0, height) * (1.0 - smoothstep(0.30, 0.62, slope + (fine_noise - 0.5) * 0.08));
+    // Grass thins out with altitude (alpine meadows end).
+    var grass_w = 1.0 - smoothstep(130.0, 230.0, height + (patch_noise - 0.5) * 60.0);
+    grass_w = grass_w * (1.0 - smoothstep(0.16, 0.30, slope));
+    var w = vec4<f32>(grass_w, rock_w, dirt_w, scree_w);
+    var wsnow = snow_w;
+    if (is_object) {
+        w = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+        wsnow = 0.0;
     }
 
-    // Height blend: brighter texels win the border, so transitions look organic.
-    let hg = dot(g.color, vec3<f32>(0.33)) * 0.5;
-    let hr = dot(r.color, vec3<f32>(0.33)) * 0.5;
-    let hd = dot(d.color, vec3<f32>(0.33)) * 0.5;
-    let a_g = grass_w + hg * grass_w;
-    let a_r = rock_w + hr * rock_w;
-    let a_d = dirt_w + hd * dirt_w;
-    let top = max(a_g, max(a_r, a_d)) - 0.5;
-    var bw = vec3<f32>(max(a_g - top, 0.0), max(a_r - top, 0.0), max(a_d - top, 0.0));
-    bw = bw / max(bw.x + bw.y + bw.z, 0.0001);
+    // Height blend. Each layer's own height decides who wins near a border.
+    let hg = g0.height * 0.7 + 0.15;
+    let hr = r0.height * 0.9 + (r1.height - 0.5) * 0.4;
+    let hd = d0.height;
+    let hs = c0.height;
+    let hsn = 0.6 + (s0.height - 0.5) * 0.4;
+    var a = vec4<f32>(w.x * (0.5 + hg), w.y * (0.5 + hr), w.z * (0.5 + hd), w.w * (0.5 + hs));
+    a = a * (1.0 - wsnow);
+    var a_s = wsnow * (0.5 + hsn);
+    let top = max(max(max(a.x, a.y), max(a.z, a.w)), a_s) - 0.32;
+    var bw = vec4<f32>(max(a.x - top, 0.0), max(a.y - top, 0.0), max(a.z - top, 0.0), max(a.w - top, 0.0));
+    var bs = max(a_s - top, 0.0);
+    let bsum = max(bw.x + bw.y + bw.z + bw.w + bs, 0.0001);
+    bw = bw / bsum;
+    bs = bs / bsum;
 
-    // The scanned grass is leaf litter and reads tan. Push it toward living green, tone the pale
-    // rock down, and warm the dirt.
-    let g_col = g.color * mix(vec3<f32>(0.68, 1.25, 0.55), vec3<f32>(0.52, 1.02, 0.42), far);
-    let r_col = r.color * vec3<f32>(0.52, 0.52, 0.54);
-    let d_col = d.color * vec3<f32>(0.78, 0.76, 0.70);
-    var albedo = g_col * bw.x + r_col * bw.y + d_col * bw.z;
-    var normal = normalize(g.normal * bw.x + r.normal * bw.y + d.normal * bw.z);
+    // Tints: live greens for the meadow, a dry warm patch, wet dark banks.
+    let macro_tint = mix(vec3<f32>(0.80, 1.0, 0.62), vec3<f32>(1.12, 1.02, 0.78), patch_noise);
+    g_col = g_col * vec3<f32>(0.78, 1.18, 0.62) * macro_tint;
+    d_col = d_col * vec3<f32>(0.85, 0.8, 0.74);
+    let c_tint = c_col * vec3<f32>(0.9, 0.9, 0.92);
 
-    // Tint: lush greens for the meadow, cooler greys for rock, wet dark sand at the water line.
-    let macro_tint = mix(vec3<f32>(0.92, 1.0, 0.75), vec3<f32>(1.1, 1.02, 0.8), patch_noise);
-    albedo = albedo * mix(vec3<f32>(1.0), macro_tint, bw.x);
-    albedo = albedo * mix(vec3<f32>(1.0), vec3<f32>(0.95, 0.97, 1.0), bw.y);
-    let wet = 1.0 - smoothstep(0.0, 1.4, height);
-    albedo = albedo * mix(1.0, 0.45, wet);
+    var albedo = g_col * bw.x + r_col * bw.y + d_col * bw.z + c_tint * bw.w + s_col * 1.05 * bs;
+    var normal = normalize(g0.normal * bw.x + mix(r0.normal, r1.normal, 0.3) * bw.y + d0.normal * bw.z + c0.normal * bw.w + s0.normal * bs);
+    var rough = g0.rough * bw.x + r0.rough * bw.y + d0.rough * bw.z + c0.rough * bw.w + 0.75 * bs;
+    var ao = g0.ao * bw.x + r0.ao * bw.y + d0.ao * bw.z + c0.ao * bw.w + 1.0 * bs;
+
+    // Far forest: crowns drawn on the ground, once the tree meshes are gone.
+    let ground_far = textureSample(colors_tex, tex_sampler, map_uv);
+    let canopy_fade = smoothstep(520.0, 1150.0, eye_dist) * (1.0 - bs) * select(1.0, 0.0, is_object) * in_world;
+    if (canopy_fade > 0.001 && ground_far.a > 0.02) {
+        let sun = lights.directional_lights[0].direction_to_light;
+        let cr = crowns(wp.xz, ground_far.a, normalize(sun.xz + vec2<f32>(0.0001)));
+        let leaf = mix(vec3<f32>(0.035, 0.075, 0.022), vec3<f32>(0.075, 0.13, 0.03), cr.z);
+        let crown_col = leaf * (0.55 + 0.9 * cr.y);
+        let under = albedo * 0.35;
+        albedo = mix(albedo, mix(under, crown_col, cr.x), canopy_fade);
+        rough = mix(rough, 0.95, canopy_fade * cr.x);
+    }
+
+    // Shoreline wetness: dark, smooth band just above the water, wobbling like waves lap it.
+    let lap = (patch_noise - 0.5) * 1.2 + 0.25 * sin(wp.x * 0.3 + wp.z * 0.2);
+    let wet = (1.0 - smoothstep(0.0, 1.5, height + lap)) * (1.0 - bs);
+    albedo = albedo * mix(1.0, 0.42, wet);
+    rough = mix(rough, 0.35, wet * 0.8);
+    // Streams leave the ground damp.
+    let damp = smoothstep(0.55, 0.95, flow) * (1.0 - bs) * 0.45;
+    albedo = albedo * mix(1.0, 0.72, damp);
 
     pbr_input.material.base_color = vec4<f32>(select(albedo, vec3<f32>(0.4), params.levels.w > 1.5), 1.0);
-    pbr_input.material.perceptual_roughness = mix(mix(0.92, 0.82, bw.y), 0.9, bw.z) * mix(1.0, 0.55, wet);
+    pbr_input.material.perceptual_roughness = clamp(rough, 0.3, 1.0);
     // Normal map detail averages out with distance; keeping it only adds shimmer and a grid.
-    let detail = 1.0 - smoothstep(80.0, 450.0, eye_dist);
+    let detail = 1.0 - smoothstep(110.0, 600.0, eye_dist);
     pbr_input.N = normalize(select(mix(n, normal, detail), n, params.levels.w > 0.5));
-    // Cheap cavity: crevices in the normal map and steep faces catch less ambient light.
-    let cavity = clamp(0.75 + 0.25 * pbr_input.N.y, 0.0, 1.0);
-    pbr_input.diffuse_occlusion = vec3<f32>(mix(1.0, cavity, 0.7));
+    // Ambient occlusion: the layers' own, hollows, and steep faces catch less sky.
+    let hollow = mix(0.62, 1.0, smoothstep(0.35, 0.62, 1.0 - max(concave - 0.5, 0.0) * 1.6));
+    let cavity = clamp(0.8 + 0.2 * pbr_input.N.y, 0.0, 1.0) * hollow;
+    pbr_input.diffuse_occlusion = vec3<f32>(mix(1.0, cavity * mix(1.0, ao, 0.8 * detail), 0.85));
 
     pbr_input.material.base_color = alpha_discard(
         pbr_input.material.flags,
