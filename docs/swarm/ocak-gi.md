@@ -1,4 +1,4 @@
-﻿# Diffuse bounce lighting without hardware ray tracing
+# Diffuse bounce lighting without hardware ray tracing
 
 Ocak can light a raster room from an emissive mesh or reflected sunlight using a software-updated irradiance volume.
 
@@ -36,8 +36,12 @@ $env:CARGO_BUILD_JOBS='6'
 $env:RUSTC_WRAPPER='sccache'
 cargo build --example ocak_gi --no-default-features --features ocak,png
 $exe='target/debug/examples/ocak_gi.exe'
+git fetch origin swarm/ocak-solari
 python ocak/gi_compare.py $exe target/gi-vulkan
-python ocak/gi_compare.py $exe target/gi-dx12 --backend dx12
+$env:WGPU_BACKEND='dx12'
+& $exe --scene panels --frames 96 --bench --shoot target/gi-dx12
+$env:WGPU_BACKEND='vulkan'
+& $exe --reference --frames 128 --bench --shoot target/gi-path
 ```
 
 Each raster run disables the ray-query device feature and checks the resulting device. The switch `--solari` selects the stock realtime ray tracer. The switch `--reference` runs the hardware path tracer. The comparison script uses the reference harness's converged 320 × 192 PNGs from commit `f3a1d6c7d`. All captures use the same procedural room, camera, projection, exposure and display transform. The sun uses raster shadow maps in the two raster runs. No downloaded scene assets are needed.
