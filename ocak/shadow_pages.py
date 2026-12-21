@@ -331,6 +331,7 @@ class Probe:
         self.last_actor = 0.0
 
     def reset(self):
+        self.last_inputs = None
         self.slots = {}
         self.free = list(reversed(range(POOL**2)))
 
@@ -383,7 +384,7 @@ class Probe:
             # The fixture has one movable caster and a fixed sun. These values
             # completely identify the depth and shadow inputs for this view.
             inputs = (tuple(eye), tuple(aim), actor)
-            if not redraw and inputs == getattr(self, "last_inputs", None):
+            if not redraw and inputs == self.last_inputs:
                 counts = dict(
                     mark_ms=0.0,
                     requested=self.visible_pages,
