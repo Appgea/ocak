@@ -14,7 +14,7 @@ pub fn sun() -> (DirectionalLight, CascadeShadowConfig) {
         DirectionalLight {
             illuminance: 20000.0,
             shadow_maps_enabled: true,
-            soft_shadow_size: Some(10.0),
+            soft_shadow_size: Some(3.0),
             contact_shadows_enabled: true,
             ..Default::default()
         },

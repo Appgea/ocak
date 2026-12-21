@@ -1,6 +1,6 @@
 # Raster sunset shadows
 
-The daylight preset reduced motion error on the test house wall by 70%. A separate virtual shadow prototype drew finer distant detail, with more shimmer on moving edges.
+The daylight preset gave the test house 41% less shadow motion error than upstream PCSS at the same light size. A separate virtual shadow prototype drew finer distant detail, with more shimmer on moving edges.
 
 Decided: use the existing cascade stabilization, blend band, PCSS shader and contact ray march as the starting point. The scene uses generated geometry and a generated alpha mask. It needs no downloaded assets.
 
@@ -32,7 +32,7 @@ commands.spawn((
 commands.spawn((Camera3d::default(), bevy::daylight::camera_shadows()));
 ```
 
-The preset sets a 20,000 lux sun, four cascades from a first split at 16 m to a final split at 2,100 m, and a 20% blend band. Its PCSS size is 10. Its screen-space contact ray is 20 cm long with 5 cm assumed thickness and 12 steps. The camera component enables the required depth prepass. To diagnose acne or separated feet on a suspect surface, change one setting at a time with `--depth-bias N` or `--normal-bias N`. To vary the penumbra, use `--soft-size N`.
+The preset sets a 20,000 lux sun, four cascades from a first split at 16 m to a final split at 2,100 m, and a 20% blend band. Its PCSS size is 3. Its screen-space contact ray is 20 cm long with 5 cm assumed thickness and 12 steps. The camera component enables the required depth prepass. To diagnose acne or separated feet on a suspect surface, change one setting at a time with `--depth-bias N` or `--normal-bias N`. To vary the penumbra, use `--soft-size N`.
 
 The yard looks over the fence at the house. The shift view translates both eye and target 2.5 cm to the right. The valley looks along the distant rows of buildings. Each view warms up for 40 frames and measures 60. The GPU frame time spans the first and last recorded GPU timestamp. The allocator reading counts live allocations reported by wgpu. Driver overhead and allocations outside that allocator are excluded.
 
@@ -40,7 +40,7 @@ The yard looks over the fence at the house. The shift view translates both eye a
 
 The RTX 4080 rendered all three Vulkan views at 1920 × 1080. The native cascade regression passed in isolation. Each table cell below contains two independent run medians from a serial A B B A comparison. Each median covers 180 measured frames. Other swarm jobs used the GPU during these trials.
 
-[Download all 28 native timing and memory readings](shots/ocak-shadows/native-timings.csv).
+[Download all 36 native timing and memory readings](shots/ocak-shadows/native-timings.csv).
 
 | Comparison | A: GPU frame ms | B: GPU frame ms | A → B: wgpu allocation MiB |
 | --- | ---: | ---: | ---: |
@@ -72,20 +72,28 @@ The `--no-snap` control restores the fractional light-space offset after the eng
 ![Native PCF through a camera move](shots/ocak-shadows/native-motion.png)
 ![Native upstream daylight through a camera move](shots/ocak-shadows/native-daylight-motion.png)
 
-The new non-temporal directional PCSS filter keeps its eight weighted taps fixed in light space. The blocker search still adjusts the sampling radius. Temporal filtering still uses its rotating pattern. With the new filter and contacts, the same wall's mean motion error fell from 3.186 to 0.942 and its 95th percentile from 16.148 to 3.735. The figure's foot loses most of the speckle. Some bands appear along the long ground shadow.
+The new non-temporal directional PCSS filter keeps its eight weighted taps fixed in light space. The blocker search still adjusts the sampling radius. Temporal filtering still uses its rotating pattern. At light size 10 with the new filter and contacts, the same wall's mean motion error fell from 3.186 to 0.942 and its 95th percentile from 16.148 to 3.735. The figure's foot loses most of the speckle. Some bands appear along the long ground shadow.
 
 In a separate A B B A run, the upstream filter took 1.397 and 1.110 GPU ms per frame. The fixed filter took 1.165 and 1.870 GPU ms. Both allocated 143.66 MiB. The timing spread is too large to claim a speed change. For this isolated comparison the benchmark executable differed only in its embedded shadow shader.
 
-With the fixed shader, the blended PCF comparison measured 0.4905 and 2.3235 GPU ms against 0.6656 and 0.9411 for PCSS. In the contact-ray comparison, PCSS alone took 0.7342 and 0.6963 GPU ms. Adding contacts took 0.8223 and 0.8131 GPU ms and raised live allocations from 135.13 to 143.66 MiB. Peak dedicated process memory rose from 500.68 to 504.26 MiB. Contacts darken the fence crossbars but leave stippling around thin slats.
+With the fixed shader at light size 10, the blended PCF comparison measured 0.4905 and 2.3235 GPU ms against 0.6656 and 0.9411 for PCSS. In the contact-ray comparison, PCSS alone took 0.7342 and 0.6963 GPU ms. Adding contacts took 0.8223 and 0.8131 GPU ms and raised live allocations from 135.13 to 143.66 MiB. Peak dedicated process memory rose from 500.68 to 504.26 MiB. Contacts darken the fence crossbars but leave stippling around thin slats.
 
 ![Old and new PCSS on the figure](shots/ocak-shadows/native-kernel.png)
 ![Old and new PCSS on the wall](shots/ocak-shadows/native-kernel-wall.png)
 ![Light-space PCSS through the same camera move](shots/ocak-shadows/native-fixed-motion.png)
 ![Fence crossbars with and without contact rays](shots/ocak-shadows/native-contact-fence.png)
 
-In the 268 × 118 fence crop, 20 cm rays with 5 cm assumed thickness darkened 2,558 pixels by over ten RGB levels. Shortening the rays to 10 cm with 2.5 cm thickness left only 39 such pixels. The 16 cm and 4 cm settings left 2,310 pixels and still showed stippling. The preset keeps 20 cm to pick up the crossbars. To compare in your scene, run the example with `--daylight --contact-length 0.16 --contact-thickness 0.04`.
+In the 268 × 118 fence crop, 20 cm rays with 5 cm assumed thickness darkened 2,558 pixels by over ten RGB levels. Shortening the rays to 10 cm with 2.5 cm thickness left only 39 such pixels. The 16 cm and 4 cm settings left 2,310 pixels and still showed stippling. The preset keeps 20 cm to pick up the crossbars. To compare in your scene, run the example with `--daylight --soft-size 10 --contact-length 0.16 --contact-thickness 0.04`.
 
 ![Fence contacts at three ray lengths and thicknesses](shots/ocak-shadows/native-contact-length.png)
+
+Light size 10 spread the figure’s ground shadow into visible bands. Light size 0.1 left a hard edge along its length. The preset uses size 3 to keep the feet attached and soften the farther edge. With contacts, its mean wall motion error fell from upstream’s 1.725 to 1.017/255. Its 95th percentile fell from 8.574 to 4.139. Reproduce this strip with `--soft-size 0.1`, `--soft-size 3` and `--soft-size 10`.
+
+At size 3, blended PCF measured 0.733 and 0.747 GPU ms against 0.878 and 0.939 for PCSS. In the contact-ray comparison, PCSS alone took 0.773 and 0.895 GPU ms. The full preset took 1.528 and 1.435 GPU ms and used 143.66 MiB of live wgpu allocations. PCSS alone used 135.13 MiB.
+
+![Character shadow with three PCSS light sizes](shots/ocak-shadows/native-light-size.png)
+![Upstream filter at size 3 through the camera move](shots/ocak-shadows/native-upstream-size3-motion.png)
+![Final preset through the camera move](shots/ocak-shadows/native-preset-motion.png)
 
 ## Virtual pages on the RTX 4080
 
