@@ -82,8 +82,14 @@ const CHUNK_SIZE: f32 = WORLD / CHUNKS as f32;
 const WATER_Y: f32 = 0.0;
 /// Distances at which a terrain chunk drops to the next level of detail.
 const LOD_DISTANCES: [f32; 3] = [260.0, 620.0, 1300.0];
-/// Snow starts around this altitude (metres), with noise and a slope check.
-const SNOW_LINE: f32 = 340.0;
+/// Snow starts around this altitude (metres above the lake), with noise, wind and a slope check.
+const SNOW_LINE: f32 = 1050.0;
+/// Trees thin out around this altitude and stop about 150 m above it.
+const TREE_LINE: f32 = 640.0;
+/// The coarse "regional" world: a much larger square (28 km) with 28 m cells. It is eroded once
+/// and gives the near world its big valleys and the far ring its mountains.
+const REG_HALF: f32 = 14336.0;
+const REG_CELL: f32 = REG_HALF * 2.0 / (GRID as f32 - 1.0);
 /// Grass is baked in cells of this size.
 const GRASS_CELL: f32 = 32.0;
 const GRASS_RADIUS: f32 = 150.0;
@@ -154,51 +160,71 @@ fn fbm_eroded(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
     sum
 }
 
-/// Ridged fBm in [0, ~1]: sharp crests, used for mountains.
-fn ridged_fbm(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
-    let mut a = 0.55;
+/// Ridged multifractal in [0, 1]: crests where the noise crosses zero, and each octave is weighted
+/// by the one before, so fine detail lives on the ridges and the lower slopes stay calm. The
+/// crest is rounded afterwards (power above one on the sum), which gives broad shoulders, not spires.
+fn ridged_mf(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
+    let mut amp = 1.0;
     let mut sum = 0.0;
+    let mut norm = 0.0;
     let mut weight = 1.0;
     for i in 0..octaves {
-        let n = noised(p, seed.wrapping_add(i * 1319));
-        let mut r = 1.0 - n.x.abs();
-        r *= r;
-        sum += r * a * weight;
-        weight = (r * 1.6).clamp(0.2, 1.0);
-        a *= 0.5;
+        let n = noised(p, seed.wrapping_add(i * 1319)).x;
+        let r = 1.0 - n.abs();
+        let r = r * r * (3.0 - 2.0 * r);
+        sum += r * amp * weight;
+        norm += amp;
+        weight = (r * 1.8 - 0.35).clamp(0.12, 1.0);
+        amp *= 0.5;
         p = Vec2::new(1.7 * p.x - 1.1 * p.y, 1.1 * p.x + 1.7 * p.y);
     }
-    sum
+    sum / norm
 }
 
-/// Land before erosion and before the lake: meadow plus ridged mountains. Returns the height and
-/// the hills value, which the lake bed reuses.
-fn terrain_base(p: Vec2, seed: u32) -> (f32, f32) {
-    terrain_base_oct(p, seed, 8, 6)
+/// Wavelength of the first mountain octave, metres.
+const MOUNTAIN_WAVE: f32 = 3800.0;
+/// Centre of the valley (the lake sits near it).
+const VALLEY: Vec2 = Vec2::new(-40.0, 40.0);
+
+/// Number of mountain octaves whose wavelength is at least `min_wave` metres. Each octave is
+/// about 2.02 times finer than the one before.
+fn octaves_for(min_wave: f32) -> u32 {
+    (((MOUNTAIN_WAVE / min_wave).ln() / 2.02f32.ln()).floor() as i32 + 1).clamp(2, 11) as u32
 }
 
-/// Same land with fewer octaves, for the far ring, which cannot show fine detail.
-fn terrain_base_oct(p: Vec2, seed: u32, ridged_octaves: u32, hill_octaves: u32) -> (f32, f32) {
-    let warp = Vec2::new(
-        noised(p * 0.004, seed ^ 0x51).x,
-        noised(p * 0.004 + Vec2::splat(31.7), seed ^ 0x52).x,
-    ) * 60.0;
-    let q = p + warp;
+/// Land before erosion and before the lake: a meadow valley, walls that climb to 0.5 to 1 km
+/// inside the world, and ranges of 1.5 to 2.4 km further out. Returns the height and the hills
+/// value, which the lake bed reuses. `octaves` is how many mountain octaves to keep: coarse grids
+/// pass fewer, so they do not alias.
+fn mountain_base(p: Vec2, seed: u32, octaves: u32) -> (f32, f32) {
+    // Two warps: a slow one bends whole ranges, a faster one makes the ridge lines meander.
+    let w1 = Vec2::new(
+        noised(p * 0.00019, seed ^ 0x51).x,
+        noised(p * 0.00019 + Vec2::splat(31.7), seed ^ 0x52).x,
+    ) * 1100.0;
+    let w2 = Vec2::new(
+        noised(p * 0.00075 + Vec2::splat(7.3), seed ^ 0x53).x,
+        noised(p * 0.00075 + Vec2::splat(19.1), seed ^ 0x54).x,
+    ) * 260.0;
+    let q = p + w1 + w2;
+    let rel = q - VALLEY;
+    let dist = rel.length();
 
-    // Distance from the middle: 0 in the valley, about 1 at the border.
-    let rr = Vec2::new(q.x / 1000.0, q.y / 950.0);
-    let edge = rr.length() + 0.22 * noised(q * 0.0016, seed ^ 0x61).x;
-    let north = smooth(-150.0, -950.0, q.y);
+    // 0 in the valley, 1 on the walls. The edge wobbles so the valley is not an oval.
+    let edge = (rel / Vec2::new(1500.0, 1400.0)).length() + 0.20 * noised(q * 0.0011, seed ^ 0x61).x;
+    let wall = smooth(0.30, 1.05, edge);
+    // Height of the ranges: low walls near the valley, big ranges 4 to 9 km away, higher north.
+    let reach = smooth(1200.0, 7500.0, dist);
+    let region = 0.5 + 0.5 * noised(q * 0.00021, seed ^ 0x74).x;
+    let north = 1.0 + 0.30 * smooth(-500.0, -7000.0, q.y) - 0.28 * smooth(1500.0, 8000.0, q.y);
+    let amp = lerp(760.0, 2500.0, reach) * (0.62 + 0.55 * region) * north;
 
-    let m = smooth(0.40, 0.98, edge);
-    let ridged = ridged_fbm(q * 0.0028, ridged_octaves, seed ^ 0x71);
-    // Higher toward the border, so the edge of the world is a wall and never a horizon gap.
-    let wall = 0.75 + 0.8 * smooth(0.8, 1.25, edge);
-    let mountains = m * wall * (90.0 + 330.0 * ridged * (0.45 + 0.55 * north));
+    let r = ridged_mf(q * (1.0 / MOUNTAIN_WAVE), octaves, seed ^ 0x71);
+    // Rounded crests, then a floor so the lowest ground between ranges is still foothills.
+    let mountains = wall * amp * (0.10 + 0.95 * r.powf(1.55));
 
-    let hills = fbm_eroded(q * 0.0042, hill_octaves, seed ^ 0x81);
+    let hills = fbm_eroded(q * 0.0042, 6, seed ^ 0x81);
     let meadow = 9.0 + hills * 48.0 * (0.4 + 0.6 * smooth(0.1, 0.7, edge));
-
     (meadow + mountains, hills)
 }
 
@@ -279,7 +305,20 @@ struct ErosionConfig {
 }
 
 impl ErosionConfig {
+    /// The coarse regional run (28 m cells): longer, and harder slopes are allowed to stand.
+    fn regional() -> Self {
+        let mut c = Self::from_env_var("OCAK_ERO_REG");
+        if std::env::var("OCAK_ERO_REG").is_err() {
+            c.iters = 450;
+        }
+        c
+    }
+
     fn from_env() -> Self {
+        Self::from_env_var("OCAK_ERO")
+    }
+
+    fn from_env_var(var: &str) -> Self {
         let mut c = Self {
             iters: 300,
             dt: 0.05,
@@ -293,7 +332,7 @@ impl ErosionConfig {
             thermal: 0.2,
             dmax: 0.6,
         };
-        if let Ok(v) = std::env::var("OCAK_ERO") {
+        if let Ok(v) = std::env::var(var) {
             for kv in v.split(',') {
                 let Some((k, val)) = kv.split_once('=') else { continue };
                 let Ok(x) = val.parse::<f32>() else { continue };
@@ -326,7 +365,14 @@ struct ErosionOutput {
 
 /// Hydraulic and thermal erosion on the GPU, on a second wgpu device so the render app is not
 /// touched. Deterministic for one seed on one GPU. The result is read back to the CPU.
-fn erode_on_gpu(h0: &[f32], seed: u32, cfg: &ErosionConfig) -> Result<ErosionOutput, String> {
+fn erode_on_gpu(
+    h0: &[f32],
+    n: usize,
+    cell: f32,
+    hscale: f32,
+    seed: u32,
+    cfg: &ErosionConfig,
+) -> Result<ErosionOutput, String> {
     use bevy::render::{
         render_resource::{
             BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, BufferBindingType,
@@ -343,7 +389,6 @@ fn erode_on_gpu(h0: &[f32], seed: u32, cfg: &ErosionConfig) -> Result<ErosionOut
     let backends = settings.backends.unwrap_or(Backends::all());
     let resources = bevy::tasks::block_on(initialize_renderer(backends, None, &settings));
     let (device, queue) = (resources.0, resources.1);
-    let n = ERO_N;
     let count = n * n;
     let bytes = |elem: usize| (count * elem) as u64;
 
@@ -357,7 +402,7 @@ fn erode_on_gpu(h0: &[f32], seed: u32, cfg: &ErosionConfig) -> Result<ErosionOut
     };
     let ubuf = device.create_buffer(&BufferDescriptor {
         label: Some("erosion params"),
-        size: 64,
+        size: 80,
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -444,8 +489,8 @@ fn erode_on_gpu(h0: &[f32], seed: u32, cfg: &ErosionConfig) -> Result<ErosionOut
             w.extend_from_slice(&v.to_le_bytes());
         }
         for v in [
-            cfg.dt, cfg.rain, cfg.evap, cfg.kc, cfg.ks, cfg.kd, ERO_CELL, 9.81, cfg.talus_soft,
-            cfg.talus_hard, cfg.thermal, cfg.dmax,
+            cfg.dt, cfg.rain, cfg.evap, cfg.kc, cfg.ks, cfg.kd, cell, 9.81, cfg.talus_soft,
+            cfg.talus_hard, cfg.thermal, cfg.dmax, hscale, 0.0, 0.0, 0.0,
         ] {
             w.extend_from_slice(&v.to_le_bytes());
         }
@@ -616,7 +661,9 @@ fn box_blur(src: &[f32], r: i32) -> Vec<f32> {
 }
 
 impl TerrainMaps {
-    fn from_erosion(base: &[f32], eroded: &[f32], flow_raw: &[f32], final_h: &[f32]) -> Self {
+    /// `cell` is the grid spacing in metres and `vs` the vertical scale of the erosion run (1 on
+    /// the 2 to 4 m grids), so the same thresholds mean the same thing on the coarse regional grid.
+    fn from_erosion(base: &[f32], eroded: &[f32], flow_raw: &[f32], final_h: &[f32], cell: f32, vs: f32) -> Self {
         // Flow: log-compress, scaled so the top 0.3% of cells saturate.
         let hi = percentile(flow_raw, 0.997).max(1e-6);
         let lo = percentile(flow_raw, 0.5).max(1e-7);
@@ -627,8 +674,8 @@ impl TerrainMaps {
         let flow = box_blur(&flow, 1);
         // Net change from erosion: positive soil gain is deposit, loss is cut.
         let diff: Vec<f32> = eroded.iter().zip(base).map(|(a, b)| a - b).collect();
-        let gain = |x: f32| (x / 6.0).clamp(0.0, 1.0);
-        let loss = |x: f32| (-x / 14.0).clamp(0.0, 1.0);
+        let gain = |x: f32| (x / (6.0 * vs)).clamp(0.0, 1.0);
+        let loss = |x: f32| (-x / (14.0 * vs)).clamp(0.0, 1.0);
         let deposit = box_blur(&diff.iter().map(|&x| gain(x)).collect::<Vec<_>>(), 1);
         let cut = box_blur(&diff.iter().map(|&x| loss(x)).collect::<Vec<_>>(), 1);
         // Curvature: height difference to a wide average. Hollows are above their surroundings.
@@ -636,21 +683,145 @@ impl TerrainMaps {
         let concave: Vec<f32> = final_h
             .iter()
             .zip(&wide)
-            .map(|(h, w)| (0.5 + (w - h) * 0.22).clamp(0.0, 1.0))
+            .map(|(h, w)| (0.5 + (w - h) * 0.22 * CELL / cell).clamp(0.0, 1.0))
             .collect();
         Self { flow, deposit, cut, concave }
     }
 
+    /// Without an erosion run: the same maps from the height alone (no flow, deposit or cut).
+    fn from_height_only(h: &[f32], cell: f32) -> Self {
+        let wide = box_blur(h, 5);
+        let concave = h
+            .iter()
+            .zip(&wide)
+            .map(|(h, w)| (0.5 + (w - h) * 0.22 * CELL / cell).clamp(0.0, 1.0))
+            .collect();
+        let mut m = Self::blank();
+        m.concave = concave;
+        m
+    }
+
     /// RGBA8: flow, deposit, cut, concave.
-    fn to_image(&self) -> Image {
+    fn to_bytes(&self) -> Vec<u8> {
         let mut data = Vec::with_capacity(GRID * GRID * 4);
         for i in 0..GRID * GRID {
             for v in [self.flow[i], self.deposit[i], self.cut[i], self.concave[i]] {
                 data.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
             }
         }
-        grid_image(data, TextureFormat::Rgba8Unorm)
+        data
     }
+}
+
+/// Four GRID x GRID layers in one array texture, each with its own mip chain:
+/// near erosion maps, near ecology, regional erosion maps, regional ecology.
+fn map_array_image(layers: Vec<Vec<u8>>) -> Image {
+    let count = layers.len() as u32;
+    let mut all = Vec::new();
+    let mut template: Option<Image> = None;
+    for layer in layers {
+        let img = grid_image(layer, TextureFormat::Rgba8Unorm);
+        all.extend_from_slice(img.data.as_ref().expect("grid data"));
+        template = Some(img);
+    }
+    let mut img = template.expect("at least one layer");
+    img.data = Some(all);
+    img.texture_descriptor.size.depth_or_array_layers = count;
+    img.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..default()
+    });
+    img
+}
+
+/// A bright and a dark noise of the ground, used by the ecology rules below.
+fn wind_dir() -> Vec2 {
+    Vec2::new(0.86, 0.5)
+}
+
+/// Where the snow line sits at `p`: it wobbles by about 130 m.
+fn snow_line_at(p: Vec2, seed: u32) -> f32 {
+    SNOW_LINE + noised(p * 0.0011, seed ^ 0xb1).x * 110.0 + noised(p * 0.0047, seed ^ 0xb2).x * 35.0
+}
+
+/// How thickly trees stand, 0 to 1. Falls off with altitude (the tree line wobbles), steepness
+/// (`slope` is 1 minus the normal's up part), and dry ground, and breaks into patches.
+fn forest_density(p: Vec2, h: f32, slope: f32, moisture: f32, seed: u32) -> f32 {
+    let patch = 0.5 + 0.5 * noised(p * 0.0055, seed ^ 0xc1).x + 0.25 * noised(p * 0.021, seed ^ 0xc2).x;
+    let line = TREE_LINE + noised(p * 0.0021, seed ^ 0xc3).x * 80.0;
+    let alt = 1.0 - smooth(line - 190.0, line + 70.0, h);
+    let steep = 1.0 - smooth(0.17, 0.32, slope);
+    smooth(0.40, 0.82, patch * (0.65 + 0.55 * moisture)) * alt * steep * smooth(1.5, 3.5, h)
+}
+
+/// Ecology per cell, RGBA8: R snow (altitude over the snow line, plus what the wind piles into
+/// hollows and lee slopes, minus what it scours off ridges; 0.5 is the line, 800 m full scale),
+/// G forest density, B moisture, A unused. Used for the near world (2 m) and the regional one.
+fn eco_map(h: &[f32], maps: &TerrainMaps, cell: f32, seed: u32) -> (Vec<u8>, Vec<f32>) {
+    let n = GRID as i32;
+    let half = (GRID as f32 - 1.0) * 0.5 * cell;
+    let at = |x: i32, y: i32| h[(y.clamp(0, n - 1) * n + x.clamp(0, n - 1)) as usize];
+    let wind = wind_dir();
+    let mut forest_out = vec![0.0f32; GRID * GRID];
+    let rows: Vec<[u8; 4]> = par_grid(|c, r| {
+        let (x, y) = (c as i32, r as i32);
+        let i = r * GRID + c;
+        let p = Vec2::new(c as f32 * cell - half, r as f32 * cell - half);
+        let hh = h[i];
+        let gx = (at(x + 1, y) - at(x - 1, y)) / (2.0 * cell);
+        let gz = (at(x, y + 1) - at(x, y - 1)) / (2.0 * cell);
+        let slope = 1.0 - 1.0 / (1.0 + gx * gx + gz * gz).sqrt();
+        // The surface faces down the slope. Wind blows along `wind`; lee faces point the same way.
+        let face = Vec2::new(-gx, -gz);
+        let lee = (face.dot(wind) / (face.length() + 0.05) * (face.length() * 4.0).min(1.0)).clamp(-1.0, 1.0);
+        let c01 = (maps.concave[i] - 0.5) * 2.0;
+        let accum = 0.55 * c01 + 0.5 * lee;
+        let pot = (hh - snow_line_at(p, seed)) + 170.0 * accum;
+        let moisture = (0.5
+            + 0.25 * noised(p * 0.0032, seed ^ 0xd1).x
+            + 0.5 * (maps.flow[i] - 0.4)
+            + 0.25 * c01
+            - 0.3 * smooth(100.0, 700.0, hh)
+            - 0.15 * lee)
+            .clamp(0.0, 1.0);
+        let forest = forest_density(p, hh, slope, moisture, seed);
+        let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        [b(0.5 + pot / 800.0), b(forest), b(moisture), 255]
+    })
+    .into_iter()
+    .collect::<Vec<[u8; 4]>>();
+    let mut bytes = Vec::with_capacity(GRID * GRID * 4);
+    for (i, px) in rows.iter().enumerate() {
+        bytes.extend_from_slice(px);
+        forest_out[i] = px[1] as f32 / 255.0;
+    }
+    (bytes, forest_out)
+}
+
+/// Catmull-Rom sample of a GRID x GRID array, `half` is the half size of the world it covers.
+fn sample_cubic(data: &[f32], p: Vec2, half: f32) -> f32 {
+    let cell = half * 2.0 / (GRID as f32 - 1.0);
+    let g = (p + Vec2::splat(half)) / cell;
+    let g = g.clamp(Vec2::splat(1.0), Vec2::splat(GRID as f32 - 3.0));
+    let (ix, iy) = (g.x.floor() as i32, g.y.floor() as i32);
+    let (fx, fy) = (g.x - ix as f32, g.y - iy as f32);
+    let w = |t: f32| {
+        [
+            0.5 * (-t * t * t + 2.0 * t * t - t),
+            0.5 * (3.0 * t * t * t - 5.0 * t * t + 2.0),
+            0.5 * (-3.0 * t * t * t + 4.0 * t * t + t),
+            0.5 * (t * t * t - t * t),
+        ]
+    };
+    let (wx, wy) = (w(fx), w(fy));
+    let mut sum = 0.0;
+    for (j, wyj) in wy.iter().enumerate() {
+        let row = ((iy + j as i32 - 1) as usize) * GRID;
+        for (i, wxi) in wx.iter().enumerate() {
+            sum += data[row + (ix + i as i32 - 1) as usize] * wxi * wyj;
+        }
+    }
+    sum
 }
 
 /// A GRID x GRID RGBA8 image with a box-filtered mip chain and clamped edges.
@@ -713,27 +884,75 @@ struct Heightfield {
     /// Height before erosion, for before and after pictures.
     base: Vec<f32>,
     seed: u32,
+    /// The regional world (28 km, 28 m cells): height before erosion, the change erosion made,
+    /// and the maps made from it. The far ring and the shader's distant ground use these.
+    reg_base: Vec<f32>,
+    reg_delta: Vec<f32>,
+    reg_maps: TerrainMaps,
+    /// Ecology bytes (snow, forest, moisture) for the near and the regional world.
+    eco: Vec<u8>,
+    reg_eco: Vec<u8>,
+    /// Forest density 0..1 per near cell, for tree scatter.
+    forest: Vec<f32>,
 }
 
 impl Heightfield {
     fn generate(seed: u32) -> Self {
         let started = Instant::now();
-        let world = |col: usize, row: usize| Vec2::new(col as f32 * CELL - HALF, row as f32 * CELL - HALF);
-        let base_hills: Vec<(f32, f32)> = {
-            let hs = par_grid(|c, r| terrain_base(world(c, r), seed).0);
-            let hills = par_grid(|c, r| terrain_base(world(c, r), seed).1);
-            hs.into_iter().zip(hills).collect()
+        let ms = |t: &Instant| t.elapsed().as_secs_f32() * 1000.0;
+        let skip = std::env::var("OCAK_DEBUG").is_ok_and(|v| v.contains("noerosion"));
+
+        // ---- regional world: ranges to the horizon, eroded once on a coarse grid.
+        let reg_world = |col: usize, row: usize| Vec2::new(col as f32 * REG_CELL - REG_HALF, row as f32 * REG_CELL - REG_HALF);
+        let reg_oct = octaves_for(4.0 * REG_CELL);
+        let reg_base = par_grid(|c, r| mountain_base(reg_world(c, r), seed, reg_oct).0);
+        println!("regional base: {:.0} ms ({reg_oct} octaves)", ms(&started));
+        let mut reg_h = reg_base.clone();
+        let mut reg_flow = None;
+        if !skip {
+            let cfg = ErosionConfig::regional();
+            let vs = REG_CELL / 4.0;
+            match erode_on_gpu(&reg_base, GRID, REG_CELL, vs, seed ^ 0x5eed, &cfg) {
+                Ok(out) => {
+                    println!("regional erosion: {} iterations in {:.0} ms", cfg.iters, out.gpu_ms);
+                    let strength: f32 = std::env::var("OCAK_REG_STRENGTH")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1.0);
+                    reg_h = reg_base
+                        .iter()
+                        .zip(&out.height)
+                        .map(|(b, e)| b + (e - b) * strength)
+                        .collect();
+                    reg_flow = Some(out.flow);
+                }
+                Err(e) => eprintln!("regional erosion failed: {e}"),
+            }
+        }
+        let reg_delta: Vec<f32> = reg_h.iter().zip(&reg_base).map(|(a, b)| a - b).collect();
+        let reg_maps = match reg_flow {
+            Some(flow) => TerrainMaps::from_erosion(&reg_base, &reg_h, &flow, &reg_h, REG_CELL, REG_CELL / 4.0),
+            None => TerrainMaps::from_height_only(&reg_h, REG_CELL),
         };
+        println!("regional world: {:.0} ms", ms(&started));
+
+        // ---- near world: the same land with every octave, plus the regional change, smooth.
+        let world = |col: usize, row: usize| Vec2::new(col as f32 * CELL - HALF, row as f32 * CELL - HALF);
+        let near_oct = octaves_for(8.0);
+        let base_hills: Vec<(f32, f32)> = par_grid(|c, r| {
+            let p = world(c, r);
+            let (h, hills) = mountain_base(p, seed, near_oct);
+            (h + sample_cubic(&reg_delta, p, REG_HALF), hills)
+        });
         let base: Vec<f32> = base_hills.iter().map(|v| v.0).collect();
-        println!("base heights: {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
+        println!("base heights: {:.0} ms", ms(&started));
 
         let cfg = ErosionConfig::from_env();
-        let skip = std::env::var("OCAK_DEBUG").is_ok_and(|v| v.contains("noerosion"));
         let mut land = base.clone();
         let mut flow_raw = None;
         if !skip {
             let coarse = down2(&base);
-            match erode_on_gpu(&coarse, seed, &cfg) {
+            match erode_on_gpu(&coarse, ERO_N, ERO_CELL, 1.0, seed, &cfg) {
                 Ok(out) => {
                     println!("erosion: {} iterations in {:.0} ms", cfg.iters, out.gpu_ms);
                     // Only the change carries over, so the 2 m detail of the base stays.
@@ -753,7 +972,10 @@ impl Heightfield {
                             let gx = (at(2, 0) - at(-2, 0)) / (4.0 * CELL);
                             let gy = (at(0, 2) - at(0, -2)) / (4.0 * CELL);
                             let slope = 1.0 - 1.0 / (1.0 + gx * gx + gy * gy).sqrt();
-                            smooth(0.04, 0.16, slope).max(smooth(60.0, 160.0, base[i]))
+                            // Fade to nothing at the world edge, where the far ring takes over
+                            // and has only the regional erosion.
+                            let edge = (x.min(GRID as i32 - 1 - x)).min(y.min(GRID as i32 - 1 - y)) as f32 * CELL;
+                            smooth(0.04, 0.16, slope).max(smooth(60.0, 160.0, base[i])) * smooth(30.0, 330.0, edge)
                         })
                         .collect();
                     let mask = box_blur(&mask, 6);
@@ -774,10 +996,23 @@ impl Heightfield {
             terrain_finish(land[i], base_hills[i].1, world(c, r), seed)
         });
         let maps = match flow_raw {
-            Some(flow) => TerrainMaps::from_erosion(&base, &eroded, &flow, &h),
-            None => TerrainMaps::blank(),
+            Some(flow) => TerrainMaps::from_erosion(&base, &eroded, &flow, &h, CELL, 1.0),
+            None => TerrainMaps::from_height_only(&h, CELL),
         };
-        Self { h, maps, base, seed }
+        let (eco, forest) = eco_map(&h, &maps, CELL, seed);
+        let (reg_eco, _) = eco_map(&reg_h, &reg_maps, REG_CELL, seed);
+        println!("heightfield maps: {:.0} ms", ms(&started));
+        Self { h, maps, base, seed, reg_base, reg_delta, reg_maps, eco, reg_eco, forest }
+    }
+
+    /// Forest density (0..1) at a world position inside the world, bilinear.
+    fn forest_at(&self, p: Vec2) -> f32 {
+        let g = ((p + Vec2::splat(HALF)) / CELL).clamp(Vec2::ZERO, Vec2::splat(GRID as f32 - 1.001));
+        let (x0, z0) = (g.x.floor(), g.y.floor());
+        let (fx, fz) = (g.x - x0, g.y - z0);
+        let (ix, iz) = (x0 as usize, z0 as usize);
+        let f = |x: usize, z: usize| self.forest[z * GRID + x];
+        lerp(lerp(f(ix, iz), f(ix + 1, iz), fx), lerp(f(ix, iz + 1), f(ix + 1, iz + 1), fx), fz)
     }
 
     fn at(&self, ix: i32, iz: i32) -> f32 {
@@ -820,7 +1055,7 @@ impl Heightfield {
     fn grass_mask(&self, p: Vec2) -> f32 {
         let h = self.sample(p);
         let slope = 1.0 - self.normal(p).y;
-        (1.0 - smooth(0.15, 0.28, slope)) * smooth(1.3, 3.0, h - WATER_Y) * (1.0 - smooth(150.0, 230.0, h))
+        (1.0 - smooth(0.15, 0.28, slope)) * smooth(1.3, 3.0, h - WATER_Y) * (1.0 - smooth(TREE_LINE + 100.0, TREE_LINE + 420.0, h))
     }
 }
 
@@ -842,8 +1077,9 @@ struct TerrainExt {
     /// R ambient occlusion, G roughness, B height.
     #[texture(103, dimension = "2d_array")]
     arm: Handle<Image>,
-    /// What erosion left behind: flow, deposit, cut, concave.
-    #[texture(104)]
+    /// Four layers: near erosion maps (flow, deposit, cut, concave), near ecology (snow,
+    /// forest, moisture), regional erosion maps, regional ecology.
+    #[texture(104, dimension = "2d_array")]
     maps: Handle<Image>,
     #[uniform(105)]
     params: TerrainParams,
@@ -860,6 +1096,8 @@ struct TerrainParams {
     tiling2: Vec4,
     /// x water level, y mode (0 terrain, 1 rock object), z snow line, w debug.
     levels: Vec4,
+    /// x tree line, y half size of the regional world, z unused, w unused.
+    alt: Vec4,
 }
 
 impl MaterialExtension for TerrainExt {
@@ -1357,33 +1595,35 @@ fn build_chunk_mesh(hf: &Heightfield, cx: usize, cz: usize, lod: usize) -> Mesh 
 
 /// Height of the land beyond the world edge: it starts at the edge height and turns into big,
 /// smooth mountain ranges that fade toward the horizon.
-fn far_height(p: Vec2, seed: u32, hf: &Heightfield) -> f32 {
+fn far_height(p: Vec2, seed: u32, hf: &Heightfield, octaves: u32) -> f32 {
     let d = (p.x.abs().max(p.y.abs()) - HALF).max(0.0);
     let inside = Vec2::new(p.x.clamp(-HALF, HALF), p.y.clamp(-HALF, HALF));
+    // The same land as inside, with the regional erosion added, and fewer octaves far away.
+    let land = |q: Vec2| mountain_base(q, seed, octaves).0 + sample_cubic(&hf.reg_delta, q, REG_HALF);
+    let far = land(p);
     // The edge height, blurred over a wide window so the carried offset has no fine streaks.
     let mut edge_h = 0.0;
-    for iz in -2..=2 {
-        for ix in -2..=2 {
-            let q = inside + Vec2::new(ix as f32, iz as f32) * 90.0;
-            edge_h += hf.sample(q.clamp(Vec2::splat(-HALF), Vec2::splat(HALF))) / 25.0;
+    let mut edge_plain = 0.0;
+    for iz in -1..=1 {
+        for ix in -1..=1 {
+            let q = (inside + Vec2::new(ix as f32, iz as f32) * 70.0).clamp(Vec2::splat(-HALF), Vec2::splat(HALF));
+            edge_h += hf.sample(q) / 9.0;
+            edge_plain += land(q) / 9.0;
         }
     }
-    let near = terrain_base_oct(p, seed, 3, 3).0;
-    let ridged = ridged_fbm(p * 0.00042, 4, seed ^ 0x72);
-    let broad = 0.5 + 0.5 * noised(p * 0.0003, seed ^ 0x73).x;
-    let big = 90.0 + 400.0 * ridged * (0.45 + 0.55 * broad);
-    let far = lerp(near, big, smooth(0.0, 1800.0, d)) * (1.0 - 0.45 * smooth(4000.0, 14000.0, d));
-    // Carry the edge's difference from the plain noise outward, fading, so there are no streaks.
-    let offset = edge_h - terrain_base_oct(inside, seed, 3, 3).0;
-    far + offset * (1.0 - smooth(0.0, 200.0, d))
+    // Carry the difference between the real edge and the plain noise outward, fading.
+    let offset = edge_h - edge_plain;
+    // The last stretch sinks a little, so the ring has no wall at its rim; haze hides the rest.
+    let rim = smooth(0.6 * REG_HALF, REG_HALF, p.x.abs().max(p.y.abs()));
+    (far + offset * (1.0 - smooth(0.0, 350.0, d))) * (1.0 - 0.55 * rim)
 }
 
 /// A ring of land around the world: square rings that grow geometrically, so detail is dense
 /// near the edge and coarse at the horizon. The inner edge has a skirt that hides the seam.
 fn build_far_ring(hf: &Heightfield, seed: u32) -> Mesh {
-    const RINGS: usize = 110;
-    const PER_SIDE: usize = 128;
-    let outer = 13_000.0f32;
+    const RINGS: usize = 140;
+    const PER_SIDE: usize = 256;
+    let outer = REG_HALF - 150.0;
     let ratio = (outer / HALF).powf(1.0 / RINGS as f32);
     let ring_pos = |k: usize, t: usize| -> Vec2 {
         let s = HALF * ratio.powi(k as i32);
@@ -1400,9 +1640,13 @@ fn build_far_ring(hf: &Heightfield, seed: u32) -> Mesh {
     let mut m = MeshData::default();
     let mut grid = vec![0u32; (RINGS + 1) * n];
     for k in 0..=RINGS {
+        // Keep only the octaves this ring's vertex spacing can show.
+        let s = HALF * ratio.powi(k as i32);
+        let spacing = (s * (ratio - 1.0)).max(2.0 * s / PER_SIDE as f32);
+        let octaves = octaves_for(spacing * 3.5).max(octaves_for(3000.0));
         for t in 0..n {
             let p = ring_pos(k, t);
-            grid[k * n + t] = m.vertex(Vec3::new(p.x, far_height(p, seed, hf), p.y), Vec4::ONE);
+            grid[k * n + t] = m.vertex(Vec3::new(p.x, far_height(p, seed, hf, octaves), p.y), Vec4::ONE);
         }
     }
     for k in 0..RINGS {
@@ -1450,12 +1694,12 @@ fn far_color_map(hf: &Heightfield, seed: u32, snow_line: f32) -> Image {
         let big = 0.5 + 0.5 * noised(p * 0.0045, seed ^ 0xe1).x;
         let mut rock = smooth(0.20, 0.36, slope);
         rock = rock.max(cut * smooth(0.06, 0.2, slope) * 0.9);
-        rock = rock.max(smooth(230.0, 360.0, h + (big - 0.5) * 70.0) * 0.8);
+        rock = rock.max(smooth(TREE_LINE + 260.0, TREE_LINE + 600.0, h + (big - 0.5) * 120.0) * 0.8);
         let scree = smooth(0.12, 0.30, slope) * (1.0 - smooth(0.34, 0.5, slope)) * (0.35 + 0.65 * deposit * 2.0).min(1.0);
         let dirt = (smooth(0.3, 0.75, flow) * (1.0 - smooth(0.15, 0.3, slope))).max(1.0 - smooth(0.2, 2.4, h));
-        let line = snow_line + (big - 0.5) * 70.0 - (concave - 0.5) * 90.0;
+        let line = snow_line_at(p, seed) - (concave - 0.5) * 140.0;
         let snow = smooth(line - 20.0, line + 35.0, h) * (1.0 - smooth(0.30, 0.62, slope));
-        let grass = (1.0 - smooth(130.0, 230.0, h)) * (1.0 - smooth(0.16, 0.30, slope));
+        let grass = (1.0 - smooth(TREE_LINE + 100.0, TREE_LINE + 420.0, h)) * (1.0 - smooth(0.16, 0.30, slope));
         let mix3 = |g: Vec3, ro: Vec3, d: Vec3, s: Vec3| {
             let wsum = (grass + rock + dirt + scree).max(0.001);
             (g * grass + ro * rock + d * dirt + s * scree) / wsum
@@ -1467,13 +1711,8 @@ fn far_color_map(hf: &Heightfield, seed: u32, snow_line: f32) -> Image {
             Vec3::new(0.18, 0.16, 0.13),
         );
         let col = ground.lerp(Vec3::new(0.78, 0.80, 0.84), snow);
-        // Canopy density from the same noise as the tree scatter.
-        let forest = 0.5 + 0.5 * noised(p * 0.0055, seed ^ 0xc1).x + 0.25 * noised(p * 0.021, seed ^ 0xc2).x;
-        let canopy = smooth(0.50, 0.85, forest)
-            * (1.0 - smooth(120.0, 190.0, h))
-            * (1.0 - smooth(0.10, 0.15, slope))
-            * smooth(1.5, 3.0, h);
-        (col, canopy)
+        // Canopy density: the same forest map the tree scatter uses.
+        (col, hf.forest[i])
     });
     let srgb8 = |v: f32| {
         let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
@@ -1809,6 +2048,28 @@ const VIEWS: &[View] = &[
         sun: Vec2::new(30.0, 120.0),
         ev100: 13.6,
     },
+    // New in terrain3: the ranges, seen the way a photographer sees them.
+    View {
+        name: "range_north",
+        eye: Vec3::new(-250.0, 14.0, 640.0),
+        target: Vec3::new(-100.0, 700.0, -3000.0),
+        sun: Vec2::new(32.0, 100.0),
+        ev100: 13.6,
+    },
+    View {
+        name: "wall_close",
+        eye: Vec3::new(120.0, 30.0, -250.0),
+        target: Vec3::new(0.0, 420.0, -1400.0),
+        sun: Vec2::new(36.0, 235.0),
+        ev100: 13.6,
+    },
+    View {
+        name: "high_pano",
+        eye: Vec3::new(380.0, 330.0, 560.0),
+        target: Vec3::new(-300.0, 450.0, -3200.0),
+        sun: Vec2::new(26.0, 70.0),
+        ev100: 13.8,
+    },
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -1827,23 +2088,23 @@ fn erosion_lab(dir: &str) {
     println!("lab: generated in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
     // Height profile of the far ring, going outward from the east edge, at z = 0.
     let profile: Vec<String> = (0..40)
-        .map(|k| format!("{:.0}", far_height(Vec2::new(HALF + k as f32 * 40.0, 0.0), seed, &hf)))
+        .map(|k| format!("{:.0}", far_height(Vec2::new(HALF + k as f32 * 40.0, 0.0), seed, &hf, 8)))
         .collect();
     println!("ring profile east (every 40 m): {}", profile.join(" "));
     std::fs::create_dir_all(dir).ok();
-    let shade = |h: &[f32]| -> Vec<u8> {
+    let shade_at = |h: &[f32], cell: f32, hmax: f32| -> Vec<u8> {
         let n = GRID as i32;
         let at = |x: i32, y: i32| h[(y.clamp(0, n - 1) * n + x.clamp(0, n - 1)) as usize];
         let light = Vec3::new(-0.6, 0.55, -0.5).normalize();
         let mut out = Vec::with_capacity(GRID * GRID * 4);
         for y in 0..n {
             for x in 0..n {
-                let dx = (at(x + 1, y) - at(x - 1, y)) / (2.0 * CELL);
-                let dz = (at(x, y + 1) - at(x, y - 1)) / (2.0 * CELL);
+                let dx = (at(x + 1, y) - at(x - 1, y)) / (2.0 * cell);
+                let dz = (at(x, y + 1) - at(x, y - 1)) / (2.0 * cell);
                 let nrm = Vec3::new(-dx, 1.0, -dz).normalize();
                 let l = nrm.dot(light).clamp(0.0, 1.0).powf(0.8);
                 let v = (l * 255.0) as u8;
-                let tint = (at(x, y) / 420.0).clamp(0.0, 1.0);
+                let tint = (at(x, y) / hmax).clamp(0.0, 1.0);
                 out.extend_from_slice(&[
                     (v as f32 * (0.8 + 0.2 * tint)) as u8,
                     v,
@@ -1879,8 +2140,18 @@ fn erosion_lab(dir: &str) {
             })
             .collect()
     };
+    let shade = |h: &[f32]| shade_at(h, CELL, 900.0);
     save("shade_before", shade(&hf.base));
     save("shade_after", shade(&hf.h));
+    let reg_after: Vec<f32> = hf.reg_base.iter().zip(&hf.reg_delta).map(|(a, b)| a + b).collect();
+    save("reg_before", shade_at(&hf.reg_base, REG_CELL, 2400.0));
+    save("reg_after", shade_at(&reg_after, REG_CELL, 2400.0));
+    let hmax = reg_after.iter().cloned().fold(0.0f32, f32::max);
+    let hmean = reg_after.iter().sum::<f32>() / reg_after.len() as f32;
+    println!(
+        "regional height: max {hmax:.0} m, mean {hmean:.0} m; near max {:.0} m",
+        hf.h.iter().cloned().fold(0.0f32, f32::max)
+    );
     // A 300x300 window at native size, scaled 3x with no smoothing: what gullies really look like.
     let (cx, cy) = std::env::var("OCAK_CROP")
         .ok()
@@ -1979,7 +2250,12 @@ fn setup(
     // --- textures
     let (diff_img, nor_img, arm_img) = terrain_textures();
     let (diff, nor, arm) = (images.add(diff_img), images.add(nor_img), images.add(arm_img));
-    let maps = images.add(hf.maps.to_image());
+    let maps = images.add(map_array_image(vec![
+        hf.maps.to_bytes(),
+        hf.eco.clone(),
+        hf.reg_maps.to_bytes(),
+        hf.reg_eco.clone(),
+    ]));
     let colors = images.add(far_color_map(&hf, options.seed, SNOW_LINE));
     println!("textures: {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
 
@@ -1993,6 +2269,7 @@ fn setup(
             tiling: Vec4::new(2.5, 38.0, 1.5, 3.0),
             tiling2: Vec4::new(3.0, 3.4, 61.0, HALF),
             levels: Vec4::new(WATER_Y, mode, SNOW_LINE,{ let d = std::env::var("OCAK_DEBUG").unwrap_or_default(); if d.contains("flat") { 2.0 } else if d.contains("nonormal") { 1.0 } else { 0.0 } }),
+            alt: Vec4::new(TREE_LINE, REG_HALF, 0.0, 0.0),
         },
     };
     let terrain_material = terrain_materials.add(TerrainMaterial {
@@ -2193,9 +2470,10 @@ fn setup(
             ..default()
         }),
         AtmosphereSettings {
-            aerial_view_lut_max_distance: 6.0e3,
+            // The ranges are up to 20 km away, so the haze volume has to reach that far.
+            aerial_view_lut_max_distance: 24.0e3,
             // More depth slices, so strong haze does not show as layers.
-            aerial_view_lut_size: UVec3::new(48, 48, 96),
+            aerial_view_lut_size: UVec3::new(48, 48, 128),
             ..default()
         },
         Exposure { ev100: 13.2 },
@@ -2281,25 +2559,23 @@ fn spawn_trees(
             let p = Vec2::new(i as f32, j as f32) * spacing - Vec2::splat(HALF - spacing)
                 + Vec2::new(rng.f32(), rng.f32()) * spacing;
             let h = hf.sample(p);
-            let slope = 1.0 - hf.normal(p).y;
-            if h < 2.5 || h > 190.0 || slope > 0.13 {
+            if h < 2.5 || p.x.abs() > HALF - 6.0 || p.y.abs() > HALF - 6.0 {
                 continue;
             }
-            let forest = 0.5
-                + 0.5 * noised(p * 0.0055, seed ^ 0xc1).x
-                + 0.25 * noised(p * 0.021, seed ^ 0xc2).x;
-            let density = smooth(0.50, 0.85, forest) * (1.0 - smooth(120.0, 190.0, h));
-            if rng.f32() > density * 0.95 {
+            // Forest map: altitude, steepness and moisture decide how thick the trees stand.
+            if rng.f32() > hf.forest_at(p) * 0.95 {
                 continue;
             }
             // Pines like height, oaks like the lowlands.
-            let oak_chance = 1.0 - smooth(18.0, 70.0, h);
+            let oak_chance = 1.0 - smooth(40.0, 240.0, h);
             let kind = if rng.f32() < oak_chance * 0.7 {
                 2
             } else {
                 (rng.next_u32() % 2) as usize
             };
-            let scale = rng.range(0.75, 1.35);
+            // Trees shrink toward the tree line.
+            let stunt = lerp(1.0, 0.5, smooth(TREE_LINE - 260.0, TREE_LINE + 40.0, h));
+            let scale = rng.range(0.75, 1.35) * stunt;
             let yaw = rng.range(0.0, TAU);
             let transform = Transform {
                 translation: Vec3::new(p.x, h - 0.25, p.y),

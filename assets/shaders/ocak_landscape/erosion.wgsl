@@ -21,6 +21,11 @@ struct P {
     talus_hard: f32,
     thermal: f32,
     dmax: f32,
+    // Vertical scale: 1 for a 4 m grid, more for coarse grids so the same rain digs deeper.
+    hscale: f32,
+    pad1: f32,
+    pad2: f32,
+    pad3: f32,
 }
 
 @group(0) @binding(0) var<uniform> p: P;
@@ -86,9 +91,10 @@ fn k_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     acc[i] = vec2<f32>(0.0);
     // Strata: layers that tilt and wobble, hard and soft in turn. A second, finer set adds ledges.
     let q = vec2<f32>(c.xy) * p.cell;
-    let wob = vn(q * 0.004, p.seed + 7u) * 50.0 + vn(q * 0.02, p.seed + 9u) * 8.0;
-    let ph = (b[i] + wob) / 27.0;
-    let ph2 = (b[i] + wob * 0.6) / 8.3;
+    let hs = p.hscale;
+    let wob = (vn(q * 0.004 / hs, p.seed + 7u) * 50.0 + vn(q * 0.02 / hs, p.seed + 9u) * 8.0) * hs;
+    let ph = (b[i] + wob) / (27.0 * hs);
+    let ph2 = (b[i] + wob * 0.6) / (8.3 * hs);
     let band = smoothstep(0.30, 0.62, 0.5 + 0.5 * sin(ph * 6.2831853));
     let band2 = smoothstep(0.35, 0.65, 0.5 + 0.5 * sin(ph2 * 6.2831853 + 1.3));
     let region = vn(q * 0.004, p.seed + 3u);
@@ -161,18 +167,18 @@ fn k_erode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sin_a = g / sqrt(1.0 + g * g);
     let speed = min(length(vel[i]), 6.0);
     let depth_k = clamp(d[i] / p.dmax, 0.0, 1.0);
-    let cap = p.kc * max(sin_a, 0.04) * speed * depth_k;
+    let cap = p.kc * max(sin_a, 0.04) * speed * depth_k * p.hscale;
     let hd = hard[i];
     var sed = s[i];
     var h = b[i];
     if (cap > sed) {
         var amt = p.ks * hd * (cap - sed);
-        amt = min(amt, 0.25);
+        amt = min(amt, 0.25 * p.hscale);
         h = h - amt;
         sed = sed + amt;
     } else {
         var amt = p.kd * (sed - cap);
-        amt = min(amt, 0.25);
+        amt = min(amt, 0.25 * p.hscale);
         h = h + amt;
         sed = sed - amt;
     }
