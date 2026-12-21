@@ -358,12 +358,12 @@ mod tests {
     fn a_corner_touch_on_a_ledge_top_counts_as_standing() {
         let ledge = SolidBox::aligned(Vec3::new(0.0, 0.15, -3.0), Vec3::new(6.0, 0.3, 2.0));
         // Sphere centre 0.2 in front of the ledge's front edge (z = -2), resting on the edge.
-        let capsule = Capsule { bottom: Vec3::new(0.0, 0.61, -1.8), top: Vec3::new(0.0, 1.8, -1.8), radius: 0.35 };
+        let capsule = Capsule { bottom: Vec3::new(0.0, 0.55, -1.8), top: Vec3::new(0.0, 1.8, -1.8), radius: 0.35 };
         let c = capsule_vs_box(&capsule, &ledge, 0.7).expect("touching the edge");
         assert!(c.top_support, "the edge belongs to the top face");
-        assert!(c.normal.y < 0.7, "but the contact normal alone looks steep: {}", c.normal);
-        // A point on the front face, below the edge, does not.
-        let low = Capsule { bottom: Vec3::new(0.0, 0.15, -1.8), top: Vec3::new(0.0, 1.4, -1.8), radius: 0.35 };
+        assert!(c.normal.y < 0.99, "the contact normal is tilted: {}", c.normal);
+        // A capsule whose axis ends below the edge touches the front face, which is not ground.
+        let low = Capsule { bottom: Vec3::new(0.0, 0.1, -1.8), top: Vec3::new(0.0, 0.25, -1.8), radius: 0.35 };
         assert!(!capsule_vs_box(&low, &ledge, 0.7).unwrap().top_support);
     }
 

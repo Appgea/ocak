@@ -43,6 +43,8 @@ pub struct ControllerConfig {
     pub step_height: f32,
     /// Steepest walkable slope in degrees.
     pub slope_limit_deg: f32,
+    /// How far the capsule centre may hang past a ledge edge and still count as standing on it.
+    pub perch_radius: f32,
 }
 
 impl Default for ControllerConfig {
@@ -62,6 +64,7 @@ impl Default for ControllerConfig {
             jump_buffer: 0.12,
             step_height: 0.42,
             slope_limit_deg: 46.0,
+            perch_radius: 0.26,
         }
     }
 }
@@ -108,6 +111,8 @@ pub struct CharacterState {
     pub just_landed: bool,
     /// Downward speed at the last touchdown.
     pub landing_speed: f32,
+    /// Time left in which a ledge step keeps the character counted as standing while it moves over the edge.
+    pub step_grace: f32,
 }
 
 impl Default for CharacterState {
@@ -129,6 +134,7 @@ impl CharacterState {
             just_jumped: false,
             just_landed: false,
             landing_speed: 0.0,
+            step_grace: 0.0,
         }
     }
 
@@ -235,29 +241,31 @@ fn substep(
         vy = (vy - g * dt).max(-cfg.terminal_speed);
     }
 
-    // Wanted displacement. On the ground we follow the slope so uphill and downhill keep their speed.
+    // Wanted displacement. On the ground we follow the slope: the ground-plane speed stays the same
+    // uphill and downhill, only the height changes.
+    state.step_grace = (state.step_grace - dt).max(0.0);
     let displacement = if was_grounded && !state.just_jumped {
         let n = state.ground_normal;
-        let along = (horizontal - n * horizontal.dot(n)).normalize_or_zero() * horizontal.length();
-        along * dt
+        let rise = if n.y > 0.05 { -horizontal.dot(n) / n.y } else { 0.0 };
+        (horizontal + Vec3::Y * rise) * dt
     } else {
         (horizontal + Vec3::Y * vy) * dt
     };
 
     // Move, with a step up if a low ledge is in the way.
     let before = state.feet;
-    let mut feet = move_and_depenetrate(world, cfg, before, displacement, state.ground_normal);
+    let mut feet = depenetrate(world, cfg, before + displacement);
+    let mut stepped = false;
     let flat = Vec3::new(displacement.x, 0.0, displacement.z);
     if was_grounded && !state.just_jumped && flat.length() > 1e-6 {
         let dir = flat.normalize();
         let progress = (feet - before).with_y(0.0).dot(dir);
         if progress < flat.length() * 0.9
-            && let Some(stepped) = try_step_up(world, cfg, before, flat)
+            && let Some(up) = try_step_up(world, cfg, before, flat)
         {
-            let stepped_progress = (stepped - before).with_y(0.0).dot(dir);
-            if stepped_progress > progress + 0.002 {
-                feet = stepped;
-            }
+            feet = up;
+            stepped = true;
+            state.step_grace = 0.3;
         }
     }
 
@@ -270,20 +278,28 @@ fn substep(
     }
 
     // Ground check. Only when not rising.
-    let reach = if can_snap { cfg.step_height + 0.05 } else { 0.02 };
+    // While moving over a ledge edge after a step up, do not snap back down to the floor below.
+    let reach = if can_snap && state.step_grace <= 0.0 { cfg.step_height + 0.05 } else { 0.02 };
     let mut grounded = false;
     let mut normal = Vec3::Y;
-    if vy <= 0.0 {
+    if vy <= 0.0 && !stepped {
         if let Some((distance, n)) = ground_below(world, cfg, feet, reach) {
             feet.y -= distance;
             grounded = true;
             normal = n;
+            state.step_grace = 0.0;
             if !was_grounded && !state.just_jumped {
                 state.just_landed = true;
                 state.landing_speed = -state.velocity.y.min(0.0);
             }
             vy = 0.0;
         }
+    }
+    // Just stepped onto a ledge and still moving over its edge: count as standing for a moment.
+    if !grounded && state.step_grace > 0.0 && vy <= 0.0 {
+        grounded = true;
+        normal = Vec3::Y;
+        vy = 0.0;
     }
 
     // Real velocity from what actually happened, so walls and ledges slow us down.
@@ -301,23 +317,24 @@ fn substep(
     state.ground_normal = normal;
 }
 
-/// Move by `delta` and push out of anything we now overlap.
-fn move_and_depenetrate(
-    world: &CollisionWorld,
-    cfg: &ControllerConfig,
-    feet: Vec3,
-    delta: Vec3,
-    _ground_normal: Vec3,
-) -> Vec3 {
-    depenetrate(world, cfg, feet + delta)
+/// True if the contact holds the character up: a walkable slope, or the edge of a walkable top face
+/// that the capsule centre still hangs over closely enough to stand on.
+fn supports(c: &crate::collision::Contact, cfg: &ControllerConfig) -> bool {
+    c.normal.y >= cfg.min_ground_normal_y() || (c.top_support && perch_gap(c) <= cfg.perch_radius)
 }
 
-/// Push the capsule out of the level. Flat ground is pushed straight up so standing on a slope never
-/// slides. Steep slopes and walls push sideways. Ceilings push down.
+/// Horizontal distance from the capsule axis to the contact point.
+fn perch_gap(c: &crate::collision::Contact) -> f32 {
+    (c.axis_point - c.surface).with_y(0.0).length()
+}
+
+/// Push the capsule out of the level. Ground is pushed straight up so standing on a slope never
+/// slides, and a capsule perched on a ledge edge is lifted until it rests on the edge. Steep slopes
+/// and walls push sideways. Ceilings push down.
 fn depenetrate(world: &CollisionWorld, cfg: &ControllerConfig, mut feet: Vec3) -> Vec3 {
     let walkable = cfg.min_ground_normal_y();
     for _ in 0..6 {
-        let contacts = world.contacts(&cfg.capsule(feet));
+        let contacts = world.contacts(&cfg.capsule(feet), walkable);
         let mut moved = false;
         for c in contacts {
             if c.depth < SKIN {
@@ -325,6 +342,10 @@ fn depenetrate(world: &CollisionWorld, cfg: &ControllerConfig, mut feet: Vec3) -
             }
             let push = if c.normal.y >= walkable {
                 Vec3::Y * (c.depth / c.normal.y)
+            } else if c.top_support && perch_gap(&c) <= cfg.perch_radius {
+                let gap = perch_gap(&c);
+                let rest_height = (cfg.radius * cfg.radius - gap * gap).max(0.0).sqrt();
+                Vec3::Y * (rest_height - (c.axis_point.y - c.surface.y)).max(0.0)
             } else if c.normal.y > 0.0 {
                 // Steep slope: push away sideways, never upwards.
                 let flat = Vec3::new(c.normal.x, 0.0, c.normal.z);
@@ -343,56 +364,36 @@ fn depenetrate(world: &CollisionWorld, cfg: &ControllerConfig, mut feet: Vec3) -
     feet
 }
 
-/// Try to climb a ledge: lift, move, and drop. Returns the new feet position if it ends on walkable ground.
+/// Try to climb a ledge in front of the feet. A ray just ahead of the capsule measures the ledge top.
+/// If it is low enough, walkable and has room above, the feet move forward and up onto it.
 fn try_step_up(world: &CollisionWorld, cfg: &ControllerConfig, before: Vec3, flat: Vec3) -> Option<Vec3> {
-    // How high can we lift without hitting a ceiling.
-    let mut lift = cfg.step_height;
-    while lift > 0.04 && world.overlaps(&cfg.capsule(before + Vec3::Y * lift), SKIN * 4.0) {
-        lift -= 0.04;
-    }
-    if lift <= 0.04 {
+    let dir = flat.normalize_or_zero();
+    if dir == Vec3::ZERO {
         return None;
     }
-    let raised = before + Vec3::Y * lift;
-    let moved = depenetrate_sideways(world, cfg, raised + flat);
-    // The raised body must have moved forward without being shoved back.
-    if (moved - raised).with_y(0.0).dot(flat.normalize()) < flat.length() * 0.5 {
+    let ahead = before + dir * (cfg.radius + 0.03);
+    let start = ahead + Vec3::Y * (cfg.step_height + 0.02);
+    let (top, normal) = world.floor_below(start, cfg.step_height + 0.03)?;
+    let rise = top - before.y;
+    if rise < 0.02 || rise > cfg.step_height || normal.y < cfg.min_ground_normal_y() {
         return None;
     }
-    let (distance, normal) = ground_below(world, cfg, moved, lift + 0.05)?;
-    if normal.y < cfg.min_ground_normal_y() {
+    let new = Vec3::new(before.x + flat.x, top, before.z + flat.z);
+    if world.overlaps(&cfg.capsule(new + Vec3::Y * 0.004), 0.01) {
         return None;
     }
-    Some(moved - Vec3::Y * distance)
-}
-
-/// Like `depenetrate`, but treats every contact as a wall. A lifted body must not be pushed up or down.
-fn depenetrate_sideways(world: &CollisionWorld, cfg: &ControllerConfig, mut feet: Vec3) -> Vec3 {
-    for _ in 0..6 {
-        let mut moved = false;
-        for c in world.contacts(&cfg.capsule(feet)) {
-            if c.depth < SKIN {
-                continue;
-            }
-            let flat = Vec3::new(c.normal.x, 0.0, c.normal.z);
-            let len = flat.length();
-            if len < 0.05 {
-                // Mostly floor or ceiling: it is the ledge we want to stand on. Leave it.
-                continue;
-            }
-            feet += flat / len * (c.depth / len);
-            moved = true;
-        }
-        if !moved {
-            break;
-        }
-    }
-    feet
+    Some(new)
 }
 
 /// Find walkable ground below the feet within `reach`. Returns how far down it is and its normal.
 fn ground_below(world: &CollisionWorld, cfg: &ControllerConfig, feet: Vec3, reach: f32) -> Option<(f32, Vec3)> {
-    let touching = |d: f32| world.overlaps(&cfg.capsule(feet - Vec3::Y * d), SKIN * 0.5);
+    let walkable = cfg.min_ground_normal_y();
+    let touching = |d: f32| {
+        world
+            .contacts(&cfg.capsule(feet - Vec3::Y * d), walkable)
+            .iter()
+            .any(|c| c.depth > SKIN * 0.5 && supports(c, cfg))
+    };
     // Find the first lowered position that overlaps something.
     let mut free = 0.0_f32;
     let mut hit = None;
@@ -429,13 +430,12 @@ fn ground_below(world: &CollisionWorld, cfg: &ControllerConfig, feet: Vec3, reac
     let distance = if hit == 0.0 { 0.0 } else { lo };
     // Normal of the deepest walkable contact just inside the surface.
     let probe = cfg.capsule(feet - Vec3::Y * (distance + 0.01));
-    let walkable = cfg.min_ground_normal_y();
     world
-        .contacts(&probe)
+        .contacts(&probe, walkable)
         .into_iter()
-        .filter(|c| c.normal.y >= walkable)
+        .filter(|c| supports(c, cfg))
         .max_by(|a, b| a.depth.total_cmp(&b.depth))
-        .map(|c| (distance, c.normal))
+        .map(|c| (distance, if c.normal.y >= walkable { c.normal } else { Vec3::Y }))
 }
 
 /// Smoothly turn a facing angle towards the movement direction. Returns the new yaw in radians.
@@ -636,16 +636,7 @@ mod tests {
         // A platform that ends at x = 0.
         let world = CollisionWorld::new(vec![SolidBox::aligned(Vec3::new(-10.0, -0.5, 0.0), Vec3::new(20.0, 1.0, 20.0))]);
         let late = |frames_after_edge: u32| {
-            let mut s = CharacterState::at(Vec3::new(-3.0, 0.0, 0.0));
-            settle(&mut s, &cfg, &world);
-            // Walk off the edge.
-            while s.feet.x < 0.5 {
-                step_character(&mut s, &walk(Vec3::X), &cfg, &world, 1.0 / 60.0);
-            }
-            assert!(!s.grounded, "should have walked off");
-            // Count frames since leaving the ground.
-            let mut s2 = s.clone();
-            // Rewind: replay from a fresh walk and stop counting at the exact edge frame.
+            // Walk off the edge and count frames from the first frame in the air.
             let mut s3 = CharacterState::at(Vec3::new(-3.0, 0.0, 0.0));
             settle(&mut s3, &cfg, &world);
             let mut left_ground_at = None;
@@ -661,7 +652,6 @@ mod tests {
                 }
             }
             step_character(&mut s3, &CharacterInput { wish: Vec3::X, jump_pressed: true, jump_held: true, ..Default::default() }, &cfg, &world, 1.0 / 60.0);
-            let _ = &mut s2;
             s3.just_jumped
         };
         assert!(late(3), "jump 3 frames after the edge works");
@@ -672,10 +662,10 @@ mod tests {
     fn jump_buffer_fires_on_landing() {
         let (cfg, world) = (ControllerConfig::default(), flat_world());
         let mut s = CharacterState::at(Vec3::new(0.0, 0.4, 0.0));
-        // Press jump while still falling, 0.05 s before touchdown.
+        // Touchdown is about 0.18 s in. Press jump at 0.1 s, still in the air.
         let mut jumped = false;
         for i in 0..60 {
-            let input = CharacterInput { jump_pressed: i == 2, jump_held: true, ..Default::default() };
+            let input = CharacterInput { jump_pressed: i == 6, jump_held: true, ..Default::default() };
             step_character(&mut s, &input, &cfg, &world, 1.0 / 60.0);
             jumped |= s.just_jumped;
         }
@@ -691,9 +681,47 @@ mod tests {
         let world = CollisionWorld::new(boxes);
         let mut s = CharacterState::at(Vec3::ZERO);
         settle(&mut s, &cfg, &world);
-        run(&mut s, walk(-Vec3::Z), &cfg, &world, 2.0);
+        // 1 s at 3.6 m/s ends in the middle of the 2 m long ledge.
+        run(&mut s, walk(-Vec3::Z), &cfg, &world, 1.0);
         assert!(s.feet.z < -2.5, "walked onto the ledge, z {}", s.feet.z);
         assert!((s.feet.y - 0.3).abs() < 0.02, "stands on the ledge, y {}", s.feet.y);
+        assert!(s.grounded);
+    }
+
+    fn ledge_world(height: f32) -> CollisionWorld {
+        let mut boxes = flat_world().boxes;
+        boxes.push(SolidBox::aligned(Vec3::new(0.0, height * 0.5, -3.0), Vec3::new(6.0, height, 2.0)));
+        CollisionWorld::new(boxes)
+    }
+
+    #[test]
+    fn steps_up_a_ledge_just_under_the_step_height() {
+        let cfg = ControllerConfig::default();
+        let world = ledge_world(0.4);
+        let mut s = CharacterState::at(Vec3::ZERO);
+        settle(&mut s, &cfg, &world);
+        run(&mut s, walk(-Vec3::Z), &cfg, &world, 1.0);
+        assert!((s.feet.y - 0.4).abs() < 0.02 && s.feet.z < -2.5, "feet {}", s.feet);
+    }
+
+    #[test]
+    fn does_not_step_over_a_ledge_above_the_step_height() {
+        let cfg = ControllerConfig::default();
+        let world = ledge_world(0.5);
+        let mut s = CharacterState::at(Vec3::ZERO);
+        settle(&mut s, &cfg, &world);
+        run(&mut s, walk(-Vec3::Z), &cfg, &world, 1.5);
+        assert!(s.feet.y < 0.01 && s.feet.z > -1.8, "blocked, feet {}", s.feet);
+    }
+
+    #[test]
+    fn walking_slowly_still_steps_up() {
+        let cfg = ControllerConfig::default();
+        let world = ledge_world(0.3);
+        let mut s = CharacterState::at(Vec3::ZERO);
+        settle(&mut s, &cfg, &world);
+        run(&mut s, walk(-Vec3::Z * 0.3), &cfg, &world, 3.0);
+        assert!((s.feet.y - 0.3).abs() < 0.02, "feet {}", s.feet);
         assert!(s.grounded);
     }
 
@@ -786,7 +814,8 @@ mod tests {
                 Vec3::new(0.8, top, 4.0),
             ));
         }
-        boxes.push(SolidBox::aligned(Vec3::new(-2.0, 0.4, 0.0), Vec3::new(4.0, 0.8, 4.0)));
+        // The top platform runs from x = -4 to the first step at x = 1.6.
+        boxes.push(SolidBox::aligned(Vec3::new(-1.2, 0.4, 0.0), Vec3::new(5.6, 0.8, 4.0)));
         let world = CollisionWorld::new(boxes);
         let mut s = CharacterState::at(Vec3::new(-1.0, 0.8, 0.0));
         settle(&mut s, &cfg, &world);
@@ -879,23 +908,5 @@ mod tests {
         // Facing +Z is yaw = pi. We are 0.1 away. Result is very close to pi.
         assert!((yaw - core::f32::consts::PI).abs() < 0.01);
         assert_eq!(turn_towards(1.0, Vec3::ZERO, 10.0, 0.1), 1.0);
-    }
-
-    #[test]
-    fn dbg_step() {
-        let cfg = ControllerConfig::default();
-        let mut boxes = flat_world().boxes;
-        boxes.push(SolidBox::aligned(Vec3::new(0.0, 0.15, -3.0), Vec3::new(6.0, 0.3, 2.0)));
-        let world = CollisionWorld::new(boxes);
-        let mut s = CharacterState::at(Vec3::ZERO);
-        settle(&mut s, &cfg, &world);
-        for i in 0..100 {
-            step_character(&mut s, &walk(-Vec3::Z), &cfg, &world, 1.0 / 60.0);
-            if i > 40 && i < 56 {
-                eprintln!("{i}: feet {:?} grounded {} vel {:?}", s.feet, s.grounded, s.velocity);
-            }
-        }
-        let up = try_step_up(&world, &cfg, s.feet, Vec3::new(0.0, 0.0, -0.03));
-        eprintln!("try_step_up at {:?} -> {:?}", s.feet, up);
     }
 }

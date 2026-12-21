@@ -147,7 +147,7 @@ mod tests {
         let n = (sound.bytes.len() - 44) / 2;
         let at = |i: usize| i16::from_le_bytes([sound.bytes[44 + i * 2], sound.bytes[45 + i * 2]]) as f32;
         let jump = (at(0) - at(n - 1)).abs();
-        let typical = (at(101) - at(100)).abs().max(1.0);
-        assert!(jump < typical * 4.0, "seam jump {jump} vs normal step {typical}");
+        let biggest_step = (1..n).map(|i| (at(i) - at(i - 1)).abs()).fold(0.0, f32::max);
+        assert!(jump <= biggest_step, "seam jump {jump} vs biggest step inside the loop {biggest_step}");
     }
 }

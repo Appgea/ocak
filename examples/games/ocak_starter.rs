@@ -34,8 +34,6 @@ use ocak_game::{
     actions::Action,
     audio::{self, AudioBus},
     prelude::*,
-    save::SaveSlot,
-    LoadRequest, SaveRequest,
 };
 
 const WIDTH: u32 = 1280;
@@ -391,6 +389,8 @@ struct Report {
     saved_at: Option<Vec3>,
     load_result: Option<f32>,
     shots_taken: Vec<PathBuf>,
+    printed: bool,
+    failed: bool,
 }
 
 fn scripted_run(
@@ -401,10 +401,7 @@ fn scripted_run(
     mut exit: MessageWriter<AppExit>,
     player: Query<&CharacterState, With<PlayerControlled>>,
     state: Res<State<GameState>>,
-    mut save: MessageWriter<SaveRequest>,
-    mut load: MessageWriter<LoadRequest>,
 ) {
-    let _ = (&mut save, &mut load);
     let now = Instant::now();
     if let Some(last) = report.last {
         // Only count the stretch where the world is simulating.
@@ -439,38 +436,39 @@ fn scripted_run(
     }
 
     if frame >= END {
-        let times = &report.frame_times_ms;
-        let average = if times.is_empty() { 0.0 } else { times.iter().sum::<f64>() / times.len() as f64 };
-        let mut sorted = times.clone();
-        sorted.sort_by(f64::total_cmp);
-        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
-        let worst = sorted.last().copied().unwrap_or(0.0);
-        if run.bench {
-            println!("frame time average: {average:.3} ms");
-            println!("frame time median: {median:.3} ms");
-            println!("frame time worst: {worst:.3} ms");
-        }
-        match report.load_result {
-            Some(distance) if distance < 0.05 => println!("save/load check: ok (restored within {distance:.4} m)"),
-            Some(distance) => {
-                println!("save/load check: FAILED (off by {distance:.3} m)");
-                exit.write(AppExit::error());
-                return;
+        if !report.printed {
+            report.printed = true;
+            let times = &report.frame_times_ms;
+            let average = if times.is_empty() { 0.0 } else { times.iter().sum::<f64>() / times.len() as f64 };
+            let mut sorted = times.clone();
+            sorted.sort_by(f64::total_cmp);
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let worst = sorted.last().copied().unwrap_or(0.0);
+            if run.bench {
+                println!("frame time average: {average:.3} ms");
+                println!("frame time median: {median:.3} ms");
+                println!("frame time worst: {worst:.3} ms");
             }
-            None => println!("save/load check: not reached"),
+            match report.load_result {
+                Some(distance) if distance < 0.05 => println!("save/load check: ok (restored within {distance:.4} m)"),
+                Some(distance) => {
+                    println!("save/load check: FAILED (off by {distance:.3} m)");
+                    report.failed = true;
+                }
+                None => {
+                    println!("save/load check: not reached");
+                    report.failed = true;
+                }
+            }
         }
         // Wait for every PNG to reach the disk before leaving.
-        if report.shots_taken.iter().all(|p| p.is_file()) || frame > END + 240 {
-            let missing = report.shots_taken.iter().filter(|p| !p.is_file()).count();
+        let missing = report.shots_taken.iter().filter(|p| !p.is_file()).count();
+        if missing == 0 || frame > END + 240 {
             if missing > 0 {
                 println!("pictures missing: {missing}");
-                exit.write(AppExit::error());
-            } else {
-                exit.write(AppExit::Success);
+                report.failed = true;
             }
-        } else {
-            // Not all written yet. Check again next frame without printing twice.
-            report.frame = END;
+            exit.write(if report.failed { AppExit::error() } else { AppExit::Success });
         }
     }
 }
