@@ -14,3 +14,7 @@ bevy = { path = "../..", default-features = false, features = ["std", "multi_thr
 [[example]]
 name = "ocak_motion"
 path = "../../examples/animation/ocak_motion.rs"
+
+[[bin]]
+name = "ocak_motion_cpu"
+path = "src/cpu.rs"
