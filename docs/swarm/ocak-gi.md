@@ -1,4 +1,4 @@
-# Diffuse bounce lighting without hardware ray tracing
+﻿# Diffuse bounce lighting without hardware ray tracing
 
 Ocak can light a raster room from an emissive mesh or reflected sunlight using a software-updated irradiance volume.
 
@@ -32,7 +32,7 @@ Lumen combines screen traces with a world-space representation and a cache of su
 From the repository root in PowerShell, with Python, NumPy and Pillow installed:
 
 ```powershell
-$env:CARGO_BUILD_JOBS='8'
+$env:CARGO_BUILD_JOBS='6'
 $env:RUSTC_WRAPPER='sccache'
 cargo build --example ocak_gi --no-default-features --features ocak,png
 $exe='target/debug/examples/ocak_gi.exe'
@@ -50,4 +50,22 @@ target/debug/examples/ocak_realism.exe --probes --bench --shoot target/daylight-
 ## Limits
 
 The default 12 × 6 × 12 grid updates over 12 frames. Each probe integrates 256 directions per refresh and keeps up to 12 sweeps of effective history. Fast lighting changes lag. Trilinear interpolation can leak across walls, and probes inside solid meshes can darken nearby surfaces. Each ray tests all tagged proxies. Large scenes need a spatial index, tighter update budgets, and visibility-aware interpolation. Metal receives no diffuse bounce from this method. Its reflections need a separate specular solution.
+
+## Reference-room results
+
+RTX 4080, Vulkan, NVIDIA 610.88. Lower RMSE means closer to the converged path-traced image. Values use displayed RGB in [0,1] at 320 by 192. Each entry gives RMSE followed by median GPU frame time in milliseconds. The last column is a separate short path-traced run for a timing comparison. The reference image itself comes from the converged run.
+
+| Room and capture | No GI | Software probes | Stock Solari | Short path trace |
+| --- | ---: | ---: | ---: | ---: |
+| [Window](shots/ocak-gi/window.png) | .3394 / 1.29 | .0839 / 1.79 | .2271 / 2.84 | .0950 / 1.72 |
+| [Emissive panels](shots/ocak-gi/panels.png) | .3512 / .62 | .0626 / 1.24 | .1360 / 2.54 | .0424 / 1.72 |
+| [Polished metal](shots/ocak-gi/metal.png) | .3070 / .66 | .1745 / 1.23 | .1289 / 2.53 | .0616 / 1.81 |
+
+Each strip shows no GI, software probes, stock Solari and the converged reference. Probes reduce error by 75%, 82% and 43% respectively. Stock Solari preserves reflections in the metal room. It also shows substantial noise with these settings. The Solari team's separately tuned renderer has additional filtering options.
+
+All captures had 64 warmup frames. The window had 192 further updates. Panels used 192 for raster and probes, and 96 for Solari. Metal used 128 for raster and probes, and 96 for Solari. The short path traces used 128 further updates each. For the DX12 cross-check the emissive room ran with ray queries disabled, scored .0615 RMSE and took 1.18 ms GPU, including .49 ms for the probe update. A separate GPU readback test moved an emitter from left to right. Mean upward red irradiance on the two halves changed from 812 / 111 to 233 / 689 on both APIs.
+
+At 1920 by 1080 the window room took 1.70, 3.49, 3.52 and 1.98 ms in the no-GI, probes, probes, no-GI sequence. Adding GI cost 1.67 ms on average, including .72 ms for the probe update. The complete lit frame averaged 3.51 ms.
+
+The next step is a local reflection capture for polished materials. The metal-room strip shows exactly where diffuse-only lighting loses the floor and sphere reflections. Performance on integrated GPUs and Apple Silicon remains unmeasured.
 
