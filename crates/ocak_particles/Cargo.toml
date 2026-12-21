@@ -1,0 +1,16 @@
+[package]
+name = "ocak_particles"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+bevy = { path = "../..", default-features = false, features = ["std", "async_executor", "bevy_render", "bevy_core_pipeline", "bevy_light", "bevy_window", "bevy_log", "multi_threaded"] }
+wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan", "dx12"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+bevy = { path = "../..", default-features = false, features = ["bevy_pbr", "png"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
