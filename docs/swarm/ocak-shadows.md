@@ -14,6 +14,7 @@ $env:RUSTC_WRAPPER = "sccache"
 cargo build --example ocak_shadows --no-default-features --features ocak,png
 $bench = ".\target\debug\examples\ocak_shadows.exe"
 & $bench --bench --shoot target/shadows/base
+& $bench --bench --no-snap --shoot target/shadows/no-snap
 & $bench --bench --no-blend --shoot target/shadows/no-blend
 & $bench --bench --pcss --shoot target/shadows/soft
 & $bench --bench --daylight --shoot target/shadows/daylight
@@ -39,8 +40,11 @@ The yard looks over the fence at the house. The shift view translates both eye a
 
 The RTX 4080 rendered all three Vulkan views at 1920 × 1080. The native cascade regression passed in isolation. Each table cell below contains two independent run medians from a serial A B B A comparison. Each median covers 180 measured frames. Other swarm jobs used the GPU during these trials.
 
+[Download all 28 native timing and memory readings](shots/ocak-shadows/native-timings.csv).
+
 | Comparison | A: GPU frame ms | B: GPU frame ms | A → B: wgpu allocation MiB |
 | --- | ---: | ---: | ---: |
+| Unsnapped → snapped, PCF | 1.066, 1.029 | 0.416, 0.832 | 135.13 → 135.13 |
 | No overlap → 20% overlap, PCF | 0.371, 0.628 | 0.595, 0.538 | 135.13 → 135.13 |
 | Blended PCF → upstream PCSS | 0.775, 0.890 | 0.578, 0.793 | 135.13 → 135.13 |
 | Upstream PCSS → add contact rays | 0.773, 1.047 | 1.337, 1.215 | 135.13 → 143.66 |
@@ -62,6 +66,9 @@ The leaf and foot crops show the upstream PCSS filter. The narrower leaf shadows
 
 After reprojecting the same wall points, PCF gave a mean RGB change of 0.686/255 and a 95th percentile of 2.411. Upstream PCSS with contacts gave 3.186 and 16.148. Both renders used the existing stable cascades. The filter leaves a larger temporal residual even with cascade snapping.
 
+The `--no-snap` control restores the fractional light-space offset after the engine positions each cascade. With the same PCF filter and camera movement, this raised the mean RGB change to 7.939 and the 95th percentile to 31.963. Enabling existing texel snapping reduced the mean by 91%.
+
+![Native PCF with snapping disabled](shots/ocak-shadows/native-unsnapped-motion.png)
 ![Native PCF through a camera move](shots/ocak-shadows/native-motion.png)
 ![Native upstream daylight through a camera move](shots/ocak-shadows/native-daylight-motion.png)
 
@@ -75,6 +82,10 @@ With the fixed shader, the blended PCF comparison measured 0.4905 and 2.3235 GPU
 ![Old and new PCSS on the wall](shots/ocak-shadows/native-kernel-wall.png)
 ![Light-space PCSS through the same camera move](shots/ocak-shadows/native-fixed-motion.png)
 ![Fence crossbars with and without contact rays](shots/ocak-shadows/native-contact-fence.png)
+
+In the 268 × 118 fence crop, 20 cm rays with 5 cm assumed thickness darkened 2,558 pixels by over ten RGB levels. Shortening the rays to 10 cm with 2.5 cm thickness left only 39 such pixels. The 16 cm and 4 cm settings left 2,310 pixels and still showed stippling. The preset keeps 20 cm to pick up the crossbars. To compare in your scene, run the example with `--daylight --contact-length 0.16 --contact-thickness 0.04`.
+
+![Fence contacts at three ray lengths and thicknesses](shots/ocak-shadows/native-contact-length.png)
 
 ## Virtual pages on the RTX 4080
 

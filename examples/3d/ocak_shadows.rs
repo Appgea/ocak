@@ -3,7 +3,8 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::RenderTarget,
     diagnostic::DiagnosticsStore,
-    light::DirectionalLightShadowMap,
+    light::{CascadeShadowConfig, Cascades, DirectionalLightShadowMap, SimulationLightSystems},
+    math::Vec3A,
     prelude::*,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
@@ -25,6 +26,8 @@ struct Settings {
     depth_bias: Option<f32>,
     normal_bias: Option<f32>,
     soft_size: Option<f32>,
+    contact_length: Option<f32>,
+    contact_thickness: Option<f32>,
 }
 
 fn main() {
@@ -33,6 +36,7 @@ fn main() {
     let mut output = None;
     let mut export = None;
     let mut vsm_probe = false;
+    let mut unsnapped = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bench" => (),
@@ -51,7 +55,10 @@ fn main() {
             }
             "--pcss" => settings.soft = true,
             "--contact" => settings.contact = true,
+            "--contact-length" => settings.contact_length = Some(value(&mut args, &arg)),
+            "--contact-thickness" => settings.contact_thickness = Some(value(&mut args, &arg)),
             "--no-blend" => settings.no_blend = true,
+            "--no-snap" => unsnapped = true,
             "--depth-bias" => settings.depth_bias = Some(value(&mut args, &arg)),
             "--normal-bias" => settings.normal_bias = Some(value(&mut args, &arg)),
             "--soft-size" => {
@@ -82,6 +89,14 @@ fn main() {
         )
         .add_plugins(RenderDiagnosticsPlugin)
         .add_systems(Startup, scene);
+    if unsnapped {
+        app.add_systems(
+            PostUpdate,
+            remove_texel_snap
+                .after(SimulationLightSystems::UpdateDirectionalLightCascades)
+                .before(SimulationLightSystems::UpdateLightFrusta),
+        );
+    }
     while app.plugins_state() == bevy::app::PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
@@ -107,7 +122,10 @@ fn main() {
         }),
     ));
     if settings.contact {
-        camera.insert(bevy::daylight::camera_shadows());
+        let mut contacts = bevy::daylight::camera_shadows();
+        contacts.length = settings.contact_length.unwrap_or(contacts.length);
+        contacts.thickness = settings.contact_thickness.unwrap_or(contacts.thickness);
+        camera.insert(contacts);
     }
     let camera = camera.id();
     app.insert_resource(settings);
@@ -225,6 +243,39 @@ fn frame(app: &mut App) {
             timeout: None,
         })
         .unwrap();
+}
+
+/// Restore the fractional part of the cascade centre for the unsnapped control.
+fn remove_texel_snap(
+    cameras: Query<(&GlobalTransform, &Projection)>,
+    mut lights: Query<(&GlobalTransform, &CascadeShadowConfig, &mut Cascades)>,
+) {
+    for (light, config, mut cascades) in &mut lights {
+        let world_from_light = Mat4::from_quat(light.rotation());
+        for (&entity, slices) in &mut cascades.cascades {
+            let Ok((camera, projection)) = cameras.get(entity) else {
+                continue;
+            };
+            let light_from_camera = world_from_light.transpose() * camera.to_matrix();
+            let mut near = config.minimum_distance;
+            for (slice, &far) in slices.iter_mut().zip(&config.bounds) {
+                let mut min = Vec3A::splat(f32::MAX);
+                let mut max = Vec3A::splat(f32::MIN);
+                for corner in projection.get_frustum_corners(-near, -far) {
+                    let point = light_from_camera.transform_point3a(corner);
+                    min = min.min(point);
+                    max = max.max(point);
+                }
+                let centre = (min + max) * 0.5;
+                let texels = centre / slice.texel_size;
+                let shift = (texels - texels.floor()) * slice.texel_size;
+                let shift = Vec4::new(shift.x, shift.y, 0.0, 0.0);
+                slice.world_from_cascade.w_axis += world_from_light * shift;
+                slice.clip_from_world.w_axis -= slice.clip_from_cascade * shift;
+                near = far * (1.0 - config.overlap_proportion);
+            }
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]

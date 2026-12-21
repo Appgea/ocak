@@ -1,4 +1,3 @@
-import itertools
 from pathlib import Path
 import re
 import subprocess
@@ -13,18 +12,28 @@ parser = argparse.ArgumentParser(
 )
 parser.add_argument("executable", type=Path)
 parser.add_argument("--out", type=Path, default=Path("target/shadow-trials"))
+pairs = [
+    ("no-snap", "base"),
+    ("no-blend", "base"),
+    ("base", "soft"),
+    ("soft", "daylight"),
+]
+parser.add_argument("--pair", choices=[f"{a}-{b}" for a, b in pairs])
 args = parser.parse_args()
 root = args.out
 exe = args.executable.resolve()
 root.mkdir(parents=True, exist_ok=True)
 modes = {
+    "no-snap": ["--no-snap"],
     "no-blend": ["--no-blend"],
     "base": [],
     "soft": ["--pcss"],
     "daylight": ["--daylight"],
 }
 results = {}
-for a, b in itertools.pairwise(modes):
+for a, b in pairs:
+    if args.pair and args.pair != f"{a}-{b}":
+        continue
     group = []
     for i, mode in enumerate((a, b, b, a)):
         folder = root / f"{a}-{b}-{i}-{mode}"
