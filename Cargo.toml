@@ -1609,6 +1609,18 @@ category = "3D Rendering"
 wasm = false
 
 [[example]]
+name = "solari_reference"
+path = "examples/3d/solari_reference.rs"
+required-features = ["bevy_solari", "bevy_anti_alias", "bevy_winit", "png"]
+
+[package.metadata.example.solari_reference]
+name = "Solari reference views"
+description = "Compare fixed real-time lighting views with accumulated path tracing."
+category = "3D Rendering"
+wasm = false
+hidden = true
+
+[[example]]
 name = "solari_reflections"
 path = "examples/3d/solari_reflections.rs"
 doc-scrape-examples = true
