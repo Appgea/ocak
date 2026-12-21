@@ -443,6 +443,371 @@ impl Scene<'_, '_, '_> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Ground dressing: macro color variation, dirt patches, grass clumps, flowers
+// ---------------------------------------------------------------------------------------------
+
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.0 >> 8) as f32 / 16777216.0
+    }
+    fn range(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.next()
+    }
+}
+
+fn hash01(x: i32, y: i32, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(374761393)
+        ^ (y as u32).wrapping_mul(668265263)
+        ^ seed.wrapping_mul(2246822519);
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    h ^= h >> 16;
+    (h & 0xFF_FFFF) as f32 / 16777216.0
+}
+
+/// Smooth value noise in 0..1.
+fn vnoise(x: f32, y: f32, seed: u32) -> f32 {
+    let (xf, yf) = (x.floor(), y.floor());
+    let (fx, fy) = (x - xf, y - yf);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let (xi, yi) = (xf as i32, yf as i32);
+    let a = hash01(xi, yi, seed);
+    let b = hash01(xi + 1, yi, seed);
+    let c = hash01(xi, yi + 1, seed);
+    let d = hash01(xi + 1, yi + 1, seed);
+    let top = a + (b - a) * sx;
+    let bottom = c + (d - c) * sx;
+    top + (bottom - top) * sy
+}
+
+fn fbm(x: f32, y: f32, seed: u32) -> f32 {
+    0.55 * vnoise(x, y, seed) + 0.3 * vnoise(x * 2.1, y * 2.1, seed + 1) + 0.15 * vnoise(x * 4.3, y * 4.3, seed + 2)
+}
+
+/// Where the ground is covered: house, terrace, path.
+fn covered(x: f32, z: f32, pad: f32) -> bool {
+    let house = x > -9.0 - pad && x < 9.0 + pad && z > -7.0 - pad && z < 6.6 + pad;
+    let path = x > -2.4 - pad && x < 1.0 + pad && z > 3.5;
+    house || path
+}
+
+/// Large-scale grass color: lush green, sun-dried yellow, and a few worn spots.
+fn macro_tint(x: f32, z: f32) -> Vec3 {
+    let big = fbm(x / 34.0, z / 34.0, 11);
+    let mid = fbm(x / 9.0, z / 9.0, 23);
+    let dry = ((big - 0.45) / 0.35).clamp(0.0, 1.0) * 0.7;
+    let lush = Vec3::new(0.62, 1.0, 0.52);
+    let sun_dried = Vec3::new(0.95, 1.05, 0.5);
+    let mut c = lush.lerp(sun_dried, dry);
+    let worn = ((mid - 0.66) / 0.2).clamp(0.0, 1.0);
+    c = c.lerp(Vec3::new(0.95, 0.85, 0.6), worn * 0.4);
+    c * (0.9 + 0.2 * fbm(x / 3.0, z / 3.0, 31))
+}
+
+/// A noisy flat disc with world-space UVs. `y` is the height above the ground.
+fn patch_mesh(center: Vec3, radius: f32, seed: u32, tile: f32) -> Mesh {
+    const N: usize = 40;
+    let mut pos = vec![[0.0, 0.0, 0.0]];
+    for i in 0..N {
+        let a = i as f32 / N as f32 * 2.0 * PI;
+        let r = radius * (0.6 + 0.8 * fbm(a.cos() * 1.7 + seed as f32, a.sin() * 1.7, seed));
+        pos.push([a.cos() * r, 0.0, a.sin() * r]);
+    }
+    let mut idx = Vec::new();
+    for i in 0..N {
+        idx.extend([0, 1 + ((i + 1) % N) as u32, 1 + i as u32]);
+    }
+    let uv: Vec<[f32; 2]> = pos.iter().map(|p| [(p[0] + center.x) / tile, (p[2] + center.z) / tile]).collect();
+    let n = pos.len();
+    let mut m = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    m.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+    m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; n]);
+    m.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+    m.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0, 0.0, 0.0, 1.0]; n]);
+    m.insert_indices(Indices::U32(idx));
+    m
+}
+
+/// A tuft of grass blades: bent, tapered, with soft up-leaning normals.
+fn clump_mesh(seed: u32) -> Mesh {
+    let mut rng = Rng(seed.wrapping_mul(7919).wrapping_add(13));
+    let (mut pos, mut nor, mut uv, mut idx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..9 {
+        let yaw = rng.range(0.0, 2.0 * PI);
+        let (s, c) = yaw.sin_cos();
+        let off = Vec3::new(rng.range(-0.09, 0.09), 0.0, rng.range(-0.09, 0.09));
+        let h = rng.range(0.09, 0.2);
+        let w = rng.range(0.008, 0.013);
+        let lean = rng.range(0.04, 0.2) * h;
+        let right = Vec3::new(c, 0.0, -s);
+        let fwd = Vec3::new(s, 0.0, c);
+        let base = pos.len() as u32;
+        let pts = [
+            off - right * w,
+            off + right * w,
+            off + fwd * lean * 0.4 + Vec3::Y * h * 0.55 - right * w * 0.7,
+            off + fwd * lean * 0.4 + Vec3::Y * h * 0.55 + right * w * 0.7,
+            off + fwd * lean + Vec3::Y * h,
+        ];
+        let face = right.cross(Vec3::Y).normalize();
+        let n = (face * 0.12 + Vec3::Y * 0.88).normalize();
+        for (i, p) in pts.iter().enumerate() {
+            pos.push(p.to_array());
+            nor.push(n.to_array());
+            uv.push([off.x * 3.0 + i as f32 * 0.02, p.y * 0.8 + off.z * 3.0]);
+        }
+        idx.extend([base, base + 1, base + 3, base, base + 3, base + 2, base + 2, base + 3, base + 4]);
+    }
+    let count = pos.len();
+    let mut m = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    m.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+    m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
+    m.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+    m.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0, 0.0, 0.0, 1.0]; count]);
+    m.insert_indices(Indices::U32(idx));
+    m
+}
+
+fn ground_dressing(
+    s: &mut Scene,
+    materials: &mut Assets<StandardMaterial>,
+    m: &Mats,
+    plain: &StandardMaterial,
+) {
+    // Tinted ground tiles: one shared quad, one material per tile, world-aligned UVs, so the
+    // 2.5 m grass texture runs on across tiles while the color drifts slowly (no visible repeat).
+    const TILE: f32 = 1.5;
+    let mut quad = Plane3d::default().mesh().size(TILE, TILE).build();
+    if let Some(VertexAttributeValues::Float32x2(uv)) = quad.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
+        for t in uv.iter_mut() {
+            t[0] *= TILE / 2.5;
+            t[1] *= TILE / 2.5;
+        }
+    }
+    let quad = s.meshes.add(finish(quad));
+    let (nx, nz) = (60, 74);
+    let (x0, z0) = (-45.0_f32, -48.0_f32);
+    for i in 0..nx {
+        for j in 0..nz {
+            let (cx, cz) = (x0 + (i as f32 + 0.5) * TILE, z0 + (j as f32 + 0.5) * TILE);
+            // Only the house and terrace are left bare; the path sits above the tiles.
+            if cx.abs() < 8.8 + TILE * 0.5 && cz > -6.6 - TILE * 0.5 && cz < 6.3 + TILE * 0.5 {
+                continue;
+            }
+            let t = macro_tint(cx, cz);
+            let mut mat = plain.clone();
+            mat.base_color = Color::srgb(t.x, t.y, t.z);
+            mat.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
+                (cx - TILE * 0.5) / 2.5,
+                (cz - TILE * 0.5) / 2.5,
+            ));
+            let h = materials.add(mat);
+            s.commands.spawn((
+                Mesh3d(quad.clone()),
+                RaytracingMesh3d(quad.clone()),
+                MeshMaterial3d(h),
+                Transform::from_xyz(cx, 0.004, cz),
+            ));
+        }
+    }
+
+    // Dirt patches: a wider greenish skirt under a darker core, so the edge fades a little.
+    let mut skirt = plain.clone();
+    skirt.base_color = Color::srgb(0.55, 0.62, 0.32);
+    let skirt = materials.add(skirt);
+    for (k, (x, z, r)) in [
+        (-5.0, 10.0, 1.6), (5.5, 8.0, 1.2), (-8.0, 16.0, 2.2), (9.0, 14.0, 1.8), (-3.0, 24.0, 1.5),
+        (7.0, 26.0, 2.0), (-12.0, -3.0, 2.2), (10.0, -4.0, 1.8), (-9.5, 2.5, 2.0), (9.5, -9.0, 2.2),
+        (-11.0, -8.0, 2.0), (-2.3, 12.0, 0.9), (1.0, 18.0, 1.0), (-2.4, 28.0, 1.1), (14.0, 6.0, 2.6),
+        (-16.0, 8.0, 2.4), (3.0, -14.0, 2.2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = Vec3::new(x, 0.0, z);
+        let seed = 100 + k as u32 * 7;
+        s.put(finish(patch_mesh(c, r * 1.35, seed, 2.5)), &skirt, Transform::from_translation(c + Vec3::Y * 0.007));
+        s.put(finish(patch_mesh(c, r, seed + 1, 2.0)), &m.dirt, Transform::from_translation(c + Vec3::Y * 0.010));
+    }
+
+    // Grass tufts, denser in meadow patches and thin on worn ground.
+    let mut tufts = Vec::new();
+    for (k, tint) in [(0.0, Vec3::new(0.8, 1.2, 0.5)), (1.0, Vec3::new(1.2, 1.2, 0.6)), (2.0, Vec3::new(0.65, 1.0, 0.45))]
+        .into_iter()
+        .enumerate()
+    {
+        let mut mat = plain.clone();
+        mat.base_color = Color::srgb(tint.1.x, tint.1.y, tint.1.z);
+        mat.normal_map_texture = None;
+        mat.double_sided = true;
+        mat.cull_mode = None;
+        mat.perceptual_roughness = 0.8;
+        tufts.push((s.meshes.add(clump_mesh(k as u32 + 1)), materials.add(mat)));
+    }
+    let mut rng = Rng(4242);
+    let mut placed = 0;
+    let mut tries = 0;
+    while placed < 24000 && tries < 400000 {
+        tries += 1;
+        let (x, z) = (rng.range(-34.0, 34.0), rng.range(-8.0, 36.0));
+        if covered(x, z, 0.3) {
+            continue;
+        }
+        let meadow = fbm(x / 6.0, z / 6.0, 77);
+        if rng.next() > ((meadow - 0.3) * 2.2).clamp(0.05, 1.0) {
+            continue;
+        }
+        let dry = ((fbm(x / 34.0, z / 34.0, 11) - 0.42) / 0.3).clamp(0.0, 1.0);
+        let v = if rng.next() < 0.2 + dry * 0.5 { 1 } else if rng.next() < 0.5 { 0 } else { 2 };
+        let (mesh, mat) = &tufts[v];
+        let sc = rng.range(0.8, 1.5);
+        s.commands.spawn((
+            Mesh3d(mesh.clone()),
+            RaytracingMesh3d(mesh.clone()),
+            MeshMaterial3d(mat.clone()),
+            Transform::from_xyz(x, 0.0, z)
+                .with_rotation(Quat::from_rotation_y(rng.range(0.0, 2.0 * PI)))
+                .with_scale(Vec3::new(sc, sc * rng.range(0.8, 1.3), sc)),
+        ));
+        placed += 1;
+    }
+
+    // Wildflowers in small drifts.
+    let head = s.meshes.add(finish(Circle::new(0.05).mesh().resolution(7).build()));
+    let stem = s.meshes.add(clump_mesh(9));
+    let flower_mats: Vec<_> = [
+        Color::srgb(0.95, 0.95, 0.9),
+        Color::srgb(1.0, 0.85, 0.15),
+        Color::srgb(0.75, 0.35, 0.8),
+        Color::srgb(0.95, 0.4, 0.4),
+    ]
+    .into_iter()
+    .map(|c| {
+        materials.add(StandardMaterial {
+            base_color: c,
+            perceptual_roughness: 0.6,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        })
+    })
+    .collect();
+    let mut drifts = 0;
+    while drifts < 24 {
+        let (cx, cz) = (rng.range(-26.0, 26.0), rng.range(-12.0, 34.0));
+        if covered(cx, cz, 1.5) {
+            continue;
+        }
+        drifts += 1;
+        let color = (rng.next() * 4.0) as usize % 4;
+        for _ in 0..28 {
+            let (x, z) = (cx + rng.range(-1.6, 1.6), cz + rng.range(-1.6, 1.6));
+            if covered(x, z, 0.3) {
+                continue;
+            }
+            let h = rng.range(0.12, 0.26);
+            let tilt = Quat::from_rotation_x(-PI / 2.0 + rng.range(-0.25, 0.25)) * Quat::from_rotation_z(rng.range(0.0, 6.28));
+            s.commands.spawn((
+                Mesh3d(head.clone()),
+                RaytracingMesh3d(head.clone()),
+                MeshMaterial3d(flower_mats[color].clone()),
+                Transform::from_xyz(x, h, z).with_rotation(tilt),
+            ));
+            s.commands.spawn((
+                Mesh3d(stem.clone()),
+                RaytracingMesh3d(stem.clone()),
+                MeshMaterial3d(tufts[0].1.clone()),
+                Transform::from_xyz(x, 0.0, z).with_scale(Vec3::new(0.3, h * 2.0, 0.3)),
+            ));
+        }
+    }
+}
+
+/// A cumulus: a heap of noise-displaced spheres, flat on the bottom. Real geometry, so Solari
+/// lights it, shadows from it, and bounces light off it. No alpha needed.
+fn cloud_mesh(seed: u32, width: f32) -> Mesh {
+    let mut rng = Rng(seed.wrapping_mul(2654435761).wrapping_add(7));
+    let mut out: Option<Mesh> = None;
+    let lumps = 26;
+    for i in 0..lumps {
+        let t = i as f32 / lumps as f32;
+        // Bigger lumps in the middle, small puffs at the rim; heaped up in the center.
+        let ax = rng.range(-1.0, 1.0);
+        let az = rng.range(-0.7, 0.7);
+        let r2 = ax * ax + az * az;
+        let size = width * rng.range(0.16, 0.3) * (1.0 - 0.5 * r2.min(1.0));
+        let center = Vec3::new(
+            ax * width * 0.5,
+            (1.0 - r2.min(1.0)) * width * 0.16 * rng.range(0.4, 1.0) + size * 0.3,
+            az * width * 0.5,
+        );
+        let mut m = Sphere::new(1.0).mesh().ico(4).unwrap();
+        if let Some(VertexAttributeValues::Float32x3(p)) = m.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+            for v in p.iter_mut() {
+                let d = Vec3::from(*v);
+                let w = center + d * size;
+                let n = fbm(w.x / (width * 0.12) + t * 9.0, w.y / (width * 0.12) + w.z / (width * 0.2), seed + 5);
+                let mut q = d * size * (0.78 + 0.5 * n);
+                q.y *= 0.8;
+                // Flat bottom.
+                q.y = q.y.max(-size * 0.35);
+                *v = (center + q).to_array();
+            }
+        }
+        match &mut out {
+            None => out = Some(m),
+            Some(o) => o.merge(&m).unwrap(),
+        }
+    }
+    let mut m = out.unwrap();
+    m.compute_smooth_normals();
+    finish(m)
+}
+
+fn clouds(s: &mut Scene, materials: &mut Assets<StandardMaterial>) {
+    let mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.92, 0.92, 0.94),
+        perceptual_roughness: 1.0,
+        reflectance: 0.1,
+        ..default()
+    });
+    // (azimuth degrees measured from +x toward +z, distance m, height m, width m).
+    // The sun is at azimuth 33. Keep every cloud well away from it: a cloud on the sun line
+    // shades the whole yard.
+    for (k, (az, dist, h, w)) in [
+        (-100.0_f32, 5200.0_f32, 1500.0_f32, 1500.0_f32),
+        (-80.0, 7000.0, 2100.0, 2000.0),
+        (-125.0, 6500.0, 1900.0, 1700.0),
+        (-60.0, 5000.0, 1200.0, 1100.0),
+        (-148.0, 7500.0, 2400.0, 2300.0),
+        (-30.0, 7200.0, 1900.0, 1700.0),
+        (-170.0, 6000.0, 1700.0, 1500.0),
+        (110.0, 6500.0, 2200.0, 1900.0),
+        (5.0, 8000.0, 2300.0, 1800.0),
+        (-110.0, 9500.0, 2900.0, 2800.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = az.to_radians();
+        let mesh = cloud_mesh(k as u32 + 3, w);
+        s.put(
+            mesh,
+            &mat,
+            Transform::from_xyz(a.cos() * dist, h, a.sin() * dist).with_rotation(Quat::from_rotation_y(k as f32 * 1.7)),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The scene
 // ---------------------------------------------------------------------------------------------
 
@@ -538,7 +903,7 @@ fn setup_scene(
     ));
 
     // ---- Ground ----
-    let size = 800.0;
+    let size = 8000.0;
     s.block(
         Vec3::new(-size, -0.6, -size),
         Vec3::new(size, 0.0, size),
@@ -548,7 +913,11 @@ fn setup_scene(
     // Dirt path from the yard edge to the terrace.
     s.block(Vec3::new(-2.0, -0.02, 4.0), Vec3::new(0.6, 0.012, 40.0), &m.dirt, 2.0);
     // Terrace slab in front of the house.
-    s.block(Vec3::new(-8.5, -0.3, 0.15), Vec3::new(8.5, 0.0, 6.0), &m.paving, 1.6);
+    s.block(Vec3::new(-8.5, -0.3, 0.15), Vec3::new(8.5, 0.02, 6.0), &m.paving, 1.6);
+    let plain = materials.get(&m.grass).unwrap().clone();
+    if knob("DRESS", 1.0) > 0.5 {
+        ground_dressing(&mut s, &mut materials, &m, &plain);
+    }
 
     // ---- House shell ----
     let (x0, x1) = (-4.15, 4.15);
@@ -805,6 +1174,9 @@ fn setup_scene(
     s.tree(Vec3::new(56.0, 0.0, 52.0), 2.4, &m.dark_wood, &m.leaf, 1.0);
     s.tree(Vec3::new(84.0, 0.0, 84.0), 3.0, &m.dark_wood, &m.leaf, 3.0);
     // Hills on the horizon.
+    // They sit about 5 times farther than a plain scene would put them (and are 5 times bigger,
+    // so they look the same size). That is what lets the atmosphere's aerial perspective haze them.
+    let far = knob("FAR", 5.0);
     for (x, z, sx, sy, sz) in [
         (-420.0, -520.0, 420.0, 70.0, 160.0),
         (180.0, -600.0, 520.0, 110.0, 200.0),
@@ -812,7 +1184,16 @@ fn setup_scene(
         (-650.0, 100.0, 220.0, 50.0, 300.0),
         (-120.0, 700.0, 500.0, 40.0, 150.0),
     ] {
-        s.blob(Vec3::new(x, -sy * 0.35, z), Vec3::new(sx, sy, sz), 0.0, &m.hill, 40.0);
+        s.blob(
+            Vec3::new(x, -sy * 0.35, z) * far,
+            Vec3::new(sx, sy, sz) * far,
+            0.0,
+            &m.hill,
+            40.0 * far,
+        );
+    }
+    if knob("CLOUDS", 1.0) > 0.5 {
+        clouds(&mut s, &mut materials);
     }
     // CC0 glTF props from the Khronos sample assets (see ocak/showcase_assets.py).
     let model = |name: &str| {
@@ -933,7 +1314,11 @@ fn setup_camera(
         Msaa::Off,
         TemporalAntiAliasing::default(),
         // Sky: atmosphere drives both the visible sky and the ambient light Solari samples.
-        AtmosphereSettings::default(),
+        AtmosphereSettings {
+            // 32 slices over this range. The default 32 km gives hills at 1 km no haze at all.
+            aerial_view_lut_max_distance: knob("AERIAL", 24000.0),
+            ..default()
+        },
         AtmosphereEnvironmentMapLight::default(),
         VolumetricFog {
             ambient_intensity: 0.0,
