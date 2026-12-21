@@ -18,6 +18,9 @@ pub(super) struct Motion {
     pub stair_samples: usize,
     pub stair_peak_cm: f32,
     pub trace: u64,
+    pub pivot_angle: f32,
+    pub pivot_cm: f32,
+    pivot_start: Option<(f32, Vec3)>,
     lib: Library,
     actor: Actor,
     bones: Vec<Entity>,
@@ -43,6 +46,9 @@ pub fn install(app: &mut App) {
         stair_samples: 0,
         stair_peak_cm: 0.0,
         trace: 0,
+        pivot_angle: 0.0,
+        pivot_cm: 0.0,
+        pivot_start: None,
         lib,
         actor,
         bones: Vec::new(),
@@ -155,9 +161,30 @@ fn animate(
             } else {
                 start
             })
+        } else if wish.length_squared() < 0.001 {
+            if (starts[5]..starts[6] - 1).contains(&frame) {
+                Some(frame + 1)
+            } else if velocity.length() > 0.4 {
+                Some(starts[5])
+            } else if frame < starts[1] {
+                Some((frame + 1) % starts[1])
+            } else {
+                Some(0)
+            }
         } else {
             None
         };
+        if state.grounded && pivot.remaining.abs() > 0.001 && velocity.length() < 0.1 {
+            let (start_yaw, start_root) = *m.pivot_start.get_or_insert((yaw, root));
+            let delta = yaw - start_yaw;
+            let angle = delta.sin().atan2(delta.cos()).abs();
+            if angle > m.pivot_angle {
+                m.pivot_angle = angle;
+                m.pivot_cm = (root - start_root).xz().length() * 100.0;
+            }
+        } else {
+            m.pivot_start = None;
+        }
         m.airborne = !state.grounded;
         m.actor.drive(
             &m.lib,

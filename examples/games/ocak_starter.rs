@@ -406,13 +406,13 @@ fn motion_steps() -> Vec<Step> {
     use Action::*;
     use Step::*;
     vec![
-        Wait(60), Press(MenuConfirm), Wait(30), Shoot("01-idle"),
+        WaitReal(5.0), Press(MenuConfirm), Wait(60), Shoot("01-idle"),
         go(-6.0, 5.0), go(-6.0, 0.6), Shoot("02-stairs"),
         go(-6.0, -4.5),
         Go(Walk { to: Vec2::new(-6.0, -9.0), sprint: true,
             jump_at: Some(Vec2::new(-6.0, -6.1)), shot_after_jump: Some(("03-jump", 14)) }),
         run_to(-1.0, -9.0), run_to(1.0, 0.0), run_to(6.0, 4.5),
-        go(6.0, 0.8), Shoot("04-slope"), go(6.0, -4.5),
+        go(6.0, 0.8), Shoot("04-slope"), go(6.0, -4.5), run_to(6.0, -12.0),
         Wait(40), Shoot("05-stop"),
         Drive(MoveForward, true, 55, Some((38, "06-sprint"))),
         Drive(MoveBack, true, 160, Some((32, "07-pivot"))),
@@ -729,6 +729,7 @@ fn scripted_run(
                 println!("planted toe peak {:.3} cm, {} full-contact foot samples; ticks per clip {:?}", m.peak_cm, m.samples, m.clips);
                 println!("changing speed peak {:.3} cm, {} full-contact foot samples", m.changing_speed_cm, m.changing_speed_samples);
                 println!("stairs peak {:.3} cm, {} full-contact foot samples; replay signature {:016x}", m.stair_peak_cm, m.stair_samples, m.trace);
+                println!("longest grounded pivot {:.1} degrees; {:.2} cm of horizontal travel after braking", m.pivot_angle.to_degrees(), m.pivot_cm);
                 report.failed |= m.samples == 0 || m.stair_samples == 0;
             }
             match report.load_distance {
