@@ -1,5 +1,5 @@
 //! Bake one indexed glTF triangle primitive in mesh-local coordinates.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use bevy::{
     asset::{
         saver::{AssetSaver, SavedAsset},
@@ -21,23 +21,31 @@ fn main() -> Result<()> {
     };
     let (doc, buffers, _) = gltf::import(source)?;
     let mut primitives = doc.meshes().flat_map(|mesh| mesh.primitives());
-    let p = primitives.next().context("missing primitive")?;
+    let p = primitives
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing primitive"))?;
     ensure!(primitives.next().is_none(), "expected one primitive");
     ensure!(
         p.mode() == gltf::mesh::Mode::Triangles,
         "expected triangles"
     );
     let r = p.reader(|b| Some(&buffers[b.index()].0));
-    let positions: Vec<_> = r.read_positions().context("missing positions")?.collect();
+    let positions: Vec<_> = r
+        .read_positions()
+        .ok_or_else(|| anyhow::anyhow!("missing positions"))?
+        .collect();
     let indices: Vec<_> = r
         .read_indices()
-        .context("missing indices")?
+        .ok_or_else(|| anyhow::anyhow!("missing indices"))?
         .into_u32()
         .collect();
-    let normals: Vec<_> = r.read_normals().context("missing normals")?.collect();
+    let normals: Vec<_> = r
+        .read_normals()
+        .ok_or_else(|| anyhow::anyhow!("missing normals"))?
+        .collect();
     let uvs: Vec<_> = r
         .read_tex_coords(0)
-        .context("missing UVs")?
+        .ok_or_else(|| anyhow::anyhow!("missing UVs"))?
         .into_f32()
         .collect();
     ensure!(

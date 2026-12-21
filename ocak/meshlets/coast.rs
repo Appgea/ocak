@@ -1,5 +1,5 @@
 //! Offscreen comparison of a coastal scan rendered with meshlets or whole-mesh LODs.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use bevy::{
     app::PluginsState,
     asset::UntypedAssetId,
@@ -58,9 +58,10 @@ fn main() -> Result<()> {
             "--solari" => solari = true,
             "--bench" => (),
             "--shoot" => {
-                shots = Some(PathBuf::from(
-                    args.next().context("--shoot needs a directory")?,
-                ))
+                shots =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        anyhow::anyhow!("--shoot needs a directory")
+                    })?))
             }
             _ => anyhow::bail!("unknown argument {arg}"),
         }
@@ -208,7 +209,9 @@ fn main() -> Result<()> {
     }
     if let Some(proxy) = proxy {
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
-        let mesh = meshes.get_mut(&proxy).context("missing raytracing proxy")?;
+        let mesh = meshes
+            .get_mut(&proxy)
+            .ok_or_else(|| anyhow::anyhow!("missing raytracing proxy"))?;
         if !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
             mesh.generate_tangents()?;
         }
