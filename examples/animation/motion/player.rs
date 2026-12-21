@@ -69,7 +69,7 @@ fn spawn(mut commands: Commands, assets: Res<AssetServer>, mut gate: ResMut<Boot
             state: CharacterState::at(super::SPAWN),
             ..default()
         })
-        .insert(PivotTurn::default())
+        .insert((PivotTurn::default(), Visibility::default()))
         .with_child((
             WorldAssetRoot(model),
             Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::PI)),

@@ -311,6 +311,9 @@ fn setup_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>, run: 
         },
         Projection::from(PerspectiveProjection { fov: 62.0_f32.to_radians(), ..default() }),
     ));
+    if run.motion {
+        camera.insert((Msaa::Off, bevy::anti_alias::taa::TemporalAntiAliasing::default()));
+    }
     if run.scripted() {
         let image = Image::new_target_texture(run.size.0, run.size.1, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb));
         let handle = images.add(image);

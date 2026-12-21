@@ -370,7 +370,10 @@ fn handle_save_load(
 fn apply_quality(
     settings: Res<Settings>,
     mut shadows: Option<ResMut<bevy::light::DirectionalLightShadowMap>>,
-    mut cameras: Query<&mut bevy::render::view::Msaa, With<Camera3d>>,
+    mut cameras: Query<
+        &mut bevy::render::view::Msaa,
+        (With<Camera3d>, Without<bevy::anti_alias::taa::TemporalAntiAliasing>),
+    >,
 ) {
     if !settings.is_changed() {
         return;
