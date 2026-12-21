@@ -2,6 +2,7 @@
 //! Rock is triplanar so cliffs do not stretch. Grass and dirt use top-down mapping with a second,
 //! larger sample to hide repetition. With `mode` 1 the surface is plain triplanar rock (boulders).
 
+import bevy_pbr::render::mesh_view_bindings::view;
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
@@ -116,9 +117,23 @@ fn fragment(
     let fine_noise = vnoise(wp.xz * 0.35);
 
     // Always sample everything so derivatives stay valid.
-    let g = sample_planar(grass_diff, grass_nor, wp, n, params.tiling.x);
-    let r = sample_triplanar(rock_diff, rock_nor, wp, n, params.tiling.y);
-    let d = sample_planar(dirt_diff, dirt_nor, wp, n, params.tiling.z);
+    let g0 = sample_planar(grass_diff, grass_nor, wp, n, params.tiling.x);
+    let r0 = sample_triplanar(rock_diff, rock_nor, wp, n, params.tiling.y);
+    let d0 = sample_planar(dirt_diff, dirt_nor, wp, n, params.tiling.z);
+
+    // Far away a repeating tile shows as a grid even at its lowest mips. Fade each layer to its
+    // mean colour, then bring back variation at a scale that suits the distance.
+    let eye_dist = length(view.world_position.xyz - wp);
+    let far = smoothstep(30.0, 260.0, eye_dist);
+    let mean_g = textureSampleLevel(grass_diff, tex_sampler, vec2<f32>(0.5), 12.0).rgb;
+    let mean_r = textureSampleLevel(rock_diff, tex_sampler, vec2<f32>(0.5), 12.0).rgb;
+    let mean_d = textureSampleLevel(dirt_diff, tex_sampler, vec2<f32>(0.5), 12.0).rgb;
+    let macro_a = 0.6 + 0.8 * fbm2(wp.xz * 0.011);
+    let strata = fbm2(vec2<f32>((wp.x + wp.z) * 0.05, wp.y * 0.11)) * 0.6 + vnoise(vec2<f32>((wp.x - wp.z) * 0.9, wp.y * 0.35)) * 0.4;
+    let macro_r = 0.62 + 0.76 * strata;
+    let g = Sampled(mix(g0.color, mean_g * macro_a, far), g0.normal);
+    let r = Sampled(mix(r0.color, mean_r * macro_r, far), r0.normal);
+    let d = Sampled(mix(d0.color, mean_d * macro_a, far), d0.normal);
 
     var rock_w = smoothstep(0.17, 0.33, slope + (patch_noise - 0.5) * 0.10 + (fine_noise - 0.5) * 0.03);
     // Bare rock high up, even on gentle ground.
@@ -142,13 +157,13 @@ fn fragment(
     let a_g = grass_w + hg * grass_w;
     let a_r = rock_w + hr * rock_w;
     let a_d = dirt_w + hd * dirt_w;
-    let top = max(a_g, max(a_r, a_d)) - 0.3;
+    let top = max(a_g, max(a_r, a_d)) - 0.5;
     var bw = vec3<f32>(max(a_g - top, 0.0), max(a_r - top, 0.0), max(a_d - top, 0.0));
     bw = bw / max(bw.x + bw.y + bw.z, 0.0001);
 
     // The scanned grass is leaf litter and reads tan. Push it toward living green, tone the pale
     // rock down, and warm the dirt.
-    let g_col = g.color * vec3<f32>(0.50, 0.92, 0.42);
+    let g_col = g.color * mix(vec3<f32>(0.68, 1.25, 0.55), vec3<f32>(0.52, 1.02, 0.42), far);
     let r_col = r.color * vec3<f32>(0.52, 0.52, 0.54);
     let d_col = d.color * vec3<f32>(0.78, 0.76, 0.70);
     var albedo = g_col * bw.x + r_col * bw.y + d_col * bw.z;
@@ -161,11 +176,13 @@ fn fragment(
     let wet = 1.0 - smoothstep(0.0, 1.4, height);
     albedo = albedo * mix(1.0, 0.45, wet);
 
-    pbr_input.material.base_color = vec4<f32>(albedo, 1.0);
+    pbr_input.material.base_color = vec4<f32>(select(albedo, vec3<f32>(0.4), params.levels.w > 1.5), 1.0);
     pbr_input.material.perceptual_roughness = mix(mix(0.92, 0.82, bw.y), 0.9, bw.z) * mix(1.0, 0.55, wet);
-    pbr_input.N = normal;
+    // Normal map detail averages out with distance; keeping it only adds shimmer and a grid.
+    let detail = 1.0 - smoothstep(80.0, 450.0, eye_dist);
+    pbr_input.N = normalize(select(mix(n, normal, detail), n, params.levels.w > 0.5));
     // Cheap cavity: crevices in the normal map and steep faces catch less ambient light.
-    let cavity = clamp(0.75 + 0.25 * normal.y, 0.0, 1.0);
+    let cavity = clamp(0.75 + 0.25 * pbr_input.N.y, 0.0, 1.0);
     pbr_input.diffuse_occlusion = vec3<f32>(mix(1.0, cavity, 0.7));
 
     pbr_input.material.base_color = alpha_discard(

@@ -43,7 +43,7 @@ use bevy::{
     },
     light::{
         atmosphere::ScatteringMedium, light_consts::lux, Atmosphere, AtmosphereEnvironmentMapLight,
-        CascadeShadowConfigBuilder, NotShadowCaster, SunDisk,
+        CascadeShadowConfigBuilder, DirectionalLightShadowMap, NotShadowCaster, SunDisk,
     },
     mesh::{Indices, PrimitiveTopology},
     pbr::{AtmosphereSettings, ExtendedMaterial, MaterialExtension},
@@ -177,7 +177,9 @@ fn terrain_height(p: Vec2, seed: u32) -> f32 {
 
     let m = smooth(0.40, 0.98, edge);
     let ridged = ridged_fbm(q * 0.0028, 6, seed ^ 0x71);
-    let mountains = m * (90.0 + 330.0 * ridged * (0.45 + 0.55 * north));
+    // Higher toward the border, so the edge of the world is a wall and never a horizon gap.
+    let wall = 0.75 + 0.8 * smooth(0.8, 1.25, edge);
+    let mountains = m * wall * (90.0 + 330.0 * ridged * (0.45 + 0.55 * north));
 
     let hills = fbm_eroded(q * 0.0042, 6, seed ^ 0x81);
     let meadow = 9.0 + hills * 48.0 * (0.4 + 0.6 * smooth(0.1, 0.7, edge));
@@ -193,7 +195,7 @@ fn terrain_height(p: Vec2, seed: u32) -> f32 {
     h = lerp(h, bed, basin);
 
     // Fine bumps so the 2 m mesh is not glassy.
-    h += noised(p * 0.045, seed ^ 0xa1).x * 0.9 + noised(p * 0.13, seed ^ 0xa2).x * 0.35;
+    h += noised(p * 0.045, seed ^ 0xa1).x * 0.10 + noised(p * 0.13, seed ^ 0xa2).x * 0.04;
     h
 }
 
@@ -413,31 +415,23 @@ fn material_texture(bytes: &[u8], srgb: bool) -> Image {
     img
 }
 
-/// A tileable normal map made of many sine waves with whole-number frequencies, so it repeats.
+/// A tileable normal map from wrapped fBm noise. Ridged octaves give choppy crests.
 fn wave_normal_map(seed: u32) -> Image {
     const N: usize = 256;
-    let mut rng = Rng::new(seed as u64 + 7);
-    let mut waves = Vec::new();
-    for i in 0..120 {
-        let octave = i / 15;
-        let freq = (3 + octave * 5) as f32 + rng.range(0.0, 3.0).floor();
-        let angle = rng.range(0.0, TAU);
-        let (kx, ky) = ((freq * angle.cos()).round(), (freq * angle.sin()).round());
-        if kx == 0.0 && ky == 0.0 {
-            continue;
-        }
-        let amp = 1.0 / (1.0 + freq * 0.35);
-        waves.push((kx, ky, rng.range(0.0, TAU), amp));
-    }
     let mut height = vec![0.0f32; N * N];
     for y in 0..N {
         for x in 0..N {
             let (u, v) = (x as f32 / N as f32, y as f32 / N as f32);
             let mut s = 0.0;
-            for &(kx, ky, ph, amp) in &waves {
-                // Crest-sharpened wave: |sin| flipped gives choppy peaks.
-                let t = (TAU * (kx * u + ky * v) + ph).sin();
-                s += amp * (1.0 - t.abs() * 0.5);
+            let mut amp = 1.0;
+            let mut period = 4.0;
+            for o in 0..6u32 {
+                let n = tile_noise(Vec2::new(u, v) * period, period as i32, seed.wrapping_add(o * 31));
+                // Mix smooth and ridged so waves have crests but no regular lattice.
+                let r = 1.0 - n.abs();
+                s += amp * (0.5 * n + 0.5 * r * r);
+                amp *= 0.55;
+                period *= 2.0;
             }
             height[y * N + x] = s;
         }
@@ -488,6 +482,18 @@ fn wave_normal_map(seed: u32) -> Image {
     img.texture_descriptor.mip_level_count = levels;
     img.sampler = material_sampler();
     img
+}
+
+/// Value noise that repeats every `period` lattice cells.
+fn tile_noise(p: Vec2, period: i32, seed: u32) -> f32 {
+    let i = p.floor();
+    let f = p - i;
+    let (ix, iy) = (i.x as i32, i.y as i32);
+    let u = f * f * (3.0 - 2.0 * f);
+    let h = |x: i32, y: i32| hash2(x.rem_euclid(period), y.rem_euclid(period), seed);
+    let a = lerp(h(ix, iy), h(ix + 1, iy), u.x);
+    let b = lerp(h(ix, iy + 1), h(ix + 1, iy + 1), u.x);
+    lerp(a, b, u.y)
 }
 
 fn height_texture(hf: &Heightfield) -> Image {
@@ -604,14 +610,44 @@ fn build_chunk_mesh(hf: &Heightfield, cx: usize, cz: usize, lod: usize) -> Mesh 
     let (gx0, gz0) = (cx * CHUNK_QUADS, cz * CHUNK_QUADS);
     let skirt = 6.0 * step as f32 + 3.0;
 
+    // Filtered heights with a one vertex margin. Coarse levels average the cells they cover, so
+    // fine bumps do not alias into a visible grid in the vertices or the normals.
+    let fside = side + 2;
+    let mut fh = vec![0.0f32; fside * fside];
+    for j in 0..fside {
+        for i in 0..fside {
+            let ix = (gx0 + i * step) as i32 - step as i32;
+            let iz = (gz0 + j * step) as i32 - step as i32;
+            fh[j * fside + i] = if step == 1 {
+                hf.at(ix, iz)
+            } else {
+                let r = (step / 2) as i32;
+                let mut sum = 0.0;
+                for dz in -r..=r {
+                    for dx in -r..=r {
+                        sum += hf.at(ix + dx, iz + dz);
+                    }
+                }
+                sum / ((2 * r + 1) * (2 * r + 1)) as f32
+            };
+        }
+    }
+    let spacing = CELL * step as f32;
     let mut pos = Vec::with_capacity(side * side + 4 * side);
     let mut nor = Vec::with_capacity(side * side + 4 * side);
     for j in 0..side {
         for i in 0..side {
             let (ix, iz) = ((gx0 + i * step) as i32, (gz0 + j * step) as i32);
-            let y = hf.at(ix, iz);
+            let f = |di: usize, dj: usize| fh[(j + dj) * fside + i + di];
+            let y = f(1, 1);
+            let dx = f(2, 1) - f(0, 1);
+            let dz = f(1, 2) - f(1, 0);
             pos.push([ix as f32 * CELL - HALF, y, iz as f32 * CELL - HALF]);
-            nor.push(hf.normal_at_index_step(ix, iz, step as i32).to_array());
+            nor.push(
+                Vec3::new(-dx / (2.0 * spacing), 1.0, -dz / (2.0 * spacing))
+                    .normalize()
+                    .to_array(),
+            );
         }
     }
     let mut idx: Vec<u32> = Vec::with_capacity(n * n * 6 + 4 * n * 6);
@@ -1000,6 +1036,7 @@ fn main() {
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::BLACK))
         .insert_resource(GlobalAmbientLight::NONE)
+        .insert_resource(DirectionalLightShadowMap { size: 4096 })
         .insert_resource(options)
         .add_plugins((
             DefaultPlugins
@@ -1068,7 +1105,7 @@ fn setup(
         dirt_nor: dirt_nor.clone(),
         params: TerrainParams {
             tiling: Vec4::new(3.2, 4.0, 3.0, 61.0),
-            levels: Vec4::new(WATER_Y, mode, 0.0, 0.0),
+            levels: Vec4::new(WATER_Y, mode, 0.0, { let d = std::env::var("OCAK_DEBUG").unwrap_or_default(); if d.contains("flat") { 2.0 } else if d.contains("nonormal") { 1.0 } else { 0.0 } }),
         },
     };
     let terrain_material = terrain_materials.add(TerrainMaterial {
@@ -1183,7 +1220,9 @@ fn setup(
     commands.spawn((
         Sun,
         DirectionalLight {
-            shadow_maps_enabled: true,
+            shadow_maps_enabled: std::env::var("OCAK_DEBUG").map_or(true, |v| !v.contains("noshadow")),
+            shadow_depth_bias: 0.06,
+            shadow_normal_bias: 3.0,
             illuminance: lux::RAW_SUNLIGHT,
             ..default()
         },
@@ -1432,7 +1471,7 @@ fn stream_terrain(
     order.sort_by(|&a, &b| dists[a].total_cmp(&dists[b]));
     for k in order {
         let d = dists[k];
-        let lod = LOD_DISTANCES.iter().position(|&t| d < t).unwrap_or(3);
+        let lod = std::env::var("OCAK_LOD").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| LOD_DISTANCES.iter().position(|&t| d < t).unwrap_or(3));
         if chunks[k].lod == Some(lod) {
             continue;
         }

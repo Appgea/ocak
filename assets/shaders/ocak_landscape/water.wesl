@@ -79,7 +79,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var slope = (wave_n(uv0) * 0.9 + wave_n(uv1) * 0.7 * gust + wave_n(uv2) * 0.4 * gust);
     // Normals were rotated with the layers, rotate the slopes back to world axes.
     slope = vec2<f32>(slope.x, slope.y);
-    let flatten = 1.0 - 0.75 * smoothstep(120.0, 1500.0, dist);
+    let flatten = 1.0 - 0.9 * smoothstep(40.0, 900.0, dist);
     slope = slope * params.levels.w * flatten;
     let N = normalize(vec3<f32>(slope.x, 1.0, slope.y));
     pbr_input.N = N;
@@ -106,7 +106,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     alpha = alpha * smoothstep(0.0, 0.05, depth + foam);
 
     pbr_input.material.base_color = vec4<f32>(color, alpha);
-    pbr_input.material.perceptual_roughness = mix(0.035, 0.7, foam);
+    // Roughness grows with distance: sub-pixel waves cannot be resolved and would sparkle.
+    pbr_input.material.perceptual_roughness = mix(mix(0.04, 0.16, smoothstep(60.0, 800.0, dist)), 0.7, foam);
     pbr_input.material.reflectance = vec3<f32>(0.5);
 
     var out: FragmentOutput;
