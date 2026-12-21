@@ -30,6 +30,7 @@ const PIPELINE_STATISTICS_SIZE: u64 = 40;
 
 struct DiagnosticsRecorderInternal {
     timestamp_period_ns: f32,
+    metal: bool,
     features: Features,
     allocated_query_frames: usize,
     current_frame: Mutex<FrameData>,
@@ -77,12 +78,18 @@ impl DiagnosticsRecorder {
         device: &RenderDevice,
         queue: &RenderQueue,
     ) -> DiagnosticsRecorder {
-        let features = device.features();
+        let mut features = device.features();
+        let metal = adapter_info.backend == wgpu::Backend::Metal;
+        if metal {
+            // Metal uses boundary writes. Encoder writes near presentation can flicker on Tahoe.
+            features.remove(
+                Features::TIMESTAMP_QUERY_INSIDE_PASSES | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            );
+        }
 
         #[cfg(feature = "tracing-tracy")]
         let tracy_gpu_context =
             super::tracy_gpu::new_tracy_gpu_context(adapter_info, device, queue);
-        let _ = adapter_info; // Prevent unused variable warnings when tracing-tracy is not enabled
 
         let initial_frame = FrameData::new(
             device,
@@ -95,6 +102,7 @@ impl DiagnosticsRecorder {
         DiagnosticsRecorder(WgpuDiagnosticsRecorderInternal::new(
             DiagnosticsRecorderInternal {
                 timestamp_period_ns: queue.get_timestamp_period(),
+                metal,
                 features,
                 allocated_query_frames,
                 current_frame: Mutex::new(initial_frame),
@@ -115,15 +123,7 @@ impl DiagnosticsRecorder {
     }
 
     pub fn supports_timestamps_inside_passes(&self) -> bool {
-        !cfg!(target_os = "macos")
-            && self
-                .0
-                .features
-                .contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES)
-            && self
-                .0
-                .features
-                .contains(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+        self.0.features.contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES)
     }
 
     pub fn pass_timestamps(&self, name: impl Into<Cow<'static, str>>) -> Option<PassTimestamps> {
@@ -145,7 +145,8 @@ impl DiagnosticsRecorder {
         let mut idx = 0;
         while idx < internal.submitted_frames.len() {
             let timestamp = internal.timestamp_period_ns;
-            if internal.submitted_frames[idx].run_mapped_callback(timestamp) {
+            let metal = internal.metal;
+            if internal.submitted_frames[idx].run_mapped_callback(timestamp, metal) {
                 let removed = internal.submitted_frames.swap_remove(idx);
                 internal.finished_frames.push(removed);
             } else {
@@ -365,10 +366,8 @@ impl FrameData {
             device: wgpu_device.clone(),
             timestamps_query_set,
             num_timestamps: 0,
-            supports_timestamps_inside_passes: !cfg!(target_os = "macos")
-                && features.contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES),
-            supports_timestamps_inside_encoders: !cfg!(target_os = "macos")
-                && features.contains(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            supports_timestamps_inside_passes: features.contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES),
+            supports_timestamps_inside_encoders: features.contains(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             pipeline_statistics_query_set,
             num_pipeline_statistics: 0,
             buffer_size,
@@ -429,17 +428,13 @@ impl FrameData {
         })
     }
 
-    fn write_timestamp(
-        &mut self,
-        encoder: &mut impl WriteTimestamp,
-        is_inside_pass: bool,
-    ) -> Option<u32> {
-        // `encoder.write_timestamp` is unsupported on WebGPU.
-        if !self.supports_timestamps_inside_encoders {
-            return None;
-        }
-
-        if is_inside_pass && !self.supports_timestamps_inside_passes {
+    fn write_timestamp<E: WriteTimestamp>(&mut self, encoder: &mut E) -> Option<u32> {
+        let supported = if encoder.inside_pass() {
+            self.supports_timestamps_inside_passes
+        } else {
+            self.supports_timestamps_inside_encoders
+        };
+        if !supported {
             return None;
         }
 
@@ -549,7 +544,7 @@ impl FrameData {
 
     fn begin_time_span(&mut self, encoder: &mut impl WriteTimestamp, name: Cow<'static, str>) {
         let begin_instant = Instant::now();
-        let begin_timestamp_index = self.write_timestamp(encoder, false);
+        let begin_timestamp_index = self.write_timestamp(encoder);
 
         let span = self.open_span(None, name);
         span.begin_instant = Some(begin_instant);
@@ -557,7 +552,7 @@ impl FrameData {
     }
 
     fn end_time_span(&mut self, encoder: &mut impl WriteTimestamp) {
-        let end_timestamp_index = self.write_timestamp(encoder, false);
+        let end_timestamp_index = self.write_timestamp(encoder);
 
         let span = self.close_span();
         span.end_timestamp_index = end_timestamp_index;
@@ -567,7 +562,7 @@ impl FrameData {
     fn begin_pass<P: Pass>(&mut self, pass: &mut P, name: Cow<'static, str>) {
         let begin_instant = Instant::now();
 
-        let begin_timestamp_index = self.write_timestamp(pass, true);
+        let begin_timestamp_index = self.write_timestamp(pass);
         let pipeline_statistics_index = self.write_pipeline_statistics(pass);
 
         let span = self.open_span(Some(P::KIND), name);
@@ -577,7 +572,7 @@ impl FrameData {
     }
 
     fn end_pass(&mut self, pass: &mut impl Pass) {
-        let end_timestamp_index = self.write_timestamp(pass, true);
+        let end_timestamp_index = self.write_timestamp(pass);
 
         let span = self.close_span();
         span.end_timestamp_index = end_timestamp_index;
@@ -685,7 +680,7 @@ impl FrameData {
     }
 
     // returns true if the frame is considered finished, false otherwise
-    fn run_mapped_callback(&mut self, timestamp_period_ns: f32) -> bool {
+    fn run_mapped_callback(&mut self, timestamp_period_ns: f32, metal: bool) -> bool {
         let Some(read_buffer) = &self.read_buffer else {
             return true;
         };
@@ -783,7 +778,8 @@ impl FrameData {
         let mut prev_end = 0u64;
         for (span_idx, begin_raw, end_raw) in gpu_spans {
             let span = &self.closed_spans[span_idx];
-            let eff_begin = if span.pass_kind == Some(PassKind::Render)
+            let eff_begin = if metal
+                && span.pass_kind == Some(PassKind::Render)
                 && span.begin_instant.is_none()
                 && begin_raw < prev_end
             {
@@ -889,29 +885,34 @@ pub fn sync_diagnostics(mutex: Res<RenderDiagnosticsMutex>, mut store: ResMut<Di
 }
 
 pub trait WriteTimestamp {
+    fn inside_pass(&self) -> bool {
+        false
+    }
+
     fn write_timestamp(&mut self, query_set: &QuerySet, index: u32);
 }
 
 impl WriteTimestamp for CommandEncoder {
     fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
-        if cfg!(target_os = "macos") {
-            // When using tracy (and thus this function), rendering was flickering on macOS Tahoe.
-            // See: https://github.com/bevyengine/bevy/issues/22257
-            // The issue seems to be triggered when `write_timestamp` is called very close to frame
-            // presentation.
-            return;
-        }
         CommandEncoder::write_timestamp(self, query_set, index);
     }
 }
 
 impl WriteTimestamp for RenderPass<'_> {
+    fn inside_pass(&self) -> bool {
+        true
+    }
+
     fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
         RenderPass::write_timestamp(self, query_set, index);
     }
 }
 
 impl WriteTimestamp for ComputePass<'_> {
+    fn inside_pass(&self) -> bool {
+        true
+    }
+
     fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
         ComputePass::write_timestamp(self, query_set, index);
     }
