@@ -44,8 +44,17 @@ A separate CPU run drove the character at 1.6 m/s over level ground, a 22% slope
 
 ## Game-kit replay
 
-The first daylight replay completed 1,075 frames. Peak horizontal toe drift rounded to 0.000 cm over 401 firm-contact samples, including 55 during speed changes and four on stairs. Save/load restored the same position. Visual review caught a sprint capture beyond the slope and an idle capture before the character was visible.
+Two final runs produced the same root positions, yaw and pose-frame trace across 1,329 measured frames. Both ended with signature `4c680553d331cc15`. Save/load restored the same position in both runs. The 768 × 432 capture averaged 22.217 ms per frame on the shared RTX 4080 PC. Running without capture averaged 22.553 ms. These are elapsed frame times.
+
+| Measured interval | Result |
+| --- | --- |
+| All 731 firm-contact foot samples | Peak horizontal toe drift rounded to 0.000 cm |
+| 84 firm-contact samples during speed changes | Peak rounded to 0.000 cm |
+| 130 firm-contact samples on stairs, including the pause on a tread | Peak rounded to 0.000 cm |
+| Grounded part of the U-turn after braking below 0.1 m/s | 164.3° of rotation with 0.00 cm horizontal travel |
+
+Follow the character through [idle](shots/ocak-animation2/01-idle.png), [stairs](shots/ocak-animation2/02-stairs.png), [jump](shots/ocak-animation2/03-jump.png), [slope](shots/ocak-animation2/04-slope.png), [braking](shots/ocak-animation2/05-stop.png), [sprint](shots/ocak-animation2/06-sprint.png) and [pivot](shots/ocak-animation2/07-pivot.png). These frames came from the daylight game camera.
 
 ## Unfinished
 
-Partial plants and the instant of release are outside the skate metric. Four firm stair samples in the first game-kit run are too few to judge every step. The best next step is to measure drift through heel lift and toe release on a longer staircase. The library includes strafes, but the live controller faces its travel direction.
+Partial plants and the instant of release are outside the skate metric. A previous replay without the stair pause recorded no firm contacts on that crossing. The best next step is to measure each moving foot from touchdown through toe release on a longer staircase. The library includes strafes, but the live controller faces its travel direction. The U-turn uses two 90° turns. A native 180° clip and a human playtest would give a better basis for judging how the reversal feels.
