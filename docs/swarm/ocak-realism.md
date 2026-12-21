@@ -74,3 +74,5 @@ $env:WGPU_SETTINGS_PRIO = 'webgpu'
 & $bench --bench --shoot target/daylight/limited
 Remove-Item Env:WGPU_SETTINGS_PRIO
 ```
+
+The final build also passed the full-feature A/B run again after the fallback fix. GPU medians in A B B A order were 0.755, 14.689, 14.083 and 0.353 ms. Forced raster measured 11.788 ms. All ten captures showed the scene. The two Solari runs differed by 0.27% in the courtyard and 0.58% in the arcade.
