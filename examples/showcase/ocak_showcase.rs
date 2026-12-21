@@ -77,47 +77,47 @@ const VIEWS: [ViewDef; 6] = [
         eye: Vec3::new(3.5, 1.7, 16.5),
         target: Vec3::new(-0.8, 2.3, -1.0),
         fov_deg: 40.0,
-        ev100: 13.0,
+        ev100: 12.5,
     },
     ViewDef {
         name: "02_doorway",
         eye: Vec3::new(1.0, 1.5, 5.0),
         target: Vec3::new(-0.5, 1.2, -4.0),
         fov_deg: 55.0,
-        ev100: 12.5,
+        ev100: 12.0,
     },
     ViewDef {
         name: "03_interior",
         eye: Vec3::new(-3.4, 1.4, -5.3),
         target: Vec3::new(2.5, 0.9, -2.0),
         fov_deg: 62.0,
-        ev100: 12.0,
+        ev100: 11.5,
     },
     ViewDef {
         name: "04_materials",
         eye: Vec3::new(5.4, 1.15, 5.6),
         target: Vec3::new(3.2, 0.8, 2.6),
         fov_deg: 50.0,
-        ev100: 13.5,
+        ev100: 13.0,
     },
     ViewDef {
         name: "05_terrace_low",
         eye: Vec3::new(-2.5, 0.6, 9.5),
         target: Vec3::new(3.5, 1.5, 0.5),
         fov_deg: 55.0,
-        ev100: 13.5,
+        ev100: 13.0,
     },
     ViewDef {
         name: "06_sunward",
         eye: Vec3::new(-3.0, 1.2, 8.0),
         target: Vec3::new(13.0, 3.6, 19.0),
         fov_deg: 62.0,
-        ev100: 14.5,
+        ev100: 14.0,
     },
 ];
 
 /// Direction from the scene toward the sun. Low, from the right and slightly toward the viewer.
-const SUN_DIR: Vec3 = Vec3::new(0.82, 0.17, 0.54);
+const SUN_DIR: Vec3 = Vec3::new(0.83, 0.14, 0.54);
 
 // ---------------------------------------------------------------------------------------------
 // Entry
@@ -494,9 +494,12 @@ fn setup_scene(
             shadow_maps_enabled: true,
             ..default()
         },
-        SolariSunTint(LinearRgba::from_vec3(sun_transmittance(
-            sun_dir.y.asin(),
-        ))),
+        SolariSunTint({
+            let t = sun_transmittance(sun_dir.y.asin());
+            println!("sun transmittance rgb: {t:?}");
+            let k = knob("TINT", 1.0);
+            LinearRgba::rgb(t.x.powf(k), t.y.powf(k), t.z.powf(k))
+        }),
         Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
         CascadeShadowConfigBuilder {
             num_cascades: 3,
