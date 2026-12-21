@@ -25,7 +25,7 @@ pub mod theme {
     /// Normal text.
     pub const TEXT: Color = Color::srgb(0.94, 0.91, 0.86);
     /// Quiet text.
-    pub const DIM: Color = Color::srgb(0.62, 0.58, 0.52);
+    pub const DIM: Color = Color::srgb(0.84, 0.8, 0.72);
     /// Dark text on the selected row.
     pub const ON_SELECTED: Color = Color::srgb(0.1, 0.07, 0.03);
 }
@@ -405,10 +405,11 @@ pub fn update_hud(
     stats: Res<crate::PlayStats>,
     mut toast: ResMut<Toast>,
     player: Query<&CharacterState, With<PlayerControlled>>,
+    rigs: Query<&crate::camera::OrbitCamera>,
     mut root: Query<&mut Visibility, With<HudRoot>>,
     mut lines: Query<(&HudLine, &mut Text)>,
 ) {
-    let show = matches!(state.get(), GameState::Playing | GameState::Paused);
+    let show = *state.get() == GameState::Playing;
     for mut v in &mut root {
         *v = if show { Visibility::Inherited } else { Visibility::Hidden };
     }
@@ -425,7 +426,14 @@ pub fn update_hud(
             ),
             HudLine::Stats => {
                 let t = stats.0.play_time as u32;
-                format!("time {:02}:{:02}   jumps {}", t / 60, t % 60, stats.0.jumps)
+                let camera = match rigs.iter().next() {
+                    Some(rig) if rig.current_distance < rig.distance - 0.05 => {
+                        format!("   camera {:.1} m (pulled in by a wall)", rig.current_distance)
+                    }
+                    Some(rig) => format!("   camera {:.1} m", rig.current_distance),
+                    None => String::new(),
+                };
+                format!("time {:02}:{:02}   jumps {}{camera}", t / 60, t % 60, stats.0.jumps)
             }
             HudLine::Toast => if toast.remaining > 0.0 { toast.text.clone() } else { String::new() },
         };
