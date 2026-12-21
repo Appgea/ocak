@@ -8,6 +8,7 @@ use actor::{ground, path, Actor, Library, DT, HORIZONS, NAMES, PARENT};
 use bevy::{
     app::PluginsState,
     camera::RenderTarget,
+    diagnostic::{DiagnosticPath, DiagnosticsStore},
     prelude::*,
     render::{
         render_resource::{PollType, TextureFormat},
@@ -309,6 +310,9 @@ fn main() {
                 ..default()
             }),
     );
+    if bench {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.insert_resource(Display {
         actor: Actor::new(&lib, 0),
         time: 0.0,
@@ -342,6 +346,10 @@ fn main() {
     }
     let mut total = Duration::ZERO;
     let mut frames = 0;
+    let gpu_path = DiagnosticPath::new("render/gpu_frame/elapsed_gpu");
+    let mut last_gpu = None;
+    let mut gpu_total = 0.0;
+    let mut gpu_samples = 0u32;
     for tick in 0..510 {
         let start = Instant::now();
         let t = tick as f32 * DT;
@@ -363,12 +371,31 @@ fn main() {
         if tick >= 30 && shot.is_none() {
             total += start.elapsed();
             frames += 1;
+            if bench {
+                if let Some(sample) = app
+                    .world()
+                    .resource::<DiagnosticsStore>()
+                    .get(&gpu_path)
+                    .and_then(|d| d.measurement())
+                    .filter(|m| Some(m.time) != last_gpu)
+                {
+                    gpu_total += sample.value;
+                    gpu_samples += 1;
+                    last_gpu = Some(sample.time);
+                }
+            }
         }
     }
     for _ in 0..4 {
         update(&mut app);
     }
     if bench {
+        if gpu_samples > 0 {
+            println!(
+                "gpu frame: {:.3} ms ({gpu_samples} timestamps)",
+                gpu_total / f64::from(gpu_samples)
+            );
+        }
         println!(
             "frame time average: {:.3} ms",
             total.as_secs_f64() * 1000.0 / f64::from(frames)
