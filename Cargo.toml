@@ -159,6 +159,7 @@ ocak = [
   "multi_threaded",
   "bevy_winit",
   "default_font",
+  "experimental_pbr_pcss",
   "3d_bevy_render",
   "ui_api",
   "ui_bevy_render",
@@ -5845,7 +5846,7 @@ bevy_ui_render = { path = "crates/bevy_ui_render" }
 [[example]]
 name = "ocak_shadows"
 path = "examples/3d/ocak_shadows.rs"
-required-features = ["experimental_pbr_pcss", "png", "bevy_winit", "bevy_pbr"]
+required-features = ["ocak", "png"]
 
 [package.metadata.example.ocak_shadows]
 name = "Ocak raster shadows"

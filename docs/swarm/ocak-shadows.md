@@ -11,12 +11,24 @@ From the repository root in PowerShell:
 ```powershell
 $env:CARGO_BUILD_JOBS = "8"
 $env:RUSTC_WRAPPER = "sccache"
-cargo build --example ocak_shadows --no-default-features --features ocak,png,experimental_pbr_pcss
+cargo build --example ocak_shadows --no-default-features --features ocak,png
 $bench = ".\target\debug\examples\ocak_shadows.exe"
 & $bench --bench --shoot target/shadows/base
 & $bench --bench --no-blend --shoot target/shadows/no-blend
 & $bench --bench --pcss --shoot target/shadows/soft
-& $bench --bench --pcss --contact --shoot target/shadows/daylight
+& $bench --bench --daylight --shoot target/shadows/daylight
+python ocak/shadow_trials.py $bench
+cargo test -p bevy_light --lib cascade_moves_in_whole_shadow_texels
+```
+
+With the Ocak feature enabled, a game can add the preset to a directional light and each receiving camera. One world unit is one metre.
+
+```rust
+commands.spawn((
+    bevy::daylight::sun(),
+    Transform::default().looking_to(Vec3::new(-0.75, -0.28, -0.45), Vec3::Y),
+));
+commands.spawn((Camera3d::default(), bevy::daylight::camera_shadows()));
 ```
 
 The yard looks over the fence at the house. The shift view translates both eye and target 2.5 cm to the right. The valley looks along the distant rows of buildings. Each view warms up for 40 frames and measures 60. The GPU frame time spans the first and last recorded GPU timestamp. The allocator reading counts live allocations reported by wgpu. Driver overhead and allocations outside that allocator are excluded.
@@ -35,7 +47,7 @@ python ocak/shadow_pages.py --shoot target/virtual-B2
 python ocak/shadow_pages.py --dense-reference --shoot target/dense-A2
 ```
 
-At 1920 × 1080 the dense reference redrew five 2k maps in 0.137 GPU ms. The virtual map redrew zero pages in a stationary yard. Its warm page marking took 1.25–1.35 GPU ms, its raster pass 0.001 ms and its resolve 0.040 ms. The dense resolve took 0.019 ms. These are medians over 12 warm frames in each of the two runs. OpenGL timer queries cover each pass independently. They exclude the CPU page allocator and its synchronous readback.
+At 1920 × 1080 the dense reference redrew five 2k maps in 0.137 GPU ms. The virtual map redrew zero pages in a stationary yard. In the initial version, warm page marking took 1.25–1.35 GPU ms, its raster pass 0.001 ms and its resolve 0.040 ms. The dense resolve took 0.019 ms. These are medians over 12 warm frames in each of the two runs. OpenGL timer queries cover each pass independently. They exclude the CPU page allocator and its synchronous readback.
 
 | Change | Needed pages | Pages redrawn | Raster GPU ms across both runs |
 | --- | ---: | ---: | ---: |

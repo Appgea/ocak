@@ -51,6 +51,9 @@
 
 pub use bevy_internal::*;
 
+#[cfg(feature = "ocak")]
+pub mod daylight;
+
 // Wasm does not support dynamic linking.
 #[cfg(all(feature = "dynamic_linking", not(target_family = "wasm")))]
 #[expect(

@@ -3,8 +3,7 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::RenderTarget,
     diagnostic::DiagnosticsStore,
-    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
-    pbr::ContactShadows,
+    light::DirectionalLightShadowMap,
     prelude::*,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
@@ -30,9 +29,11 @@ fn main() {
     let mut settings = Settings::default();
     let mut output = None;
     let mut export = None;
+    let mut vsm_probe = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bench" => (),
+            "--vsm-probe" => vsm_probe = true,
             "--export-mesh" => {
                 export = Some(PathBuf::from(args.next().expect("expected output file")))
             }
@@ -40,6 +41,10 @@ fn main() {
                 output = Some(PathBuf::from(
                     args.next().expect("expected output directory"),
                 ))
+            }
+            "--daylight" => {
+                settings.soft = true;
+                settings.contact = true;
             }
             "--pcss" => settings.soft = true,
             "--contact" => settings.contact = true,
@@ -93,13 +98,35 @@ fn main() {
         }),
     ));
     if settings.contact {
-        camera.insert(ContactShadows::default());
+        camera.insert(bevy::daylight::camera_shadows());
     }
     let camera = camera.id();
     app.insert_resource(settings);
     if let Some(path) = export {
         frame(&mut app);
-        export_mesh(app.world_mut(), path);
+        serde_json::to_writer(
+            std::fs::File::create(path).unwrap(),
+            scene_vertices(app.world_mut()),
+        )
+        .unwrap();
+        return;
+    }
+    if vsm_probe {
+        frame(&mut app);
+        let mesh = scene_vertices(app.world_mut());
+        drop(app);
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ocak/shadow_pages.py");
+        let mut command = std::process::Command::new("python");
+        command.arg(script).arg("-");
+        if let Some(dir) = output {
+            command.arg("--shoot").arg(dir);
+        }
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("launch the Python raster probe");
+        serde_json::to_writer(child.stdin.take().unwrap(), &mesh).unwrap();
+        assert!(child.wait().unwrap().success(), "raster probe failed");
         return;
     }
     let mut elapsed = 0.;
@@ -178,6 +205,13 @@ fn frame(app: &mut App) {
         .unwrap();
 }
 
+#[derive(serde::Deserialize)]
+struct Fixture {
+    materials: BTreeMap<String, [f32; 3]>,
+    boxes: Vec<(String, [f32; 3], [f32; 3], f32)>,
+    leaf_cards: Vec<[f32; 6]>,
+}
+
 fn scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -185,100 +219,36 @@ fn scene(
     mut images: ResMut<Assets<Image>>,
     settings: Res<Settings>,
 ) {
-    let mut cascade = CascadeShadowConfigBuilder {
-        maximum_distance: 2100.,
-        first_cascade_far_bound: 16.,
-        ..default()
-    };
+    let (mut sun, mut cascade) = bevy::daylight::sun();
+    if !settings.soft {
+        sun.soft_shadow_size = None;
+    }
+    sun.contact_shadows_enabled = settings.contact;
     if settings.no_blend {
         cascade.overlap_proportion = 0.;
     }
     commands.spawn((
-        DirectionalLight {
-            shadow_maps_enabled: true,
-            illuminance: 20000.,
-            soft_shadow_size: settings.soft.then_some(10.0),
-            contact_shadows_enabled: settings.contact,
-            ..default()
-        },
-        cascade.build(),
+        sun,
+        cascade,
         Transform::default().looking_to(Vec3::new(-0.75, -0.28, -0.45), Vec3::Y),
     ));
     let cube = meshes.add(Cuboid::default());
-    let stone = materials.add(Color::srgb(0.76, 0.65, 0.48));
-    let wood = materials.add(Color::srgb(0.31, 0.16, 0.08));
-    let roof = materials.add(Color::srgb(0.5, 0.17, 0.09));
-    let grass = materials.add(Color::srgb(0.45, 0.50, 0.32));
-    let mut block = |pos: Vec3, size: Vec3, angle: f32, mat: &Handle<StandardMaterial>| {
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("../../ocak/shadow_fixture.json")).unwrap();
+    let palette: BTreeMap<_, _> = fixture
+        .materials
+        .into_iter()
+        .map(|(name, [r, g, b])| (name, materials.add(Color::srgb(r, g, b))))
+        .collect();
+    for (material, position, size, angle) in fixture.boxes {
         commands.spawn((
             Mesh3d(cube.clone()),
-            MeshMaterial3d(mat.clone()),
-            Transform::from_translation(pos)
-                .with_scale(size)
+            MeshMaterial3d(palette[&material].clone()),
+            Transform::from_translation(Vec3::from_array(position))
+                .with_scale(Vec3::from_array(size))
                 .with_rotation(Quat::from_rotation_z(angle)),
         ));
-    };
-    block(
-        Vec3::new(0., -0.1, -850.),
-        Vec3::new(2600., 0.2, 2500.),
-        0.,
-        &grass,
-    );
-    block(Vec3::new(-2., 1.5, -2.), Vec3::new(5., 3., 5.), 0., &stone);
-    for sign in [-1., 1.] {
-        block(
-            Vec3::new(-2. + sign * 1.35, 3.55, -2.),
-            Vec3::new(3.2, 0.18, 5.6),
-            -sign * 0.4,
-            &roof,
-        );
     }
-    for i in 0..68 {
-        block(
-            Vec3::new(-7. + i as f32 * 0.19, 0.57, 3.),
-            Vec3::new(0.076, 1.14, 0.1),
-            0.,
-            &wood,
-        );
-    }
-    for y in [0.24, 0.86] {
-        block(
-            Vec3::new(-0.65, y, 2.93),
-            Vec3::new(12.9, 0.085, 0.09),
-            0.,
-            &wood,
-        );
-    }
-    for (y, width, height, x) in [
-        (0.43, 0.16, 0.86, -0.14),
-        (0.43, 0.16, 0.86, 0.14),
-        (1.15, 0.48, 0.68, 0.),
-        (1.68, 0.28, 0.34, 0.),
-    ] {
-        block(
-            Vec3::new(2. + x, y, 4.6),
-            Vec3::new(width, height, 0.28),
-            0.,
-            &stone,
-        );
-    }
-    for i in 0..80 {
-        let z = -15. - 25. * i as f32;
-        for side in [-1., 1.] {
-            block(
-                Vec3::new(side * (8. + (i % 5) as f32 * 3.), 3., z),
-                Vec3::new(4., 6., 4.),
-                0.,
-                &stone,
-            );
-        }
-    }
-    block(
-        Vec3::new(4., 1.4, 0.),
-        Vec3::new(0.25, 2.8, 0.25),
-        0.,
-        &wood,
-    );
     let mut rgba = Vec::new();
     for y in 0..64 {
         for x in 0..64 {
@@ -314,17 +284,19 @@ fn scene(
         double_sided: true,
         ..default()
     });
-    let card = meshes.add(Rectangle::new(2.8, 2.1));
-    for i in 0..5 {
+    let card = meshes.add(Rectangle::new(1.0, 1.0));
+    for [x, y, z, width, height, angle] in fixture.leaf_cards {
         commands.spawn((
             Mesh3d(card.clone()),
             MeshMaterial3d(leaves.clone()),
-            Transform::from_xyz(4., 3., 0.).with_rotation(Quat::from_rotation_y(i as f32 * 0.64)),
+            Transform::from_xyz(x, y, z)
+                .with_scale(Vec3::new(width, height, 1.0))
+                .with_rotation(Quat::from_rotation_y(angle)),
         ));
     }
 }
 
-fn export_mesh(world: &mut World, path: PathBuf) {
+fn scene_vertices(world: &mut World) -> Vec<[f32; 12]> {
     use bevy::mesh::VertexAttributeValues;
     let mut query = world.query::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>, &GlobalTransform)>();
     let meshes = world.resource::<Assets<Mesh>>();
@@ -373,5 +345,5 @@ fn export_mesh(world: &mut World, path: PathBuf) {
             ]);
         }
     }
-    serde_json::to_writer(std::fs::File::create(path).unwrap(), &vertices).unwrap();
+    vertices
 }
