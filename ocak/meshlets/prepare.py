@@ -55,7 +55,7 @@ def main():
         subprocess.run([shutil.which("cargo") or "cargo", "run", "--release", "--no-default-features",
                         "--features", "ocak,meshlet_processor,meshlet", "--example",
                         "bake_meshlet", "--", str(source), str(source.with_suffix(".meshlet_mesh"))],
-                       cwd=ROOT, env=dict(os.environ, CARGO_BUILD_JOBS="8", RUSTC_WRAPPER="sccache"),
+                       cwd=ROOT, env=dict(os.environ, CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "6"), RUSTC_WRAPPER="sccache"),
                        check=True)
 
 
