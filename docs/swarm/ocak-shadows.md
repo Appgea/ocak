@@ -33,7 +33,7 @@ commands.spawn((Camera3d::default(), bevy::daylight::camera_shadows()));
 
 The yard looks over the fence at the house. The shift view translates both eye and target 2.5 cm to the right. The valley looks along the distant rows of buildings. Each view warms up for 40 frames and measures 60. The GPU frame time spans the first and last recorded GPU timestamp. The allocator reading counts live allocations reported by wgpu. Driver overhead and allocations outside that allocator are excluded.
 
-The native run has no verified measurements or crops yet. Its first link terminated and its retry is queued behind the shared build memory limit. The pictures and timings below come from the separate OpenGL renderer. Native cascade seams, shimmer, acne, foot separation and contact hardening still need a matched capture before judging the preset.
+The Rust preset and benchmark type-check with PCSS enabled. An isolated build of the actual cascade function and its regression passed. The native run has no verified measurements or crops yet. Its first link terminated and its retry is queued behind the shared build memory limit. The pictures and timings below come from the separate OpenGL renderer. Native cascade seams, shimmer, acne, foot separation and contact hardening still need a matched capture before judging the preset.
 
 ## Virtual pages on the RTX 4080
 

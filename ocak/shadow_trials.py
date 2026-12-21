@@ -64,6 +64,8 @@ for a, b in itertools.pairwise(modes):
         ]:
             m = re.search(pattern, output)
             sample[key] = float(m[1]) if m else None
+        if sample["gpu_ms"] is None or sample["wall_ms"] is None:
+            raise RuntimeError(f"Missing frame timing in {folder / 'log.txt'}")
         print(folder, sample, flush=True)
         group.append(sample)
     results[f"{a}-{b}"] = group
