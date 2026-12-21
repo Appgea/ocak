@@ -34,8 +34,8 @@ mod tests {
         app.add_plugins((
             MinimalPlugins,
             TransformPlugin,
-            AssetPlugin::default(),
-            MeshPlugin,
+            crate::asset::AssetPlugin::default(),
+            crate::mesh::MeshPlugin,
             OcakPhysicsPlugin,
         ))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(

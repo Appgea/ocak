@@ -1,29 +1,25 @@
-//! A fixed-step physics workshop. Pass --bench or --shoot DIR to run the scripted view.
+//! A fixed-step physics workshop. Pass --bench or --shoot DIR for the scripted views.
 use bevy::{
-    app::AppExit,
     camera::RenderTarget,
+    diagnostic::{DiagnosticPath, DiagnosticsStore},
     ocak_physics::*,
     prelude::*,
     realism::RealismPlugin,
     render::{
-        render_resource::TextureFormat,
-        view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
+        diagnostic::RenderDiagnosticsPlugin,
+        render_resource::{PollType, TextureFormat},
+        renderer::RenderDevice,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+        RenderPlugin,
     },
     time::TimeUpdateStrategy,
+    window::ExitCondition,
+    winit::WinitPlugin,
 };
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-
-#[derive(Resource)]
-struct Run {
-    bench: bool,
-    dir: Option<PathBuf>,
-    image: Option<Handle<Image>>,
-    start: Option<Instant>,
-    ticks: u32,
-}
 
 #[derive(Component)]
 struct Vehicle;
@@ -34,39 +30,139 @@ fn main() {
         .iter()
         .position(|a| a == "--shoot")
         .map(|i| PathBuf::from(args.get(i + 1).expect("--shoot needs a directory")));
-    if let Some(dir) = &dir {
-        std::fs::create_dir_all(dir).unwrap();
-    }
     let bench = args.iter().any(|a| a == "--bench");
+    let eye = Vec3::new(19., 17., 26.);
+    let view = Transform::from_translation(eye).looking_at(Vec3::new(0., 2., 0.), Vec3::Y);
     let mut app = App::new();
     if bench || dir.is_some() {
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-            1.0 / 60.0,
-        )));
-    }
-    app.add_plugins((DefaultPlugins, RealismPlugin::Raster, OcakPhysicsPlugin))
-        .insert_resource(Run {
-            bench,
-            dir,
-            image: None,
-            start: None,
-            ticks: 0,
-        })
-        .add_systems(Startup, setup)
-        .add_systems(
-            FixedUpdate,
-            (suspension, |mut run: ResMut<Run>| run.ticks += 1),
+        app.add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                .set(RenderPlugin {
+                    synchronous_pipeline_compilation: true,
+                    ..default()
+                })
+                .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
+                .disable::<WinitPlugin>(),
         )
-        .add_systems(Last, capture)
-        .run();
+        .add_plugins(RenderDiagnosticsPlugin)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1. / 60.,
+        )));
+    } else {
+        app.add_plugins(DefaultPlugins);
+    }
+    app.add_plugins((RealismPlugin::Raster, OcakPhysicsPlugin))
+        .add_systems(Startup, setup)
+        .add_systems(FixedUpdate, suspension);
+    let camera = app.world_mut().spawn((Camera3d::default(), view)).id();
+    if !bench && dir.is_none() {
+        app.run();
+        return;
+    }
+    app.finish();
+    app.cleanup();
+    let image = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new_target_texture(
+            960,
+            540,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(RenderTarget::from(image.clone()));
+    let tick = Duration::from_secs_f64(1. / 60.);
+    while app.world().resource::<Time<Fixed>>().elapsed() < tick * 30 {
+        frame(&mut app);
+    }
+    let start = Instant::now();
+    let path = DiagnosticPath::new("render/gpu_frame/elapsed_gpu");
+    let mut gpu = Vec::new();
+    let mut last_time = None;
+    for _ in 0..120 {
+        frame(&mut app);
+        if let Some(reading) = app
+            .world()
+            .resource::<DiagnosticsStore>()
+            .get(&path)
+            .and_then(|d| d.measurement())
+            && last_time != Some(reading.time)
+        {
+            gpu.push(reading.value);
+            last_time = Some(reading.time);
+        }
+    }
+    if bench {
+        println!(
+            "frame time average: {:.3} ms",
+            start.elapsed().as_secs_f64() * 1000. / 120.
+        );
+        if !gpu.is_empty() {
+            gpu.sort_by(f64::total_cmp);
+            println!("GPU frame median: {:.3} ms", gpu[gpu.len() / 2]);
+        }
+    }
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(&dir).unwrap();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        for (name, pose) in [
+            ("workshop", view),
+            (
+                "pile",
+                Transform::from_xyz(0., 7., 10.).looking_at(Vec3::new(-8., 3., -2.), Vec3::Y),
+            ),
+        ] {
+            app.world_mut().entity_mut(camera).insert(pose);
+            for _ in 0..12 {
+                frame(&mut app);
+            }
+            let path = dir.join(format!("{name}.png"));
+            let (done, captured) = std::sync::mpsc::sync_channel(1);
+            app.world_mut()
+                .spawn(Screenshot::image(image.clone()))
+                .observe(move |event: On<ScreenshotCaptured>| {
+                    event
+                        .image
+                        .clone()
+                        .try_into_dynamic()
+                        .unwrap()
+                        .to_rgb8()
+                        .save(&path)
+                        .unwrap();
+                    done.send(()).unwrap();
+                });
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while captured.try_recv().is_err() {
+                assert!(Instant::now() < deadline, "screenshot timed out");
+                frame(&mut app);
+            }
+        }
+    }
 }
 
+fn frame(app: &mut App) {
+    app.update();
+    assert!(app.should_exit().is_none(), "renderer requested early exit");
+    app.world()
+        .resource::<RenderDevice>()
+        .wgpu_device()
+        .poll(PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
+}
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    mut run: ResMut<Run>,
 ) {
     let cube = meshes.add(Cuboid::default());
     let sphere = meshes.add(Sphere::new(1.0));
@@ -84,7 +180,7 @@ fn setup(
             ..default()
         })
     });
-    let mut block = |commands: &mut Commands, pos, size: Vec3, rotation, body, paint: usize| {
+    let block = |commands: &mut Commands, pos, size: Vec3, rotation, body, paint: usize| {
         commands
             .spawn((
                 body,
@@ -241,20 +337,6 @@ fn setup(
         2,
     );
     commands.entity(car).insert(Vehicle);
-    let mut camera = commands.spawn((
-        Camera3d::default(),
-        Transform::from_xyz(19., 17., 26.).looking_at(Vec3::new(0., 2., 0.), Vec3::Y),
-    ));
-    if run.bench || run.dir.is_some() {
-        let image = images.add(Image::new_target_texture(
-            960,
-            540,
-            TextureFormat::Rgba8Unorm,
-            Some(TextureFormat::Rgba8UnormSrgb),
-        ));
-        camera.insert(RenderTarget::Image(image.clone().into()));
-        run.image = Some(image);
-    }
 }
 
 fn suspension(
@@ -277,36 +359,5 @@ fn suspension(
                 }
             }
         }
-    }
-}
-
-fn capture(mut commands: Commands, mut run: ResMut<Run>, mut exit: MessageWriter<AppExit>) {
-    if run.image.is_none() {
-        return;
-    }
-    if run.ticks == 30 {
-        run.start = Some(Instant::now());
-    }
-    if run.ticks != 150 {
-        return;
-    }
-    if run.bench {
-        println!(
-            "frame time average: {:.3} ms",
-            run.start.unwrap().elapsed().as_secs_f64() * 1000. / 120.
-        );
-    }
-    let image = run.image.take().unwrap();
-    if let Some(dir) = &run.dir {
-        commands
-            .spawn(Screenshot::image(image))
-            .observe(save_to_disk(dir.join("workshop.png")))
-            .observe(
-                |_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
-                    exit.write(AppExit::Success);
-                },
-            );
-    } else {
-        exit.write(AppExit::Success);
     }
 }
