@@ -78,6 +78,14 @@ fn main() {
     app.world_mut()
         .entity_mut(camera)
         .insert(RenderTarget::from(image.clone()));
+    if let Some(seconds) = args
+        .iter()
+        .position(|a| a == "--soak")
+        .map(|i| args.get(i + 1).and_then(|s| s.parse::<f32>().ok()).expect("--soak needs seconds"))
+    {
+        soak(&mut app, (seconds * 60.) as usize);
+        return;
+    }
     let tick = Duration::from_secs_f64(1. / 60.);
     while app.world().resource::<Time<Fixed>>().elapsed() < tick * 30 {
         frame(&mut app);
@@ -144,6 +152,51 @@ fn main() {
                 frame(&mut app);
             }
         }
+    }
+}
+
+/// Runs `frames` frames from the very first one and prints frame time percentiles, the physics
+/// step time on its own, and the slowest frames with their physics phases.
+fn soak(app: &mut App, frames: usize) {
+    let mut wall = Vec::with_capacity(frames);
+    let mut phases: Vec<[f32; 5]> = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let started = Instant::now();
+        frame(app);
+        wall.push(started.elapsed().as_secs_f64() * 1000.);
+        let t = *app.world().resource::<PhysicsTimings>();
+        phases.push([t.broad_phase, t.narrow_phase, t.solver, t.finish, t.total]);
+    }
+    println!("first frames (ms): {:.1?}", &wall[..8.min(wall.len())]);
+    let skip = 10.min(frames / 2);
+    let percentiles = |label: &str, values: &[f64]| {
+        let mut v = values.to_vec();
+        v.sort_by(f64::total_cmp);
+        let at = |p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
+        println!(
+            "{label}: p50 {:.3} p95 {:.3} p99 {:.3} p99.9 {:.3} max {:.3} ms over {} frames",
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            at(0.999),
+            v[v.len() - 1],
+            v.len()
+        );
+    };
+    percentiles("frame wall (after 10)", &wall[skip..]);
+    let physics: Vec<f64> = phases[skip..].iter().map(|p| p[4] as f64).collect();
+    percentiles("physics step (after 10)", &physics);
+    let over = wall[skip..].iter().filter(|t| **t > 1000. / 60.).count();
+    println!("frames over 16.67 ms: {over} of {}", frames - skip);
+    println!("frame time average: {:.3} ms", wall[skip..].iter().sum::<f64>() / (frames - skip) as f64);
+    let mut order: Vec<usize> = (skip..frames).collect();
+    order.sort_by(|a, b| wall[*b].total_cmp(&wall[*a]));
+    for &i in order.iter().take(5) {
+        let p = phases[i];
+        println!(
+            "slow frame {i}: wall {:.1} ms | physics {:.1} (broad {:.1}, narrow {:.1}, solver {:.1}, finish {:.1})",
+            wall[i], p[4], p[0], p[1], p[2], p[3]
+        );
     }
 }
 

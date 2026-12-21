@@ -134,6 +134,8 @@ unused_qualifications = "warn"
 
 [features]
 ocak_physics = ["dep:avian3d", "bevy_mesh", "std"]
+# Avian's rayon solver and narrow phase (tested in docs/swarm/ocak-physics2.md).
+ocak_physics_parallel = ["ocak_physics", "avian3d?/parallel"]
 default = ["2d", "3d", "ui", "audio"]
 
 # PROFILE: The default 2D Bevy experience. This includes the core Bevy framework, 2D functionality, scenes and picking.
@@ -5868,4 +5870,9 @@ bevy_time = { path = "crates/bevy_time" }
 [[example]]
 name = "ocak_physics_playground"
 path = "examples/games/ocak_physics_playground.rs"
+required-features = ["ocak", "ocak_physics", "png"]
+
+[[example]]
+name = "ocak_physics_showcase"
+path = "examples/games/ocak_physics_showcase.rs"
 required-features = ["ocak", "ocak_physics", "png"]
