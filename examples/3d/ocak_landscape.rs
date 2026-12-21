@@ -1012,8 +1012,8 @@ const VIEWS: &[View] = &[
     },
     View {
         name: "golden_hour",
-        eye: Vec3::new(-120.0, 6.0, 380.0),
-        target: Vec3::new(40.0, 40.0, -300.0),
+        eye: Vec3::new(120.0, 7.0, 420.0),
+        target: Vec3::new(-20.0, 45.0, -300.0),
         sun: Vec2::new(5.5, 330.0),
         ev100: 10.8,
     },
@@ -1377,12 +1377,16 @@ fn spawn_trees(
                 scale: Vec3::new(scale, scale * rng.range(0.9, 1.15), scale),
             };
             for (lod, range) in [(0usize, near.clone()), (1, far.clone())] {
-                commands.spawn((
+                let mut tree = commands.spawn((
                     Mesh3d(species[kind][lod].clone()),
                     MeshMaterial3d(material.clone()),
                     transform,
                     range,
                 ));
+                // Far trees are too small to shape a shadow; skipping them saves CPU and GPU.
+                if lod == 1 {
+                    tree.insert(NotShadowCaster);
+                }
             }
             count += 1;
         }
@@ -1425,7 +1429,9 @@ fn spawn_rocks(
                 rng.range(0.4, 2.2)
             };
             let tilt = Quat::from_euler(EulerRot::YXZ, rng.range(0.0, TAU), rng.range(-0.2, 0.2), rng.range(-0.2, 0.2));
-            commands.spawn((
+            // Small rocks vanish sooner. Big boulders stay visible across the valley.
+            let reach = 220.0 + size * 260.0;
+            let mut rock = commands.spawn((
                 Mesh3d(variants[(rng.next_u32() % 4) as usize].clone()),
                 MeshMaterial3d(material.clone()),
                 Transform {
@@ -1433,7 +1439,15 @@ fn spawn_rocks(
                     rotation: tilt,
                     scale: Vec3::splat(size) * Vec3::new(1.0, rng.range(0.8, 1.2), 1.0),
                 },
+                VisibilityRange {
+                    start_margin: 0.0..0.0,
+                    end_margin: reach..reach * 1.1,
+                    use_aabb: false,
+                },
             ));
+            if size < 1.3 {
+                rock.insert(NotShadowCaster);
+            }
             count += 1;
         }
     }
