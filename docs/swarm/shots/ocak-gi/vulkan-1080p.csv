@@ -1,0 +1,13 @@
+scene,mode,repeat,median_gpu_frame_ms,median_probe_update_ms
+window,raster,1,1.702912,
+window,probes,1,3.494912,0.726016
+window,probes,2,3.51744,0.722944
+window,raster,2,1.97632,
+panels,raster,1,1.74592,
+panels,probes,1,0.318464,0.045056
+panels,probes,2,2.400256,0.450560
+panels,raster,2,1.665024,
+metal,raster,1,1.688576,
+metal,probes,1,2.424832,0.452608
+metal,probes,2,2.26304,0.446464
+metal,raster,2,1.509376,
