@@ -136,7 +136,8 @@ fn main() {
         "sparks" => (Vec3::new(3.2, 1.2, 4.6), Vec3::new(0., 0.7, 0.)),
         "dust" => (Vec3::new(-4.2, 2.2, 6.7), Vec3::new(0., 1.9, -0.5)),
         "smoke" => (Vec3::new(2.6, 1.5, 5.2), Vec3::new(0., 1.9, 0.)),
-        "explosion" | "aftermath" => (Vec3::new(4.2, 1.9, 7.4), Vec3::new(0., 1.9, 0.)),
+        "aftermath" => (Vec3::new(6.5, 2.4, 12.5), Vec3::new(0., 2.6, 0.)),
+        "explosion" => (Vec3::new(4.2, 1.9, 7.4), Vec3::new(0., 1.9, 0.)),
         "rain" => (Vec3::new(3., 1.4, 5.6), Vec3::new(0., 1.5, 0.)),
         _ => (Vec3::new(0., 0., 12.), Vec3::ZERO),
     };
