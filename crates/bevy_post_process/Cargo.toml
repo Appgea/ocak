@@ -12,6 +12,8 @@ keywords = ["bevy"]
 trace = []
 webgl = []
 webgpu = []
+# Lets the cine camera autofocus on what is under the center of the frame, by casting a ray at meshes.
+cine_raycast = ["dep:bevy_picking", "dep:bevy_shape", "bevy_picking/mesh_picking"]
 
 [dependencies]
 # bevy
@@ -29,6 +31,10 @@ bevy_reflect = { path = "../bevy_reflect", version = "0.20.1" }
 bevy_shader = { path = "../bevy_shader", version = "0.20.1" }
 bevy_render = { path = "../bevy_render", version = "0.20.1" }
 bevy_math = { path = "../bevy_math", version = "0.20.1" }
+bevy_picking = { path = "../bevy_picking", version = "0.20.1", optional = true }
+bevy_shape = { path = "../bevy_shape", version = "0.20.1", optional = true }
+bevy_time = { path = "../bevy_time", version = "0.20.1" }
+bevy_transform = { path = "../bevy_transform", version = "0.20.1" }
 bevy_utils = { path = "../bevy_utils", version = "0.20.1" }
 bevy_platform = { path = "../bevy_platform", version = "0.20.1", default-features = false, features = [
   "std",

@@ -114,6 +114,27 @@ pub struct DepthOfField {
     /// this value can be used to essentially adjust how "far away" the skybox
     /// or background are.
     pub max_depth: f32,
+
+    /// Number of aperture blades, used by [`DepthOfFieldMode::Polygon`].
+    ///
+    /// Out of focus highlights take the shape of the aperture. `0` or `2` is a circle.
+    /// `5` to `9` are the usual real lenses. Ignored by the other modes.
+    pub blade_count: u32,
+
+    /// Rotation of the aperture polygon, in radians. Used by [`DepthOfFieldMode::Polygon`].
+    pub blade_rotation: f32,
+
+    /// Anamorphic squeeze of the bokeh, used by [`DepthOfFieldMode::Polygon`].
+    ///
+    /// `1.0` is spherical, round bokeh. `2.0` makes bokeh twice as tall as it is wide,
+    /// as with a 2x anamorphic cinema lens.
+    pub anamorphic_squeeze: f32,
+
+    /// Cat's-eye strength, used by [`DepthOfFieldMode::Polygon`].
+    ///
+    /// Toward the frame edge the lens barrel clips the aperture, so bokeh becomes a lemon
+    /// shape. `0.0` is off. `0.5` is a normal fast lens. `1.0` is strong.
+    pub cats_eye: f32,
 }
 
 /// Controls the appearance of the effect.
@@ -136,6 +157,14 @@ pub enum DepthOfFieldMode {
     /// This is the default.
     #[default]
     Gaussian,
+
+    /// A single pass gather with a real aperture shape: a polygon with
+    /// [`DepthOfField::blade_count`] blades, optional cat's-eye clipping toward the frame
+    /// edge and anamorphic squeeze.
+    ///
+    /// It costs more than the other modes on big blurs, but it is the only one where bokeh
+    /// follows the lens.
+    Polygon,
 }
 
 /// Data about the depth of field effect that's uploaded to the GPU.
@@ -162,6 +191,14 @@ pub struct DepthOfFieldUniform {
     /// [`DepthOfField`] for more information.
     max_depth: f32,
 
+    /// Aperture blade count (polygon mode). Below 3 is a circle.
+    blade_count: u32,
+    /// Aperture polygon rotation in radians (polygon mode).
+    blade_rotation: f32,
+    /// Anamorphic squeeze (polygon mode).
+    anamorphic_squeeze: f32,
+    /// Cat's-eye strength (polygon mode).
+    cats_eye: f32,
     /// Padding.
     pad_a: u32,
     /// Padding.
@@ -191,6 +228,8 @@ enum DofPass {
     BokehPass0,
     /// The second bokeh pass: two diagonals.
     BokehPass1,
+    /// The single polygon gather pass.
+    PolygonGather,
 }
 
 impl Plugin for DepthOfFieldPlugin {
@@ -262,6 +301,9 @@ pub enum DepthOfFieldPipelines {
         pass_0: CachedRenderPipelineId,
         pass_1: CachedRenderPipelineId,
     },
+    Polygon {
+        gather: CachedRenderPipelineId,
+    },
 }
 
 struct DepthOfFieldPipelineRenderInfo {
@@ -316,6 +358,10 @@ impl Default for DepthOfField {
             max_circle_of_confusion_diameter: 64.0,
             max_depth: f32::INFINITY,
             mode: DepthOfFieldMode::default(),
+            blade_count: 0,
+            blade_rotation: 0.0,
+            anamorphic_squeeze: 1.0,
+            cats_eye: 0.0,
         }
     }
 }
@@ -397,7 +443,7 @@ pub fn prepare_depth_of_field_view_bind_group_layouts(
         // If needed, create the bind group layout for the second bokeh pass,
         // which takes two inputs. We only need to do this if bokeh is in use.
         let dual_input = match depth_of_field.mode {
-            DepthOfFieldMode::Gaussian => None,
+            DepthOfFieldMode::Gaussian | DepthOfFieldMode::Polygon => None,
             DepthOfFieldMode::Bokeh => Some(BindGroupLayoutDescriptor::new(
                 "depth of field bind group layout (dual input)",
                 &BindGroupLayoutEntries::sequential(
@@ -580,6 +626,22 @@ pub fn prepare_depth_of_field_pipelines(
                         ),
                     });
             }
+
+            DepthOfFieldMode::Polygon => {
+                commands
+                    .entity(entity)
+                    .insert(DepthOfFieldPipelines::Polygon {
+                        gather: pipelines.specialize(
+                            &pipeline_cache,
+                            &dof_pipeline,
+                            DepthOfFieldPipelineKey {
+                                target_format,
+                                multisample,
+                                pass: DofPass::PolygonGather,
+                            },
+                        ),
+                    });
+            }
         }
     }
 }
@@ -598,8 +660,8 @@ impl SpecializedRenderPipeline for DepthOfFieldPipeline {
 
         // Select bind group 0, the view-specific bind group.
         match key.pass {
-            DofPass::GaussianHorizontal | DofPass::GaussianVertical => {
-                // Gaussian blurs take only a single input and output.
+            DofPass::GaussianHorizontal | DofPass::GaussianVertical | DofPass::PolygonGather => {
+                // Gaussian blurs and the polygon gather take only a single input and output.
                 layout.push(self.view_bind_group_layouts.single_input.clone());
             }
             DofPass::BokehPass0 => {
@@ -642,6 +704,7 @@ impl SpecializedRenderPipeline for DepthOfFieldPipeline {
                     // See <https://github.com/bevyengine/bevy/pull/23629>
                     DofPass::BokehPass0 => "bokeh_pass_a".into(),
                     DofPass::BokehPass1 => "bokeh_pass_b".into(),
+                    DofPass::PolygonGather => "polygon_gather".into(),
                 }),
                 targets,
                 constants: vec![],
@@ -698,6 +761,10 @@ fn extract_depth_of_field_settings(
                     / (depth_of_field.sensor_height * depth_of_field.aperture_f_stops),
                 max_circle_of_confusion_diameter: depth_of_field.max_circle_of_confusion_diameter,
                 max_depth: depth_of_field.max_depth,
+                blade_count: depth_of_field.blade_count,
+                blade_rotation: depth_of_field.blade_rotation,
+                anamorphic_squeeze: depth_of_field.anamorphic_squeeze.max(0.1),
+                cats_eye: depth_of_field.cats_eye.clamp(0.0, 1.0),
                 pad_a: 0,
                 pad_b: 0,
                 pad_c: 0,
@@ -716,12 +783,24 @@ pub fn calculate_focal_length(sensor_height: f32, fov: f32) -> f32 {
 impl DepthOfFieldPipelines {
     /// Populates the information that the `DepthOfFieldNode` needs for the two
     /// depth of field render passes.
-    fn pipeline_render_info(&self) -> [DepthOfFieldPipelineRenderInfo; 2] {
+    fn pipeline_render_info(&self) -> SmallVec<[DepthOfFieldPipelineRenderInfo; 2]> {
         match *self {
+            DepthOfFieldPipelines::Polygon { gather } => {
+                let mut passes = SmallVec::new();
+                passes.push(DepthOfFieldPipelineRenderInfo {
+                    pass_label: "depth of field pass (polygon gather)",
+                    view_bind_group_label: "depth of field view bind group (polygon gather)",
+                    pipeline: gather,
+                    is_dual_input: false,
+                    is_dual_output: false,
+                });
+                passes
+            }
+
             DepthOfFieldPipelines::Gaussian {
                 horizontal: horizontal_pipeline,
                 vertical: vertical_pipeline,
-            } => [
+            } => SmallVec::from_buf([
                 DepthOfFieldPipelineRenderInfo {
                     pass_label: "depth of field pass (horizontal Gaussian)",
                     view_bind_group_label: "depth of field view bind group (horizontal Gaussian)",
@@ -736,12 +815,12 @@ impl DepthOfFieldPipelines {
                     is_dual_input: false,
                     is_dual_output: false,
                 },
-            ],
+            ]),
 
             DepthOfFieldPipelines::Bokeh {
                 pass_0: pass_0_pipeline,
                 pass_1: pass_1_pipeline,
-            } => [
+            } => SmallVec::from_buf([
                 DepthOfFieldPipelineRenderInfo {
                     pass_label: "depth of field pass (bokeh pass 0)",
                     view_bind_group_label: "depth of field view bind group (bokeh pass 0)",
@@ -756,7 +835,7 @@ impl DepthOfFieldPipelines {
                     is_dual_input: true,
                     is_dual_output: false,
                 },
-            ],
+            ]),
         }
     }
 }

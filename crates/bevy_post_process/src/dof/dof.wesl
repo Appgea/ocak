@@ -56,6 +56,15 @@ struct DepthOfFieldParams {
     /// [`DepthOfField`] for more information.
     max_depth: f32,
 
+    /// Aperture blade count (polygon mode). Below 3 is a circle.
+    blade_count: u32,
+    /// Aperture polygon rotation in radians (polygon mode).
+    blade_rotation: f32,
+    /// Anamorphic squeeze, 1.0 is round (polygon mode).
+    anamorphic_squeeze: f32,
+    /// Cat's-eye strength, 0.0 is off (polygon mode).
+    cats_eye: f32,
+
     /// Padding.
     pad_a: u32,
     /// Padding.
@@ -113,6 +122,11 @@ const SIN_NEG_FRAC_PI_5_6: f32 = -0.5;
 ///
 /// [circle of confusion]: https://en.wikipedia.org/wiki/Circle_of_confusion
 fn calculate_circle_of_confusion(in_frag_coord: vec4<f32>) -> f32 {
+    return circle_of_confusion_at(vec2<i32>(floor(in_frag_coord.xy)));
+}
+
+/// The same as `calculate_circle_of_confusion`, for an integer pixel coordinate.
+fn circle_of_confusion_at(frag_coord: vec2<i32>) -> f32 {
     // Unpack the depth of field parameters.
     let focus = dof_params.focal_distance;
     let f = dof_params.focal_length;
@@ -120,7 +134,6 @@ fn calculate_circle_of_confusion(in_frag_coord: vec4<f32>) -> f32 {
     let max_coc_diameter = dof_params.max_circle_of_confusion_diameter;
 
     // Sample the depth.
-    let frag_coord = vec2<i32>(floor(in_frag_coord.xy));
     let raw_depth = textureLoad(depth_texture, frag_coord, 0);
     let depth = min(-depth_ndc_to_view_z(raw_depth), dof_params.max_depth);
 
@@ -234,4 +247,114 @@ fn bokeh_pass_b(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let output_0 = box_blur_a(in.position, coc, vec2(COS_NEG_FRAC_PI_6, SIN_NEG_FRAC_PI_6));
     let output_1 = box_blur_b(in.position, coc, vec2(COS_NEG_FRAC_PI_5_6, SIN_NEG_FRAC_PI_5_6));
     return mix(output_0, output_1, 0.5);
+}
+
+// ---------------------------------------------------------------------------
+// Polygon gather: a real aperture shape.
+// ---------------------------------------------------------------------------
+
+const TAU: f32 = 6.283185307179586;
+const GOLDEN_ANGLE: f32 = 2.399963229728653;
+const MAX_POLYGON_TAPS: u32 = 192u;
+
+/// Distance from the center to the edge of a regular polygon with unit
+/// circumradius, in the direction `theta`.
+fn polygon_edge_radius(theta: f32, blades: f32, rotation: f32) -> f32 {
+    let sector = TAU / blades;
+    let a = theta - rotation;
+    let local = a - sector * floor(a / sector) - 0.5 * sector;
+    return cos(0.5 * sector) / cos(local);
+}
+
+/// 1.0 when `k` is inside the aperture shape, else 0.0.
+fn inside_aperture(k: vec2<f32>) -> f32 {
+    let blades = f32(dof_params.blade_count);
+    let len = length(k);
+    if (blades < 3.0) {
+        return select(0.0, 1.0, len <= 1.0);
+    }
+    let edge = polygon_edge_radius(atan2(k.y, k.x), blades, dof_params.blade_rotation);
+    return select(0.0, 1.0, len <= edge);
+}
+
+/// A cheap per pixel random number in [0, 1).
+fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+/// Gathers color from around the pixel through an aperture shaped kernel.
+///
+/// Each tap is weighted by whether its own circle of confusion reaches the
+/// pixel. That keeps sharp edges sharp and stops a sharp subject from
+/// smearing into the blurred background.
+@fragment
+fn polygon_gather(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(color_texture_a));
+    let uv0 = in.position.xy / size;
+    let center = textureSampleLevel(color_texture_a, color_texture_sampler, uv0, 0.0);
+
+    let coc = calculate_circle_of_confusion(in.position);
+    let radius = coc * 0.5;
+    if (radius < 0.75) {
+        return vec4(center.rgb, 1.0);
+    }
+
+    let blades = f32(dof_params.blade_count);
+    let squeeze = max(dof_params.anamorphic_squeeze, 0.1);
+    // Taller bokeh for a squeeze above 1.0, with the same area.
+    let stretch = vec2<f32>(1.0 / sqrt(squeeze), sqrt(squeeze));
+
+    // Cat's-eye: toward the frame edge the barrel clips the aperture. The
+    // shape that is left is the aperture overlapped with a copy of itself
+    // shifted along the radial direction.
+    let ndc = (uv0 - vec2(0.5)) * 2.0;
+    let ndc_len = length(ndc);
+    var shift = vec2<f32>(0.0);
+    if (ndc_len > 1e-4) {
+        shift = (ndc / ndc_len) * (dof_params.cats_eye * saturate(ndc_len * 0.7071));
+    }
+
+    let taps = min(u32(radius * radius * 0.9) + 24u, MAX_POLYGON_TAPS);
+    let noise = interleaved_gradient_noise(in.position.xy);
+    let max_pixel = vec2<i32>(size) - vec2(1);
+
+    var sum = center.rgb;
+    var weight_sum = 1.0;
+    for (var i = 0u; i < taps; i += 1u) {
+        let fi = f32(i) + 0.5;
+        let r = sqrt(fi / f32(taps));
+        let theta = fi * GOLDEN_ANGLE + noise * TAU;
+
+        // Map a point of the unit disc onto the aperture polygon, and correct
+        // for the denser sampling that gives near the corners.
+        var k = r * vec2<f32>(cos(theta), sin(theta));
+        var area_weight = 1.0;
+        if (blades >= 3.0) {
+            let edge = polygon_edge_radius(theta, blades, dof_params.blade_rotation);
+            k *= edge;
+            area_weight = edge * edge;
+        }
+
+        let offset = k * stretch * radius;
+        let sample_pos = in.position.xy + offset;
+        let sample_pixel = clamp(vec2<i32>(floor(sample_pos)), vec2(0), max_pixel);
+
+        // Does the tap's own blur reach this pixel?
+        let tap_coc = circle_of_confusion_at(sample_pixel);
+        let reach = saturate(tap_coc * 0.5 - length(k) * radius + 1.0);
+        if (reach <= 0.0) {
+            continue;
+        }
+
+        let tap_color = textureSampleLevel(
+            color_texture_a, color_texture_sampler, sample_pos / size, 0.0).rgb;
+        let w = reach * area_weight;
+
+        // Outside the clipped aperture the tap is lost: that is the optical vignetting of bokeh.
+        let clipped = inside_aperture(k - shift);
+        sum += tap_color * w * clipped;
+        weight_sum += w;
+    }
+
+    return vec4(sum / weight_sum, 1.0);
 }

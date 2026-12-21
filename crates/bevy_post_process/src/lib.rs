@@ -8,6 +8,7 @@
 
 pub mod auto_exposure;
 pub mod bloom;
+pub mod cine;
 pub mod dof;
 pub mod effect_stack;
 pub mod motion_blur;

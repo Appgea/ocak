@@ -361,7 +361,11 @@ bevy_remote = ["dep:bevy_remote", "serialize"]
 bevy_picking = ["dep:bevy_picking"]
 
 # Provides a mesh picking backend
-mesh_picking = ["bevy_picking", "bevy_picking/mesh_picking"]
+mesh_picking = [
+  "bevy_picking",
+  "bevy_picking/mesh_picking",
+  "bevy_post_process?/cine_raycast",
+]
 
 # Provides a sprite picking backend
 sprite_picking = ["bevy_picking", "bevy_sprite?/bevy_picking"]
