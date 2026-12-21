@@ -2,6 +2,7 @@ use bevy::{
     camera::{Hdr, RenderTarget},
     diagnostic::DiagnosticsStore,
     light::GlobalAmbientLight,
+    post_process::bloom::Bloom,
     prelude::*,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
@@ -17,14 +18,23 @@ use bevy::{
     time::TimeUpdateStrategy,
     window::ExitCondition,
 };
-use ocak_particles::{Emitter, ParticleCamera, ParticleEffect, ParticlePlugin};
+use ocak_particles::{Emitter, ParticleCamera, ParticleEffect, ParticlePlugin, Preset};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
-const VIEWS: [&str; 4] = ["fire", "sparks", "dust", "million"];
+const VIEWS: [&str; 8] = [
+    "fire",
+    "sparks",
+    "dust",
+    "million",
+    "smoke",
+    "explosion",
+    "aftermath",
+    "rain",
+];
 const WIDTH: u32 = 768;
 const HEIGHT: u32 = 448;
 
@@ -35,6 +45,26 @@ fn main() {
             .position(|a| a == flag)
             .map(|i| args.get(i + 1).expect("missing argument").as_str())
     };
+    if let Some(dir) = value("--atlas") {
+        // Debug: write each flipbook as a picture. Red is heat, green is density.
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, book) in [
+            ("flame", ocak_particles::Flipbook::flame()),
+            ("blast", ocak_particles::Flipbook::blast()),
+        ] {
+            let (pixels, w, h) = ocak_particles::generate_flipbook(&book);
+            let mut heat = image::RgbImage::new(w, h);
+            let mut flow = image::RgbImage::new(w, h);
+            for (i, p) in pixels.chunks_exact(4).enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                heat.put_pixel(x, y, image::Rgb([p[0], p[1], 0]));
+                flow.put_pixel(x, y, image::Rgb([p[2], p[3], 128]));
+            }
+            heat.save(format!("{dir}/{name}_atlas.png")).unwrap();
+            flow.save(format!("{dir}/{name}_flow.png")).unwrap();
+        }
+        return;
+    }
     let Some(name) = value("--view") else {
         let mut total = 0.0;
         for name in VIEWS {
@@ -61,6 +91,14 @@ fn main() {
     };
     assert!(VIEWS.contains(&name));
     let bench = args.iter().any(|a| a == "--bench");
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let classic = flag("--classic");
+    let style = Look {
+        light: !classic && !flag("--no-light"),
+        haze: !classic && !flag("--no-haze"),
+        shadow: !classic && !flag("--no-shadow"),
+        flipbook: !classic && !flag("--no-flipbook"),
+    };
     let shoot = value("--shoot")
         .map(PathBuf::from)
         .or_else(|| (!bench).then(|| PathBuf::from("particle-shots")));
@@ -97,6 +135,10 @@ fn main() {
         "fire" => (Vec3::new(2.2, 1.55, 4.65), Vec3::new(0., 1.36, 0.)),
         "sparks" => (Vec3::new(3.2, 1.2, 4.6), Vec3::new(0., 0.7, 0.)),
         "dust" => (Vec3::new(-4.2, 2.2, 6.7), Vec3::new(0., 1.9, -0.5)),
+        "smoke" => (Vec3::new(2.6, 1.5, 5.2), Vec3::new(0., 1.9, 0.)),
+        "aftermath" => (Vec3::new(6.5, 2.4, 12.5), Vec3::new(0., 2.6, 0.)),
+        "explosion" => (Vec3::new(4.2, 1.9, 7.4), Vec3::new(0., 1.9, 0.)),
+        "rain" => (Vec3::new(3., 1.4, 5.6), Vec3::new(0., 1.5, 0.)),
         _ => (Vec3::new(0., 0., 12.), Vec3::ZERO),
     };
     world.spawn((
@@ -108,16 +150,24 @@ fn main() {
         RenderTarget::Image(image.clone().into()),
         Hdr,
         Msaa::Off,
+        Bloom {
+            intensity: if flag("--no-bloom") { 0. } else { 0.16 },
+            ..Bloom::NATURAL
+        },
         ParticleCamera,
         bevy::camera::ShadowLodOrigin,
         Tonemapping::AcesFitted,
         Transform::from_translation(eye).looking_at(look, Vec3::Y),
     ));
     if name != "million" {
-        workshop(world, name);
+        workshop(world, name, &style);
     }
     match name {
-        "fire" => fire(world),
+        "fire" if style.is_classic() => fire_classic(world),
+        "fire" => fire(world, &style),
+        "smoke" => smoke(world, &style),
+        "explosion" | "aftermath" => explosion(world, &style),
+        "rain" => rain(world),
         "sparks" => sparks(
             world,
             if args.iter().any(|a| a == "--no-bounce") {
@@ -140,7 +190,15 @@ fn main() {
             })
             .unwrap();
     };
-    for _ in 0..180 {
+    let settle = value("--steps").map_or(
+        match name {
+            "explosion" => 38,
+            "aftermath" => 150,
+            _ => 180,
+        },
+        |n| n.parse().expect("--steps takes a number"),
+    );
+    for _ in 0..settle {
         step(&mut app);
     }
     if let Some(dir) = shoot {
@@ -180,7 +238,8 @@ fn main() {
             step(&mut app);
             for d in app.world().resource::<DiagnosticsStore>().iter() {
                 let key = d.path().as_str();
-                if (key.ends_with("particles/elapsed_gpu") || key == "render/gpu_frame/elapsed_gpu")
+                if ((key.contains("particle") && key.ends_with("/elapsed_gpu"))
+                    || key == "render/gpu_frame/elapsed_gpu")
                     && let Some(m) = d.measurement()
                 {
                     if last.insert(key.to_owned(), m.time) != Some(m.time) {
@@ -264,7 +323,19 @@ fn masonry(w: &mut World) -> Handle<Image> {
     ))
 }
 
-fn workshop(w: &mut World, name: &str) {
+struct Look {
+    light: bool,
+    haze: bool,
+    shadow: bool,
+    flipbook: bool,
+}
+impl Look {
+    fn is_classic(&self) -> bool {
+        !(self.light || self.haze || self.shadow || self.flipbook)
+    }
+}
+
+fn workshop(w: &mut World, name: &str, look: &Look) {
     let cube = w.resource_mut::<Assets<Mesh>>().add(Cuboid::default());
     let metal = material(w, Color::srgb(0.22, 0.23, 0.24), 0.65, 0.42);
     let joint = material(w, Color::srgb(0.18, 0.17, 0.16), 0.05, 0.9);
@@ -337,7 +408,12 @@ fn workshop(w: &mut World, name: &str) {
             0.,
         );
     }
-    let daylight = name == "dust";
+    let daylight = matches!(name, "dust" | "smoke" | "aftermath");
+    let sun_z = match name {
+        "smoke" => 2.5,
+        "dust" | "aftermath" => -6.,
+        _ => 3.,
+    };
     let sun = if daylight {
         Color::srgb(1., 0.83, 0.58)
     } else {
@@ -346,12 +422,17 @@ fn workshop(w: &mut World, name: &str) {
     w.spawn((
         DirectionalLight {
             color: sun,
-            illuminance: if daylight { 9500. } else { 1700. },
+            illuminance: if daylight {
+                9500.
+            } else if name == "fire" && look.light {
+                450.
+            } else {
+                1700.
+            },
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_xyz(-4., 6., if daylight { -6. } else { 3. })
-            .looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(-4., 6., sun_z).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     w.insert_resource(GlobalAmbientLight {
         color: Color::srgb(0.72, 0.78, 1.),
@@ -388,7 +469,8 @@ fn workshop(w: &mut World, name: &str) {
             );
         }
     }
-    if name != "dust" {
+    let own_light = matches!(name, "fire") && look.light;
+    if !matches!(name, "dust" | "smoke" | "explosion" | "aftermath" | "rain") && !own_light {
         w.spawn((
             PointLight {
                 color: Color::srgb(1., 0.42, 0.095),
@@ -402,7 +484,7 @@ fn workshop(w: &mut World, name: &str) {
     }
 }
 
-fn fire(w: &mut World) {
+fn fire_classic(w: &mut World) {
     effect(
         w,
         Emitter {
@@ -574,4 +656,56 @@ fn million(w: &mut World) {
         },
         1_000_000,
     );
+}
+
+fn fire(w: &mut World, look: &Look) {
+    let mut fx = Preset::Fire.effect().seed(97).shadows(true).haze(look.haze);
+    fx = fx.self_shadow(look.shadow).light(look.light);
+    if !look.flipbook {
+        fx = fx.layer("flame", |e| e.flipbook = None);
+    }
+    fx.spawn_in(w, Transform::from_xyz(0., 0.3, 0.));
+}
+fn smoke(w: &mut World, look: &Look) {
+    Preset::Smoke
+        .effect()
+        .seed(5)
+        .self_shadow(look.shadow)
+        .layer("smoke", |e| {
+            e.rate = 60.;
+            e.velocity = [0.1, 1.5, 0.];
+            e.color = [
+                [0.62, 0.60, 0.58, 0.34],
+                [0.72, 0.70, 0.68, 0.38],
+                [0.76, 0.76, 0.77, 0.],
+            ];
+            e.forward = if look.shadow { 0.4 } else { 0. };
+        })
+        .spawn_in(w, Transform::from_xyz(0., 0., 0.));
+}
+fn explosion(w: &mut World, look: &Look) {
+    Preset::Explosion
+        .effect()
+        .seed(11)
+        .haze(look.haze)
+        .self_shadow(look.shadow)
+        .light(look.light)
+        .shadows(true)
+        .spawn_in(w, Transform::from_xyz(0., 0.3, 0.));
+}
+fn rain(w: &mut World) {
+    w.spawn((
+        PointLight {
+            color: Color::srgb(0.7, 0.8, 1.),
+            intensity: 90000.,
+            range: 14.,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(-1.5, 3.4, 0.5),
+    ));
+    Preset::Rain
+        .effect()
+        .seed(3)
+        .spawn_in(w, Transform::from_xyz(0., 0., 0.));
 }
