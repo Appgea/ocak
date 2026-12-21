@@ -125,14 +125,14 @@ fn candidate_filter(hit: RayIntersection, direction: vec3<f32>) -> vec3<f32> {
     return saturate(rgba.rgb) * material.transmission * (1.0 - fresnel);
 }
 
-fn trace_filtered(scene: acceleration_structure, origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
+fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
     var start = ray_min;
     let shadow = (flags & RAY_FLAG_TERMINATE_ON_FIRST_HIT) != 0u;
     loop {
         var glass_t = -1.0;
         var glass_filter = vec3(1.0);
         var rq: ray_query;
-        rayQueryInitialize(&rq, scene, RayDesc(flags | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, start, ray_max, origin, direction));
+        rayQueryInitialize(&rq, tlas, RayDesc(flags | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, start, ray_max, origin, direction));
         while rayQueryProceed(&rq) {
             let hit = rayQueryGetCandidateIntersection(&rq);
             let tint = candidate_filter(hit, direction);
@@ -153,10 +153,6 @@ fn trace_filtered(scene: acceleration_structure, origin: vec3<f32>, direction: v
         if hit.t >= ray_max { var miss: RayIntersection; return miss; }
         start = bitcast<f32>(bitcast<u32>(hit.t) + 1u);
     }
-}
-
-fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
-    return trace_filtered(tlas, origin, direction, ray_min, ray_max, flags, attenuation);
 }
 
 fn trace_ray_previous_frame(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {

@@ -1,0 +1,31 @@
+Solari ray queries now test leaf coverage and transmit light through thin tinted windows. GPU verification is pending.
+
+## Try the courtyard
+
+Run from the repository root in PowerShell.
+
+```powershell
+$env:CARGO_BUILD_JOBS = "6"
+$env:RUSTC_WRAPPER = "sccache"
+$env:WGPU_BACKEND = "vulkan"
+cargo build --example solari_alpha --no-default-features --features ocak,png
+$demo = ".\target\debug\examples\solari_alpha.exe"
+$shots = "docs/swarm/shots/ocak-solari-alpha"
+& $demo --shoot $shots
+& $demo --pathtracer --shoot $shots
+& $demo --opaque --shoot $shots
+& $demo --mask-only --shoot $shots
+foreach ($mode in @("--opaque", "--mask-only", "--mask-only", "--opaque")) { & $demo --bench $mode }
+```
+
+With no arguments the example opens a window. Both renderers use the same fixed camera. The leaf texture, cards, window and courtyard are generated in Rust. No downloads are required.
+
+## Materials
+
+For foliage, set the ray-traceable mesh's base color texture and use `AlphaMode::Mask(cutoff)`. For a window, use a single sheet with zero thickness, positive specular transmission and a base color tint. Opaque instances still use opaque triangles, even when a leaf or glass instance shares their mesh. Solari builds the extra acceleration structure on demand.
+
+Decided: model the pane as one thin interface. The transmitted beam continues straight and loses energy with tint, transmission and grazing angle. This approximation omits bent rays, caustics and reflected glass paths in the reference tracer. Previous-frame visibility falls back to the current scene when a ray encounters a material candidate. This avoids reading expired mesh or material slots when instances change.
+
+## Measurements
+
+The courtyard has 42 cards and one pane. The benchmark warms up for 160 updates and times the next 64. A keeps the cards and pane opaque. B changes only the cards to a mask. The full scene adds glass. GPU timestamps cover the whole frame, including rasterization in the real-time view.

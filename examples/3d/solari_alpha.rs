@@ -108,6 +108,7 @@ fn setup(
     let cube = meshes.add(ray_mesh(Cuboid::default().into()));
     let card = meshes.add(ray_mesh(Rectangle::default().into()));
     let stone = materials.add(Color::srgb(0.76, 0.69, 0.54));
+    let terracotta = materials.add(Color::srgb(0.82, 0.34, 0.17));
     let wood = materials.add(Color::srgb(0.32, 0.20, 0.11));
     let leaf = materials.add(StandardMaterial {
         base_color_texture: Some(images.add(leaves())),
@@ -180,6 +181,16 @@ fn setup(
         Vec3::new(3.12, 2.05, 1.),
         up,
     );
+    // A stepped garden wall behind the window gives transmitted camera rays a visible target.
+    for (x, height) in [(0.8, 1.1), (1.7, 0.85), (2.6, 0.6)] {
+        place(
+            &cube,
+            &terracotta,
+            Vec3::new(x, height / 2., -4.),
+            Vec3::new(0.86, height, 0.35),
+            up,
+        );
+    }
     for x in [0.45, 2., 3.55] {
         place(
             &cube,
