@@ -86,13 +86,13 @@ fn k_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     acc[i] = vec2<f32>(0.0);
     // Strata: layers that tilt and wobble, hard and soft in turn. A second, finer set adds ledges.
     let q = vec2<f32>(c.xy) * p.cell;
-    let wob = vn(q * 0.006, p.seed + 7u) * 14.0 + vn(q * 0.03, p.seed + 9u) * 3.0;
-    let ph = (b[i] + wob) / 11.0;
-    let ph2 = (b[i] + wob * 0.6) / 3.1;
+    let wob = vn(q * 0.004, p.seed + 7u) * 50.0 + vn(q * 0.02, p.seed + 9u) * 8.0;
+    let ph = (b[i] + wob) / 27.0;
+    let ph2 = (b[i] + wob * 0.6) / 8.3;
     let band = smoothstep(0.30, 0.62, 0.5 + 0.5 * sin(ph * 6.2831853));
     let band2 = smoothstep(0.35, 0.65, 0.5 + 0.5 * sin(ph2 * 6.2831853 + 1.3));
     let region = vn(q * 0.004, p.seed + 3u);
-    hard[i] = clamp(0.5 + 0.22 * band + 0.08 * band2 + 0.5 * (region - 0.5), 0.1, 1.0);
+    hard[i] = clamp(0.55 + 0.14 * band + 0.05 * band2 + 0.5 * (region - 0.5), 0.1, 1.0);
 }
 
 @compute @workgroup_size(16, 16, 1)

@@ -168,10 +168,13 @@ fn fragment(
     // Erosion maps: flow, deposit, cut, concave.
     let map_uv = clamp((wp.xz + params.tiling2.w) / (2.0 * params.tiling2.w), vec2<f32>(0.0), vec2<f32>(1.0));
     let maps = textureSample(maps_tex, tex_sampler, map_uv);
-    let flow = maps.r;
-    let deposit = maps.g;
-    let cut = maps.b;
-    let concave = maps.a;
+    // Outside the world the maps would be the edge texels stretched outward, which draws stripes.
+    let outside = max(abs(wp.x), abs(wp.z)) - params.tiling2.w;
+    let in_world = 1.0 - smoothstep(0.0, 80.0, outside);
+    let flow = maps.r * in_world;
+    let deposit = maps.g * in_world;
+    let cut = maps.b * in_world;
+    let concave = mix(0.5, maps.a, in_world);
 
     let patch_noise = fbm2(wp.xz / params.tiling2.z);
     let fine_noise = vnoise(wp.xz * 0.35);
@@ -265,7 +268,7 @@ fn fragment(
 
     // Far forest: crowns drawn on the ground, once the tree meshes are gone.
     let ground_far = textureSample(colors_tex, tex_sampler, map_uv);
-    let canopy_fade = smoothstep(520.0, 1150.0, eye_dist) * (1.0 - bs) * select(1.0, 0.0, is_object);
+    let canopy_fade = smoothstep(520.0, 1150.0, eye_dist) * (1.0 - bs) * select(1.0, 0.0, is_object) * in_world;
     if (canopy_fade > 0.001 && ground_far.a > 0.02) {
         let sun = lights.directional_lights[0].direction_to_light;
         let cr = crowns(wp.xz, ground_far.a, normalize(sun.xz + vec2<f32>(0.0001)));

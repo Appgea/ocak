@@ -174,6 +174,11 @@ fn ridged_fbm(mut p: Vec2, octaves: u32, seed: u32) -> f32 {
 /// Land before erosion and before the lake: meadow plus ridged mountains. Returns the height and
 /// the hills value, which the lake bed reuses.
 fn terrain_base(p: Vec2, seed: u32) -> (f32, f32) {
+    terrain_base_oct(p, seed, 8, 6)
+}
+
+/// Same land with fewer octaves, for the far ring, which cannot show fine detail.
+fn terrain_base_oct(p: Vec2, seed: u32, ridged_octaves: u32, hill_octaves: u32) -> (f32, f32) {
     let warp = Vec2::new(
         noised(p * 0.004, seed ^ 0x51).x,
         noised(p * 0.004 + Vec2::splat(31.7), seed ^ 0x52).x,
@@ -186,12 +191,12 @@ fn terrain_base(p: Vec2, seed: u32) -> (f32, f32) {
     let north = smooth(-150.0, -950.0, q.y);
 
     let m = smooth(0.40, 0.98, edge);
-    let ridged = ridged_fbm(q * 0.0028, 8, seed ^ 0x71);
+    let ridged = ridged_fbm(q * 0.0028, ridged_octaves, seed ^ 0x71);
     // Higher toward the border, so the edge of the world is a wall and never a horizon gap.
     let wall = 0.75 + 0.8 * smooth(0.8, 1.25, edge);
     let mountains = m * wall * (90.0 + 330.0 * ridged * (0.45 + 0.55 * north));
 
-    let hills = fbm_eroded(q * 0.0042, 6, seed ^ 0x81);
+    let hills = fbm_eroded(q * 0.0042, hill_octaves, seed ^ 0x81);
     let meadow = 9.0 + hills * 48.0 * (0.4 + 0.6 * smooth(0.1, 0.7, edge));
 
     (meadow + mountains, hills)
@@ -283,8 +288,8 @@ impl ErosionConfig {
             kc: 0.25,
             ks: 0.5,
             kd: 0.5,
-            talus_soft: 0.75,
-            talus_hard: 1.5,
+            talus_soft: 0.85,
+            talus_hard: 1.3,
             thermal: 0.2,
             dmax: 0.6,
         };
@@ -1355,22 +1360,29 @@ fn build_chunk_mesh(hf: &Heightfield, cx: usize, cz: usize, lod: usize) -> Mesh 
 fn far_height(p: Vec2, seed: u32, hf: &Heightfield) -> f32 {
     let d = (p.x.abs().max(p.y.abs()) - HALF).max(0.0);
     let inside = Vec2::new(p.x.clamp(-HALF, HALF), p.y.clamp(-HALF, HALF));
-    let edge_h = hf.sample(inside);
-    let near = terrain_base(p, seed).0;
+    // The edge height, blurred over a wide window so the carried offset has no fine streaks.
+    let mut edge_h = 0.0;
+    for iz in -2..=2 {
+        for ix in -2..=2 {
+            let q = inside + Vec2::new(ix as f32, iz as f32) * 90.0;
+            edge_h += hf.sample(q.clamp(Vec2::splat(-HALF), Vec2::splat(HALF))) / 25.0;
+        }
+    }
+    let near = terrain_base_oct(p, seed, 3, 3).0;
     let ridged = ridged_fbm(p * 0.00042, 4, seed ^ 0x72);
     let broad = 0.5 + 0.5 * noised(p * 0.0003, seed ^ 0x73).x;
     let big = 90.0 + 400.0 * ridged * (0.45 + 0.55 * broad);
     let far = lerp(near, big, smooth(0.0, 1800.0, d)) * (1.0 - 0.45 * smooth(4000.0, 14000.0, d));
     // Carry the edge's difference from the plain noise outward, fading, so there are no streaks.
-    let offset = edge_h - terrain_base(inside, seed).0;
-    far + offset * (1.0 - smooth(0.0, 260.0, d))
+    let offset = edge_h - terrain_base_oct(inside, seed, 3, 3).0;
+    far + offset * (1.0 - smooth(0.0, 200.0, d))
 }
 
 /// A ring of land around the world: square rings that grow geometrically, so detail is dense
 /// near the edge and coarse at the horizon. The inner edge has a skirt that hides the seam.
 fn build_far_ring(hf: &Heightfield, seed: u32) -> Mesh {
-    const RINGS: usize = 34;
-    const PER_SIDE: usize = 96;
+    const RINGS: usize = 110;
+    const PER_SIDE: usize = 128;
     let outer = 13_000.0f32;
     let ratio = (outer / HALF).powf(1.0 / RINGS as f32);
     let ring_pos = |k: usize, t: usize| -> Vec2 {
@@ -1813,6 +1825,11 @@ fn erosion_lab(dir: &str) {
     let t = Instant::now();
     let hf = Heightfield::generate(seed);
     println!("lab: generated in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+    // Height profile of the far ring, going outward from the east edge, at z = 0.
+    let profile: Vec<String> = (0..40)
+        .map(|k| format!("{:.0}", far_height(Vec2::new(HALF + k as f32 * 40.0, 0.0), seed, &hf)))
+        .collect();
+    println!("ring profile east (every 40 m): {}", profile.join(" "));
     std::fs::create_dir_all(dir).ok();
     let shade = |h: &[f32]| -> Vec<u8> {
         let n = GRID as i32;
