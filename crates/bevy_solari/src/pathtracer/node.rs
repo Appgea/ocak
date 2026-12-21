@@ -70,6 +70,7 @@ pub fn pathtracer(
     scene_bindings: Res<RaytracingSceneBindings>,
     view_uniforms: Res<ViewUniforms>,
     render_device: Res<RenderDevice>,
+    batch: Option<Res<super::PathtracerSamplesPerFrame>>,
     mut ctx: RenderContext,
 ) {
     let (pathtracer_settings, accumulation_texture, camera, view_target, view_uniform_offset) =
@@ -114,5 +115,7 @@ pub fn pathtracer(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, scene_bind_group, &[]);
     pass.set_bind_group(1, &bind_group, &[view_uniform_offset.offset]);
-    pass.dispatch_workgroups(viewport.x.div_ceil(8), viewport.y.div_ceil(8), 1);
+    for _ in 0..batch.map_or(1, |batch| batch.0.get()) {
+        pass.dispatch_workgroups(viewport.x.div_ceil(8), viewport.y.div_ceil(8), 1);
+    }
 }

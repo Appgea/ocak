@@ -11,7 +11,7 @@ use bevy::{
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
     solari::{
-        pathtracer::{Pathtracer, PathtracingPlugin},
+        pathtracer::{Pathtracer, PathtracerSamplesPerFrame, PathtracingPlugin},
         prelude::*,
     },
     window::ExitCondition,
@@ -31,6 +31,9 @@ struct Args {
     /// update frames after startup warmup
     #[argh(option, default = "128")]
     frames: u32,
+    /// paths per pixel per reference update
+    #[argh(option, default = "std::num::NonZeroU32::MIN")]
+    samples_per_frame: std::num::NonZeroU32,
     /// use reference renderer
     #[argh(switch)]
     reference: bool,
@@ -102,7 +105,8 @@ fn main() {
         RenderDiagnosticsPlugin,
     ));
     if args.reference {
-        app.add_plugins(PathtracingPlugin);
+        app.insert_resource(PathtracerSamplesPerFrame(args.samples_per_frame))
+            .add_plugins(PathtracingPlugin);
     }
     app.insert_resource(args)
         .add_systems(Startup, setup)
@@ -240,10 +244,16 @@ fn capture(
     target: Res<Target>,
     args: Res<Args>,
     diagnostics: Res<DiagnosticsStore>,
+    mut tracer: Query<&mut Pathtracer>,
     mut frame: Local<u32>,
     mut start: Local<Option<Instant>>,
 ) {
     *frame += 1;
+    if matches!(*frame, 65 | 66) {
+        for mut settings in &mut tracer {
+            settings.reset = *frame == 65;
+        }
+    }
     if *frame == 64 {
         *start = Some(Instant::now());
     }
