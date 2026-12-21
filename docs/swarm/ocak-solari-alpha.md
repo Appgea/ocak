@@ -28,7 +28,18 @@ Decided: model the pane as one thin interface. The transmitted beam continues st
 
 ## Measurements
 
-The courtyard has 42 cards and one pane. The benchmark warms up for 160 updates and times the next 64. A keeps the cards and pane opaque. B changes only the cards to a mask. The full scene adds glass. GPU timestamps cover the whole frame, including rasterization in the real-time view.
+The courtyard has 42 cards and one pane. The benchmark warms up for 160 updates and times the next 64. A keeps the cards and pane opaque. B changes only the cards to a mask. The full scene adds glass. GPU frame time spans the first and last instrumented GPU timestamps. It includes passes outside Solari. Finite runs compile shaders synchronously.
+
+RTX 4080, Vulkan driver 610.88, 640 × 400, repository dev profile. Each run also wrote a capture after the timing window.
+
+| Run | GPU median (ms) | Wall-clock average (ms) |
+| --- | ---: | ---: |
+| A · opaque | 0.520 | 26.394 |
+| B · mask | 0.863 | 20.533 |
+| B · mask | 0.688 | 22.996 |
+| A · opaque | 1.050 | 27.774 |
+
+Both masked measurements fall inside the opaque control range. This shared-machine run cannot resolve the cost of the mask. Opaque-only scenes select the original single-step traversal. In mixed scenes, only candidate triangles run the material test.
 
 ## Pictures
 
@@ -40,7 +51,7 @@ The courtyard has 42 cards and one pane. The benchmark warms up for 160 updates 
 | --- | --- |
 | ![Sun passes through the thin window](shots/ocak-solari-alpha/realtime-filtered.png) | ![The path tracer reproduces the sun patch](shots/ocak-solari-alpha/path-filtered.png) |
 
-The stepped red wall is visible through the window. A 28 × 13 pixel region of the floor starting at (385, 253) averaged RGB (15, 16, 9) with an opaque pane. With glass it reached (126, 188, 179) in real time and (126, 189, 179) in the path tracer. These are stored 8-bit screenshot values.
+The stepped red wall is visible through the window. A 28 × 13 pixel region of the floor starting at (385, 253) averaged RGB (15, 17, 9) with an opaque pane. With glass it reached (127, 188, 179) in real time and (126, 189, 179) in the path tracer. These are stored 8-bit screenshot values.
 
 ## What remains
 
