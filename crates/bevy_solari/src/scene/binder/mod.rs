@@ -13,6 +13,7 @@ use self::instances::{
     ChangedInstanceFilter, InstanceInputs, InstanceQueryData, InstanceState, MAX_MESH_SLAB_COUNT,
 };
 use self::lights::LightState;
+pub use self::lights::SolariSunTint;
 use self::tlas::TlasState;
 pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};
 use super::{blas::BlasManager, extract::StandardMaterialAssets, RaytracingMesh3d};
@@ -128,7 +129,7 @@ pub fn prepare_raytracing_scene_resources(
     instances: Query<InstanceQueryData>,
     changed_instances: Query<Entity, ChangedInstanceFilter>,
     mut removed_instances: RemovedComponents<RaytracingMesh3d>,
-    directional_lights: Query<(Entity, &ExtractedDirectionalLight)>,
+    directional_lights: Query<(Entity, &ExtractedDirectionalLight, Option<&SolariSunTint>)>,
     needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
     mesh_allocator: Res<MeshAllocator>,
     blas_manager: Res<BlasManager>,

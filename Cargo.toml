@@ -2894,6 +2894,18 @@ category = "Time"
 wasm = false
 
 
+# Ocak flagship scene: golden-hour villa with Solari GI, atmosphere, volumetric light.
+[[example]]
+name = "ocak_showcase"
+path = "examples/showcase/ocak_showcase.rs"
+required-features = ["bevy_solari", "free_camera", "png"]
+
+[package.metadata.example.ocak_showcase]
+name = "Ocak Showcase"
+description = "Golden-hour villa: Solari global illumination, atmosphere, volumetric light, CC0 PBR materials. Run `python ocak/showcase_assets.py` first."
+category = "Games"
+wasm = false
+
 # Games
 [[example]]
 name = "alien_cake_addict"

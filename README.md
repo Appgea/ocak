@@ -129,6 +129,13 @@ physics dependency. Level geometry is oriented boxes marked `Solid`.
 - Products can use the `ocak_game` feature profile (the `ocak` set plus PNG, audio, gamepads and serde on engine types).
 - Notes and numbers: `docs/swarm/ocak-gamekit.md`.
 
+## Showcase scene
+
+`examples/showcase/ocak_showcase.rs`: golden-hour villa with Solari GI, atmosphere sky, volumetric beams, CC0 PBR.
+`python ocak/showcase_assets.py` once, then
+`cargo run --release --example ocak_showcase --no-default-features --features ocak,png,free_camera`
+(add `-- --bench` or `-- --shoot DIR`). Details: `docs/swarm/ocak-showcase.md`.
+
 ## Who uses it
 
 - Constantinople's Mese slice: `sevres/tools/engine/city/bevy`, run with `--bench` and `--shoot DIR`.
