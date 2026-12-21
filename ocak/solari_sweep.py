@@ -44,6 +44,8 @@ def metrics(reference, candidate):
 
 
 def capture(args, scene, folder, frames, options):
+    if getattr(args, "reuse", False) and (folder / f"{scene}.png").exists():
+        return read(folder / f"{scene}.png")
     folder.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, WGPU_BACKEND="vulkan")
     with (folder / f"{scene}.log").open("w", encoding="utf-8") as log:
@@ -58,7 +60,10 @@ def main():
     parser.add_argument("exe", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--frames", type=int, default=128)
-    parser.add_argument("--reference-frames", type=int, default=512)
+    parser.add_argument("--reference-samples", type=int, default=8192)
+    parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--tolerance", type=float, default=0.005)
+    parser.add_argument("--reuse", action="store_true", help="reuse finished captures from the same configuration")
     args = parser.parse_args()
     args.exe = args.exe.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -70,16 +75,21 @@ def main():
         writer = csv.writer(out)
         writer.writerow(["scene", "preset", "run", "rmse", "ssim", "solari_ms", "gpu_frame_ms"])
         for scene in SCENES:
-            frames = args.reference_frames
-            previous = capture(args, scene, args.out / f"reference-{frames}", frames, ["--reference"])
-            while frames < 16384:
-                frames *= 2
-                ref = capture(args, scene, args.out / f"reference-{frames}", frames, ["--reference"])
-                delta, _ = metrics(previous, ref)
-                print(scene, frames, "successive reference RMSE", delta, flush=True)
-                if delta <= 0.005:
-                    break
+            samples = args.reference_samples
+            previous = None
+            if samples < args.batch or samples % args.batch:
+                parser.error("reference sample count must be a positive multiple of batch size")
+            while samples <= 262144:
+                directory = args.out / f"reference-spp-{samples}"
+                ref = capture(args, scene, directory, samples // args.batch,
+                              ["--reference", "--samples-per-frame", str(args.batch)])
+                if previous is not None:
+                    delta, _ = metrics(previous, ref)
+                    print(scene, samples, "successive reference RMSE", delta, flush=True)
+                    if delta <= args.tolerance:
+                        break
                 previous = ref
+                samples *= 2
             else:
                 raise RuntimeError(f"{scene} reference failed to converge")
             Image.fromarray(np.rint(ref * 255).astype("uint8")).save(args.out / f"{scene}-reference.png")
