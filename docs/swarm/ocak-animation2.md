@@ -40,3 +40,5 @@ These five offline images use the solved joint transforms from that test and the
 ## Unfinished
 
 The Windows compiler exited with code 0xffffffff while building the graphical starter, including the inherited physics starter in isolation. Runtime daylight, shadows, stair contact, U-turn quality and repeatable replay hashes still need verification. The best next step is to run the graphical replay twice and compare the stage metrics, images and hashes.
+
+A separate CPU run drove the multi-clip character at 1.6 m/s over level ground, a 22% slope and six 9 cm steps. Horizontal toe drift rounded to 0.000 cm in each section, across 69, 15 and 27 firm-contact samples respectively. The CPU course uses analytic surface heights. Game-kit collision and rendered contact still need their own replay.
