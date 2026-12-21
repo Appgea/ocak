@@ -3,6 +3,7 @@ use bevy::{
     camera::RenderTarget,
     diagnostic::{DiagnosticPath, DiagnosticsStore},
     mesh::Indices,
+    pbr::software_probes::{ProbeGeometry, SoftwareProbeVolume},
     prelude::*,
     realism::RealismPlugin,
     render::{
@@ -54,7 +55,13 @@ fn main() {
             Transform::from_xyz(-4., 6., 3.).looking_at(Vec3::ZERO, Vec3::Y),
         ));
     } else {
-        app.add_plugins(if args.iter().any(|a| a == "--raster") {
+        let use_probes = args.iter().any(|a| a == "--probes");
+        if use_probes {
+            app.add_systems(Startup, courtyard_probes);
+        }
+        app.add_plugins(if use_probes {
+            RealismPlugin::RasterProbes
+        } else if args.iter().any(|a| a == "--raster") {
             RealismPlugin::Raster
         } else {
             RealismPlugin::Auto
@@ -160,6 +167,13 @@ fn solid(mut mesh: Mesh) -> Mesh {
     mesh
 }
 
+fn courtyard_probes(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    commands.spawn((
+        SoftwareProbeVolume::room(&mut images),
+        Transform::from_xyz(-1., 2., 0.).with_scale(Vec3::new(16., 5., 18.)),
+    ));
+}
+
 fn courtyard(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -171,6 +185,9 @@ fn courtyard(
     let clay = materials.add(Color::srgb(0.58, 0.24, 0.14));
     let mut slab = |position, size, material: &Handle<StandardMaterial>| {
         commands.spawn((
+            ProbeGeometry::Box {
+                half_size: Vec3::splat(0.5),
+            },
             Mesh3d(block.clone()),
             MeshMaterial3d(material.clone()),
             Transform::from_translation(position).with_scale(size),
@@ -188,6 +205,7 @@ fn courtyard(
     }
     for (i, (metal, rough)) in [(0., 0.85), (1., 0.18), (0., 0.24)].into_iter().enumerate() {
         commands.spawn((
+            ProbeGeometry::Ellipsoid { radii: Vec3::ONE },
             Mesh3d(sphere.clone()),
             MeshMaterial3d(materials.add(StandardMaterial {
                 base_color: Color::srgb(0.70, 0.46, 0.28),

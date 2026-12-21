@@ -219,9 +219,8 @@ fn update(
         )),
     );
     let diagnostics = context.diagnostic_recorder();
-    let span = diagnostics
-        .as_deref()
-        .time_span(context.command_encoder(), "software_probes");
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(context.command_encoder(), "software_probes");
     {
         let mut pass = context
             .command_encoder()

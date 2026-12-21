@@ -25,11 +25,15 @@ pub enum RealismPlugin {
     Auto,
     /// Use sky lighting, contact shadows and ambient occlusion on the raster renderer.
     Raster,
+    /// Also update a scene-authored software probe volume from tagged geometry.
+    RasterProbes,
 }
 
 impl Plugin for RealismPlugin {
     fn build(&self, app: &mut App) {
-        if matches!(self, Self::Auto) {
+        if matches!(self, Self::RasterProbes) {
+            app.add_plugins(crate::pbr::software_probes::SoftwareProbePlugin);
+        } else if matches!(self, Self::Auto) {
             app.add_plugins(SolariPlugins);
         }
     }
