@@ -562,6 +562,7 @@ struct Report {
 #[allow(clippy::too_many_arguments)]
 fn bot_system(
     mut bot: ResMut<Bot>,
+    state: Res<State<GameState>>,
     mut actions: ResMut<ActionState>,
     player: Query<&CharacterState, With<PlayerControlled>>,
     cameras: Query<&OrbitCamera>,
@@ -603,6 +604,7 @@ fn bot_system(
             }
             if bot.frames_in_step >= ticks { bot.next(); }
         }
+        Step::Press(Action::MenuConfirm) if *state.get() == GameState::Boot => {}
         Step::Press(action) => {
             actions.set(action, 1.0);
             bot.next();

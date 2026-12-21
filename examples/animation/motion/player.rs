@@ -60,7 +60,9 @@ pub fn install(app: &mut App) {
     );
 }
 
-fn spawn(mut commands: Commands, assets: Res<AssetServer>) {
+fn spawn(mut commands: Commands, assets: Res<AssetServer>, mut gate: ResMut<BootGate>) {
+    let model = assets.load(GltfAssetLabel::Scene(0).from_asset("ocak_motion/locomotion.glb"));
+    gate.watch(model.clone());
     commands
         .spawn(PlayerBundle {
             transform: Transform::from_translation(super::SPAWN),
@@ -69,9 +71,7 @@ fn spawn(mut commands: Commands, assets: Res<AssetServer>) {
         })
         .insert(PivotTurn::default())
         .with_child((
-            WorldAssetRoot(
-                assets.load(GltfAssetLabel::Scene(0).from_asset("ocak_motion/locomotion.glb")),
-            ),
+            WorldAssetRoot(model),
             Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::PI)),
         ));
 }
