@@ -13,20 +13,20 @@ use bevy_ecs::{
     entity::Entity,
     system::{Commands, Query, Res},
 };
-#[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
 use bevy_image::ToExtents;
 use bevy_math::UVec2;
+#[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+use bevy_render::texture::CachedTexture;
 use bevy_render::{
     camera::ExtractedCamera,
     render_resource::{Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages},
     renderer::{RenderDevice, RenderQueue},
 };
-#[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
 use bevy_render::{
+    render_resource::TextureView,
     render_resource::{
         TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
     },
-    texture::CachedTexture,
 };
 use bytemuck::{Pod, Zeroable};
 
@@ -113,6 +113,7 @@ pub fn setup_raytracing_scene_needs_previous_frame_data(
 /// Internal rendering resources used for Solari lighting.
 #[derive(Component)]
 pub struct SolariLightingResources {
+    pub denoise: Option<[TextureView; 2]>,
     pub constants: Buffer,
     pub light_tile_samples: Buffer,
     pub light_tile_resolved_samples: Buffer,
@@ -169,8 +170,13 @@ pub fn prepare_solari_lighting_resources(
             view_size = *resolution_override;
         }
 
+        let denoise = solari_lighting.denoise;
+        #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+        let denoise = denoise && !has_dlss_rr;
         let reusable = solari_lighting_resources.filter(|r| {
-            r.view_size == view_size && r.reservoirs.is_some() == solari_lighting.restir
+            r.denoise.is_some() == denoise
+                && r.view_size == view_size
+                && r.reservoirs.is_some() == solari_lighting.restir
         });
         let uniforms =
             SolariLightingUniforms::new(solari_lighting, frame_count.0, reusable.is_none());
@@ -237,6 +243,22 @@ pub fn prepare_solari_lighting_resources(
         });
 
         commands.entity(entity).insert(SolariLightingResources {
+            denoise: denoise.then(|| {
+                ["solari_history", "solari_temporal"].map(|label| {
+                    render_device
+                        .create_texture(&TextureDescriptor {
+                            label: Some(label),
+                            size: view_size.to_extents(),
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: TextureDimension::D2,
+                            format: TextureFormat::Rgba32Uint,
+                            usage: TextureUsages::STORAGE_BINDING,
+                            view_formats: &[],
+                        })
+                        .create_view(&TextureViewDescriptor::default())
+                })
+            }),
             constants,
             light_tile_samples,
             light_tile_resolved_samples,

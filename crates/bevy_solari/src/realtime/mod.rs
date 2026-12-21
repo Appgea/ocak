@@ -52,6 +52,7 @@ impl Plugin for SolariLightingPlugin {
         load_shader_library!(app, "presample_light_tiles.wesl");
         load_shader_library!(app, "initial_path.wesl");
         embedded_asset!(app, "restir.wesl");
+        embedded_asset!(app, "denoise.wesl");
         embedded_asset!(app, "no_restir.wesl");
         load_shader_library!(app, "world_cache_query.wesl");
         embedded_asset!(app, "world_cache_compact.wesl");
@@ -123,6 +124,8 @@ pub struct SolariLighting {
     ///
     /// Defaults to `false`.
     pub restir: bool,
+    /// Filter noisy HDR lighting with motion-reprojected history and a geometry-guided kernel.
+    pub denoise: bool,
 
     /// Maximum confidence weight (effective temporal history length) a pixel
     /// can accumulate during temporal resampling.
@@ -221,6 +224,7 @@ impl Default for SolariLighting {
     fn default() -> Self {
         Self {
             restir: false,
+            denoise: false,
             confidence_weight_cap: 8.0,
             primary_di_samples: 8,
             secondary_di_samples: 4,

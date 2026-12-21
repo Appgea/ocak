@@ -37,6 +37,8 @@ pub struct SolariLightingPipelines {
     bind_group_layout_world_cache_active_cells_dispatch: BindGroupLayoutDescriptor,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     bind_group_layout_resolve_dlss_rr_textures: BindGroupLayoutDescriptor,
+    denoise_layout: BindGroupLayoutDescriptor,
+    denoise_pipelines: [CachedComputePipelineId; 2],
     decay_world_cache_pipeline: CachedComputePipelineId,
     compact_world_cache_single_block_pipeline: CachedComputePipelineId,
     compact_world_cache_blocks_pipeline: CachedComputePipelineId,
@@ -297,42 +299,57 @@ pub fn solari_lighting(
     ];
 
     if let Some(rec) = diagnostics.filter(|d| !d.supports_timestamps_inside_passes()) {
-        let mut timed = |label: &'static str, bg1: &bevy_render::render_resource::BindGroup, f: &mut dyn FnMut(&mut bevy_render::render_resource::ComputePass<'_>)| {
-            let ts = rec.pass_timestamps(label);
-            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: ts.as_ref().map(|t| t.compute_pass()),
-            });
-            pass.set_bind_group(0, scene_bind_group, &[]);
-            pass.set_bind_group(1, bg1, &dyn_offsets);
-            f(&mut pass);
-        };
+        let mut timed =
+            |label: &'static str,
+             bg1: &bevy_render::render_resource::BindGroup,
+             f: &mut dyn FnMut(&mut bevy_render::render_resource::ComputePass<'_>)| {
+                let ts = rec.pass_timestamps(label);
+                let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: ts.as_ref().map(|t| t.compute_pass()),
+                });
+                pass.set_bind_group(0, scene_bind_group, &[]);
+                pass.set_bind_group(1, bg1, &dyn_offsets);
+                f(&mut pass);
+            };
 
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
         if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
-            timed("solari_lighting/resolve_dlss_rr", &bind_group, &mut |pass| {
-                pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
-                pass.set_pipeline(resolve_dlss_rr_textures_pipeline);
-                pass.dispatch_workgroups(dx, dy, 1);
-            });
+            timed(
+                "solari_lighting/resolve_dlss_rr",
+                &bind_group,
+                &mut |pass| {
+                    pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+                    pass.set_pipeline(resolve_dlss_rr_textures_pipeline);
+                    pass.dispatch_workgroups(dx, dy, 1);
+                },
+            );
         }
 
-        timed("solari_lighting/presample_light_tiles", &bind_group, &mut |pass| {
-            pass.set_pipeline(presample_light_tiles_pipeline);
-            pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
-        });
+        timed(
+            "solari_lighting/presample_light_tiles",
+            &bind_group,
+            &mut |pass| {
+                pass.set_pipeline(presample_light_tiles_pipeline);
+                pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
+            },
+        );
 
-        timed("solari_lighting/world_cache_compact", &bind_group, &mut |pass| {
-            pass.set_bind_group(2, &bind_group_world_cache_active_cells_dispatch, &[]);
-            pass.set_pipeline(decay_world_cache_pipeline);
-            pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
-            pass.set_pipeline(compact_world_cache_single_block_pipeline);
-            pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
-            pass.set_pipeline(compact_world_cache_blocks_pipeline);
-            pass.dispatch_workgroups(1, 1, 1);
-            pass.set_pipeline(compact_world_cache_write_active_cells_pipeline);
-            pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
-        });
+        timed(
+            "solari_lighting/world_cache_compact",
+            &bind_group,
+            &mut |pass| {
+                pass.set_bind_group(2, &bind_group_world_cache_active_cells_dispatch, &[]);
+                pass.set_pipeline(decay_world_cache_pipeline);
+                pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+                pass.set_pipeline(compact_world_cache_single_block_pipeline);
+                pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+                pass.set_pipeline(compact_world_cache_blocks_pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(compact_world_cache_write_active_cells_pipeline);
+                pass.dispatch_workgroups((WORLD_CACHE_SIZE / 1024) as u32, 1, 1);
+            },
+        );
 
         timed("solari_lighting/world_cache_di", &bind_group, &mut |pass| {
             pass.set_pipeline(sample_di_for_world_cache_pipeline);
@@ -350,18 +367,23 @@ pub fn solari_lighting(
             );
         });
 
-        timed("solari_lighting/world_cache_blend", &bind_group, &mut |pass| {
-            pass.set_pipeline(blend_new_world_cache_samples_pipeline);
-            pass.dispatch_workgroups_indirect(
-                &solari_lighting_resources.world_cache_active_cells_dispatch,
-                0,
-            );
-        });
+        timed(
+            "solari_lighting/world_cache_blend",
+            &bind_group,
+            &mut |pass| {
+                pass.set_pipeline(blend_new_world_cache_samples_pipeline);
+                pass.dispatch_workgroups_indirect(
+                    &solari_lighting_resources.world_cache_active_cells_dispatch,
+                    0,
+                );
+            },
+        );
 
         let lighting_bg1 = bind_group_restir.as_ref().unwrap_or(&bind_group);
         timed("solari_lighting/initial", lighting_bg1, &mut |pass| {
             #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-            if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
+            if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures
+            {
                 pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
             }
             pass.set_pipeline(initial_pipeline);
@@ -369,14 +391,20 @@ pub fn solari_lighting(
         });
 
         if let Some(spatial_and_shade_pipeline) = spatial_and_shade_pipeline {
-            timed("solari_lighting/spatial_and_shade", lighting_bg1, &mut |pass| {
-                #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
-                if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
-                    pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
-                }
-                pass.set_pipeline(spatial_and_shade_pipeline);
-                pass.dispatch_workgroups(dx, dy, 1);
-            });
+            timed(
+                "solari_lighting/spatial_and_shade",
+                lighting_bg1,
+                &mut |pass| {
+                    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+                    if let Some(bind_group_resolve_dlss_rr_textures) =
+                        &bind_group_resolve_dlss_rr_textures
+                    {
+                        pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
+                    }
+                    pass.set_pipeline(spatial_and_shade_pipeline);
+                    pass.dispatch_workgroups(dx, dy, 1);
+                },
+            );
         }
     } else {
         let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
@@ -458,6 +486,36 @@ pub fn solari_lighting(
         d.end(&mut pass);
 
         drop(pass);
+    }
+
+    if let Some([history, temporal]) = &s.denoise
+        && let [Some(accumulate), Some(filter)] = pipelines
+            .denoise_pipelines
+            .map(|id| pipeline_cache.get_compute_pipeline(id))
+    {
+        let group = render_device.create_bind_group(
+            "solari_denoise",
+            &pipeline_cache.get_bind_group_layout(&pipelines.denoise_layout),
+            &BindGroupEntries::sequential((history, temporal)),
+        );
+        let label = "solari_lighting/denoise";
+        let boundary = diagnostics
+            .filter(|rec| !rec.supports_timestamps_inside_passes())
+            .and_then(|rec| rec.pass_timestamps(label));
+        let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: boundary.as_ref().map(|t| t.compute_pass()),
+        });
+        let inside = diagnostics.filter(|rec| rec.supports_timestamps_inside_passes());
+        let span = inside.time_span(&mut pass, label);
+        pass.set_bind_group(0, scene_bind_group, &[]);
+        pass.set_bind_group(1, &bind_group, &dyn_offsets);
+        pass.set_bind_group(2, &group, &[]);
+        for pipeline in [accumulate, filter] {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(dx, dy, 1);
+        }
+        span.end(&mut pass);
     }
 
     // Active cell count readback.
@@ -551,6 +609,16 @@ pub fn init_solari_lighting_pipelines(
         ),
     );
 
+    let denoise_layout = BindGroupLayoutDescriptor::new(
+        "solari_denoise",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                texture_storage_2d(TextureFormat::Rgba32Uint, StorageTextureAccess::ReadWrite),
+                texture_storage_2d(TextureFormat::Rgba32Uint, StorageTextureAccess::ReadWrite),
+            ),
+        ),
+    );
     let create_pipeline = |label: &'static str,
                            entry_point: &'static str,
                            shader: Handle<Shader>,
@@ -564,6 +632,7 @@ pub fn init_solari_lighting_pipelines(
         };
         let mut layout = vec![scene_bindings.bind_group_layout.clone(), group_1.clone()];
         match extra_bind_group {
+            ExtraBindGroup::Denoise => layout.push(denoise_layout.clone()),
             ExtraBindGroup::None => {}
             ExtraBindGroup::WorldCacheDispatch => {
                 layout.push(bind_group_layout_world_cache_active_cells_dispatch.clone());
@@ -585,7 +654,7 @@ pub fn init_solari_lighting_pipelines(
             shader_defs.push("RESTIR".into());
         }
         match extra_bind_group {
-            ExtraBindGroup::None => {}
+            ExtraBindGroup::None | ExtraBindGroup::Denoise => {}
             ExtraBindGroup::WorldCacheDispatch => {
                 shader_defs.push("WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER".into());
             }
@@ -614,6 +683,17 @@ pub fn init_solari_lighting_pipelines(
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
         bind_group_layout_resolve_dlss_rr_textures: bind_group_layout_resolve_dlss_rr_textures
             .clone(),
+        denoise_layout: denoise_layout.clone(),
+        denoise_pipelines: ["temporal", "spatial"].map(|entry| {
+            create_pipeline(
+                entry,
+                entry,
+                load_embedded_asset!(asset_server.as_ref(), "denoise.wesl"),
+                false,
+                ExtraBindGroup::Denoise,
+                vec![],
+            )
+        }),
         decay_world_cache_pipeline: create_pipeline(
             "solari_lighting_decay_world_cache_pipeline",
             "decay_world_cache",
@@ -737,6 +817,7 @@ pub fn init_solari_lighting_pipelines(
 }
 
 enum ExtraBindGroup {
+    Denoise,
     None,
     WorldCacheDispatch,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
