@@ -1,0 +1,58 @@
+﻿# Raster sunset shadows
+
+The offscreen benchmark compares directional shadow filters at 1920 × 1080 across a 2 km view.
+
+Decided: use the existing cascade stabilization, blend band, PCSS shader and contact ray march as the starting point. The scene uses generated geometry and a generated alpha mask. It needs no downloaded assets.
+
+## Reproduce
+
+From the repository root in PowerShell:
+
+```powershell
+$env:CARGO_BUILD_JOBS = "8"
+$env:RUSTC_WRAPPER = "sccache"
+cargo build --example ocak_shadows --no-default-features --features ocak,png,experimental_pbr_pcss
+$bench = ".\target\debug\examples\ocak_shadows.exe"
+& $bench --bench --shoot target/shadows/base
+& $bench --bench --no-blend --shoot target/shadows/no-blend
+& $bench --bench --pcss --shoot target/shadows/soft
+& $bench --bench --pcss --contact --shoot target/shadows/daylight
+```
+
+The yard looks over the fence at the house. The shift view translates both eye and target 2.5 cm to the right. The valley looks along the distant rows of buildings. Each view warms up for 40 frames and measures 60. The GPU frame time spans the first and last recorded GPU timestamp. The allocator reading counts live allocations reported by wgpu. Driver overhead and allocations outside that allocator are excluded.
+
+## Virtual pages on the RTX 4080
+
+The standalone raster probe reads the same house, fence, ground, leaf cards and distant buildings as the native benchmark. It also accepts exported Ocak triangles. Five world-centred directional levels each expose a 16,384 × 16,384 depth map. They share 2,304 physical 128 × 128 tiles. Visible camera depth requests all four filter taps. Moving the figure invalidates pages at both its old and new positions. The design follows the page marking and cache model in [Epic’s Virtual Shadow Maps](https://dev.epicgames.com/documentation/unreal-engine/virtual-shadow-maps-in-unreal-engine?application_version=5.9).
+
+Run these commands from the repository root with Python and OpenGL 4.3. All geometry and textures are generated for this example and use the repository license.
+
+```powershell
+python -m pip install moderngl numpy pillow
+python ocak/shadow_pages.py --dense-reference --shoot target/dense-A
+python ocak/shadow_pages.py --shoot target/virtual-B
+python ocak/shadow_pages.py --shoot target/virtual-B2
+python ocak/shadow_pages.py --dense-reference --shoot target/dense-A2
+```
+
+At 1920 × 1080 the dense reference redrew five 2k maps in 0.137 GPU ms. The virtual map redrew zero pages in a stationary yard. Its warm page marking took 1.25–1.35 GPU ms, its raster pass 0.001 ms and its resolve 0.040 ms. The dense resolve took 0.019 ms. These are medians over 12 warm frames in each of the two runs. OpenGL timer queries cover each pass independently. They exclude the CPU page allocator and its synchronous readback.
+
+| Change | Needed pages | Pages redrawn | Raster GPU ms across both runs |
+| --- | ---: | ---: | ---: |
+| Enter the yard | 468 | 468 | 2.00–2.74 |
+| Translate camera 2.5 cm | 470 | 2 | 0.002 |
+| Move the figure 2 m | 469 | 4 | 0.005–0.006 |
+| Switch to the valley | 1,160 | 972 | 5.93–6.02 |
+
+Windows reported 145.57 MiB of dedicated process video memory for the dense reference and 195.79 MiB for virtual pages after the last resolve. The physical virtual atlas is 6,144 × 6,144. A warm frame took 0.75–0.81 ms wall time for dense maps and 2.61–3.13 ms for virtual pages. Every cached image matched a full redraw at the same physical tile addresses, byte for byte.
+
+![Yard under the virtual shadow map](shots/ocak-shadows/vsm-yard.png)
+
+The following pairs use the same camera, geometry, material, four-tap filter and clip coverage. The left image uses full 2k maps. The right uses 16k virtual maps. These pairs isolate the prototype's resolution advantage. The native Ocak benchmark uses view-fitted cascades and different shading.
+
+![Alpha-cut leaf shadows on the house](shots/ocak-shadows/vsm-leaves.png)
+![Fence slats](shots/ocak-shadows/vsm-fence.png)
+![Character feet](shots/ocak-shadows/vsm-feet.png)
+![Distant building shadows](shots/ocak-shadows/vsm-distant.png)
+
+The prototype currently targets this fixture and one fixed sun. It submits the scene once per dirty page and reads page requests back to the CPU each frame. It has no production PBR integration, rotating-sun invalidation, streaming or animated foliage. The next step is GPU-side page allocation and indirect caster draws before considering a game default.
