@@ -125,6 +125,23 @@ fn candidate_filter(hit: RayIntersection, direction: vec3<f32>) -> vec3<f32> {
     return saturate(rgba.rgb) * material.transmission * (1.0 - fresnel);
 }
 
+@if(!MATERIAL_CANDIDATES)
+fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, tlas, RayDesc(flags | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_min, ray_max, origin, direction));
+    rayQueryProceed(&rq);
+    return rayQueryGetCommittedIntersection(&rq);
+}
+
+@if(!MATERIAL_CANDIDATES)
+fn trace_ray_previous_frame(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, previous_frame_tlas, RayDesc(flags | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_min, ray_max, origin, direction));
+    rayQueryProceed(&rq);
+    return rayQueryGetCommittedIntersection(&rq);
+}
+
+@if(MATERIAL_CANDIDATES)
 fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
     var start = ray_min;
     let shadow = (flags & RAY_FLAG_TERMINATE_ON_FIRST_HIT) != 0u;
@@ -157,6 +174,7 @@ fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32
     return miss;
 }
 
+@if(MATERIAL_CANDIDATES)
 fn trace_ray_previous_frame(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
     var rq: ray_query;
     rayQueryInitialize(&rq, previous_frame_tlas, RayDesc(flags | RAY_FLAG_SKIP_AABBS, RAY_NO_CULL, ray_min, ray_max, origin, direction));

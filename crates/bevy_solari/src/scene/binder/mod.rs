@@ -55,6 +55,13 @@ pub struct RaytracingSceneBindings {
 }
 
 impl RaytracingSceneBindings {
+    pub(crate) fn has_material_candidates(&self) -> bool {
+        self.assets
+            .candidate_materials
+            .iter()
+            .any(|id| self.instances.material_instances.contains_key(id))
+    }
+
     /// Records that a lighting pass read `previous_frame_light_id_translations`, so the next
     /// frame's table translates from this frame's light ids rather than older ones.
     pub fn note_light_translations_consumed(&self) {

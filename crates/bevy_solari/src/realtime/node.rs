@@ -2,7 +2,7 @@ use super::prepare::{
     SolariLightingResources, LIGHT_TILE_BLOCKS, WORLD_CACHE_ACTIVE_CELLS_COUNT_OFFSET,
     WORLD_CACHE_SIZE,
 };
-use crate::scene::RaytracingSceneBindings;
+use crate::scene::{RayQueryPipelines, RaytracingSceneBindings};
 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
 use bevy_anti_alias::dlss::ViewDlssRayReconstructionTextures;
 use bevy_asset::{load_embedded_asset, AssetServer, Handle};
@@ -91,6 +91,7 @@ pub fn solari_lighting(
     view_uniforms: Res<ViewUniforms>,
     previous_view_uniforms: Res<PreviousViewUniforms>,
     render_device: Res<RenderDevice>,
+    mut query_pipelines: Local<RayQueryPipelines>,
     mut ctx: RenderContext,
 ) {
     #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
@@ -116,6 +117,7 @@ pub fn solari_lighting(
         return;
     };
 
+    let candidates = scene_bindings.has_material_candidates();
     let restir = solari_lighting_resources.reservoirs.as_ref().zip(
         view_prepass_textures
             .previous_deferred_view()
@@ -169,11 +171,19 @@ pub fn solari_lighting(
         pipeline_cache.get_compute_pipeline(pipelines.compact_world_cache_blocks_pipeline),
         pipeline_cache
             .get_compute_pipeline(pipelines.compact_world_cache_write_active_cells_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.sample_di_for_world_cache_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.sample_gi_for_world_cache_pipeline),
+        query_pipelines.get(
+            &pipeline_cache,
+            pipelines.sample_di_for_world_cache_pipeline,
+            candidates,
+        ),
+        query_pipelines.get(
+            &pipeline_cache,
+            pipelines.sample_gi_for_world_cache_pipeline,
+            candidates,
+        ),
         pipeline_cache.get_compute_pipeline(pipelines.blend_new_world_cache_samples_pipeline),
         pipeline_cache.get_compute_pipeline(pipelines.presample_light_tiles_pipeline),
-        pipeline_cache.get_compute_pipeline(initial_pipeline_id),
+        query_pipelines.get(&pipeline_cache, initial_pipeline_id, candidates),
         &scene_bindings.bind_group,
         view_prepass_textures.deferred_view(),
         view_prepass_textures.depth_only_view(),
@@ -186,7 +196,7 @@ pub fn solari_lighting(
     };
 
     let spatial_and_shade_pipeline = match spatial_pipeline_id {
-        Some(id) => match pipeline_cache.get_compute_pipeline(id) {
+        Some(id) => match query_pipelines.get(&pipeline_cache, id, candidates) {
             None => return,
             pipeline => pipeline,
         },
