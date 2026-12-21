@@ -467,8 +467,11 @@ pub fn drive_characters(
     time: Res<Time>,
     world: Res<CollisionWorld>,
     actions: Res<ActionState>,
+    #[cfg(feature = "ocak_physics")] spatial: bevy::ocak_physics::SpatialQuery,
+    #[cfg(feature = "ocak_physics")] mut bodies: Query<(&bevy::ocak_physics::RigidBody, &mut bevy::ocak_physics::LinearVelocity)>,
     mut cameras: Query<&crate::camera::OrbitCamera>,
     mut query: Query<(
+        Entity,
         &ControllerConfig,
         &mut CharacterState,
         &mut CharacterInput,
@@ -477,12 +480,54 @@ pub fn drive_characters(
     ), With<PlayerControlled>>,
 ) {
     let yaw = cameras.iter_mut().next().map(|c| c.yaw).unwrap_or(0.0);
-    for (cfg, mut state, mut input, mut facing, mut transform) in &mut query {
+    for (_entity, cfg, mut state, mut input, mut facing, mut transform) in &mut query {
         input.wish = camera_relative(actions.move_axis(), yaw);
         input.sprint = actions.pressed(Action::Sprint);
         input.jump_pressed = actions.just_pressed(Action::Jump);
         input.jump_held = actions.pressed(Action::Jump);
+        #[cfg(feature = "ocak_physics")]
+        let previous = state.clone();
         step_character(&mut state, &input, cfg, &world, time.delta_secs());
+        #[cfg(feature = "ocak_physics")]
+        {
+            use bevy::ocak_physics::*;
+            let dt = time.delta_secs().min(0.1);
+            let shape = Collider::capsule(cfg.radius, (cfg.height - 2.0 * cfg.radius).max(0.0));
+            let center = Vec3::Y * (cfg.height * 0.5);
+            let filter = SpatialQueryFilter::from_excluded_entities([_entity]);
+            let ground = |feet: Vec3, distance| spatial.cast_shape(
+                &shape, feet + center + Vec3::Y * SKIN, Quat::IDENTITY, Dir3::NEG_Y,
+                &ShapeCastConfig::from_max_distance(distance), &filter,
+            ).filter(|hit| hit.normal1.y >= cfg.min_ground_normal_y());
+            if previous.grounded && let Some(hit) = ground(previous.feet, 0.04)
+                && let Ok((_, velocity)) = bodies.get(hit.entity)
+            {
+                state.feet += velocity.0 * dt;
+            }
+            let delta = state.feet - previous.feet;
+            if let Ok(direction) = Dir3::new(delta)
+                && let Some(hit) = spatial.cast_shape(
+                    &shape, previous.feet + center, Quat::IDENTITY, direction,
+                    &ShapeCastConfig::from_max_distance(delta.length()), &filter,
+                )
+            {
+                let allowed = (hit.distance - SKIN).max(0.0);
+                state.feet = previous.feet + direction * allowed;
+                if let Ok((body, mut velocity)) = bodies.get_mut(hit.entity)
+                    && *body == RigidBody::Dynamic && dt > 0.0
+                {
+                    let speed = (delta / dt - velocity.0).dot(*direction).max(0.0);
+                    velocity.0 += *direction * speed;
+                }
+            }
+            if state.velocity.y <= 0.0 && let Some(hit) = ground(state.feet, 0.04) {
+                state.feet.y -= hit.distance - 2.0 * SKIN;
+                state.just_landed = !previous.grounded;
+                state.grounded = true;
+                state.ground_normal = hit.normal1;
+                state.velocity.y = 0.0;
+            }
+        }
         facing.yaw = turn_towards(facing.yaw, input.wish, 14.0, time.delta_secs());
         transform.translation = state.feet;
         transform.rotation = Quat::from_rotation_y(facing.yaw);
