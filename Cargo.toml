@@ -1336,6 +1336,17 @@ category = "3D Rendering"
 wasm = true
 
 [[example]]
+name = "ocak_ocean"
+path = "examples/3d/ocak_ocean.rs"
+required-features = ["free_camera"]
+
+[package.metadata.example.ocak_ocean]
+name = "Ocak ocean"
+description = "FFT ocean with three cascades, foam, sun glitter, a floating boat and a shore"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
 name = "atmosphere"
 path = "examples/3d/atmosphere.rs"
 doc-scrape-examples = true
