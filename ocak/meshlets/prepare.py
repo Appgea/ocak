@@ -52,7 +52,7 @@ def main():
             subprocess.run([shutil.which("npx") or "npx", "--yes", "gltfpack@1.3.0",
                             "-i", str(source), "-o", str(OUT / f"{name}.glb"),
                             "-noq", "-si", ratio], check=True)
-        subprocess.run(["cargo", "run", "--release", "--no-default-features",
+        subprocess.run([shutil.which("cargo") or "cargo", "run", "--release", "--no-default-features",
                         "--features", "ocak,meshlet_processor,meshlet", "--example",
                         "bake_meshlet", "--", str(source), str(source.with_suffix(".meshlet_mesh"))],
                        cwd=ROOT, env=dict(os.environ, CARGO_BUILD_JOBS="8", RUSTC_WRAPPER="sccache"),
