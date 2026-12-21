@@ -364,6 +364,16 @@ fn apply_pbr_lighting(
     @if(STANDARD_MATERIAL_CLEARCOAT)
     let clearcoat_R = reflect(-in.V, clearcoat_N);
 
+    // Skin keeps its full front diffuse. The light that passes through thin parts is added on
+    // top, and the skin shader sets how much.
+@if(SKIN_SSS)
+    let diffuse_color = calculate_diffuse_color(
+        output_color.rgb,
+        metallic,
+        specular_transmission,
+        0.0
+    );
+@else   // SKIN_SSS
     let diffuse_color = calculate_diffuse_color(
         output_color.rgb,
         metallic,
@@ -384,6 +394,10 @@ fn apply_pbr_lighting(
 
     // Transmitted Light (Specular and Diffuse)
     var transmitted_light: vec3<f32> = vec3<f32>(0.0);
+
+    // Skin: the specular part of the lit color, kept apart for the subsurface blur.
+    @if(SKIN_SSS)
+    var skin_specular: vec3<f32> = vec3<f32>(0.0);
 
     // Pack all the values into a structure.
     var lighting_input: lighting::LightingInput;
@@ -490,6 +504,8 @@ fn apply_pbr_lighting(
 
         let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
         direct_light += light_contrib * shadow;
+        @if(SKIN_SSS)
+        skin_specular += light_contrib * shadow * lighting::last_specular_fraction;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
@@ -551,6 +567,8 @@ fn apply_pbr_lighting(
 
         let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
         direct_light += light_contrib * shadow;
+        @if(SKIN_SSS)
+        skin_specular += light_contrib * shadow * lighting::last_specular_fraction;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
@@ -617,6 +635,8 @@ fn apply_pbr_lighting(
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
         light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
         direct_light += light_contrib * shadow;
+        @if(SKIN_SSS)
+        skin_specular += light_contrib * shadow * lighting::last_specular_fraction;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
@@ -741,6 +761,8 @@ fn apply_pbr_lighting(
     indirect_light += environment_light.diffuse * diffuse_occlusion;
     if (!use_ssr) {
         indirect_light += environment_light.specular * specular_occlusion;
+        @if(SKIN_SSS)
+        skin_specular += environment_light.specular * specular_occlusion;
     }
 }
 
@@ -843,6 +865,12 @@ fn apply_pbr_lighting(
         );
         transmitted_light *= transmittance;
     }
+}
+
+@if(SKIN_SSS) {
+    // Light that passes through thin skin turns red, and the skin shader picks how much.
+    transmitted_light *= lighting::skin_transmission_tint;
+    lighting::skin_specular_out = view_bindings::view.exposure * skin_specular;
 }
 
     // Total light
