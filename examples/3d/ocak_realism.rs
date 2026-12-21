@@ -142,6 +142,7 @@ fn main() {
 
 fn frame(app: &mut App) {
     app.update();
+    assert!(app.should_exit().is_none(), "renderer requested early exit");
     app.world()
         .resource::<RenderDevice>()
         .wgpu_device()

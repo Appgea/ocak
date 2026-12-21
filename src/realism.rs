@@ -13,7 +13,7 @@ use crate::{
     },
     post_process::bloom::Bloom,
     prelude::*,
-    render::{render_resource::TextureUsages, renderer::RenderDevice},
+    render::{render_resource::TextureUsages, renderer::RenderDevice, settings::WgpuFeatures},
     solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
 };
 
@@ -56,11 +56,12 @@ impl Plugin for RealismPlugin {
 
 fn daylight<const RAY: bool>(
     mut commands: Commands,
+    device: Res<RenderDevice>,
     mut media: ResMut<Assets<ScatteringMedium>>,
     skies: Query<&Atmosphere>,
     suns: Query<&DirectionalLight>,
 ) {
-    if skies.is_empty() {
+    if skies.is_empty() && device.features().contains(WgpuFeatures::FLOAT32_FILTERABLE) {
         commands.spawn(Atmosphere::earth(
             media.add(ScatteringMedium::earth(256, 256)),
         ));
@@ -87,6 +88,7 @@ fn daylight<const RAY: bool>(
 
 fn configure_cameras<const RAY: bool>(
     mut commands: Commands,
+    device: Res<RenderDevice>,
     cameras: Query<(Entity, &CameraMainTextureUsages), Added<Camera3d>>,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))] rr: Option<
         Res<crate::anti_alias::dlss::DlssRayReconstructionSupported>,
@@ -95,13 +97,23 @@ fn configure_cameras<const RAY: bool>(
     for (entity, usages) in &cameras {
         let mut camera = commands.entity(entity);
         camera.insert((
-            AtmosphereSettings::default(),
-            AtmosphereEnvironmentMapLight::default(),
             Exposure { ev100: 13.0 },
             Tonemapping::AcesFitted,
             Bloom::NATURAL,
             Msaa::Off,
         ));
+        if device.features().contains(WgpuFeatures::FLOAT32_FILTERABLE) {
+            camera.insert(AtmosphereSettings::default());
+            if device.limits().max_storage_textures_per_shader_stage >= 6 {
+                camera.insert(AtmosphereEnvironmentMapLight::default());
+            }
+        } else {
+            camera.insert(AmbientLight {
+                color: Color::srgb(0.75, 0.85, 1.0),
+                brightness: 2500.0,
+                ..default()
+            });
+        }
         if RAY {
             camera.insert((
                 SolariLighting {
@@ -117,10 +129,10 @@ fn configure_cameras<const RAY: bool>(
                 continue;
             }
         } else {
-            camera.insert((
-                ScreenSpaceAmbientOcclusion::default(),
-                ContactShadows::default(),
-            ));
+            camera.insert(ContactShadows::default());
+            if device.limits().max_storage_textures_per_shader_stage >= 5 {
+                camera.insert(ScreenSpaceAmbientOcclusion::default());
+            }
         }
         camera.insert(TemporalAntiAliasing::default());
     }

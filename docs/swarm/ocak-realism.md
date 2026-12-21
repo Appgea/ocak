@@ -60,3 +60,17 @@ Solari cost about 13.2 ms more GPU time than stock. Stock used the default sun w
 All ten A/B and raster captures contained visible geometry. Stock repeats were pixel-identical. Solari repeat RGB root-mean-square differences were 0.30% of full scale in the courtyard and 0.59% in the arcade. This measures still-frame repeatability. Motion stability and native 1080p cost remain open.
 
 Best next step: benchmark a moving camera at 1080p in a textured game scene, including the transition from sunlight into an interior. Test exposure and temporal noise there before making this the global default for existing games.
+
+## Limited-device check
+
+With baseline WebGPU limits on the same Vulkan adapter, automatic selection disabled Solari. The preset used shadow maps and ambient fill. The sky lookup tables require filterable 32-bit textures. The preset skips them when that feature is missing. It also checks storage texture limits before enabling sky reflections and SSAO.
+
+Both views rendered and the process exited successfully. Wall time averaged 104.977 ms. This device profile provided no GPU timestamp. [Courtyard](shots/ocak-realism/limited/courtyard.png) · [Arcade](shots/ocak-realism/limited/arcade.png).
+
+To repeat in the PowerShell session above:
+
+```powershell
+$env:WGPU_SETTINGS_PRIO = 'webgpu'
+& $bench --bench --shoot target/daylight/limited
+Remove-Item Env:WGPU_SETTINGS_PRIO
+```
