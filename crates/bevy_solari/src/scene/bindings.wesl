@@ -150,9 +150,11 @@ fn trace_ray(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32
         let hit = rayQueryGetCommittedIntersection(&rq);
         if hit.kind == RAY_QUERY_INTERSECTION_NONE || hit.t != glass_t { return hit; }
         *attenuation *= glass_filter;
-        if hit.t >= ray_max { var miss: RayIntersection; return miss; }
+        if hit.t >= ray_max { break; }
         start = bitcast<f32>(bitcast<u32>(hit.t) + 1u);
     }
+    var miss: RayIntersection;
+    return miss;
 }
 
 fn trace_ray_previous_frame(origin: vec3<f32>, direction: vec3<f32>, ray_min: f32, ray_max: f32, flags: u32, attenuation: ptr<function, vec3<f32>>) -> RayIntersection {
