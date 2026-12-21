@@ -87,4 +87,4 @@ target/release/examples/coastal_meshlets.exe --regular --solari --shoot target/r
 
 A second Vulkan comparison sampled only newly delivered GPU timestamps. Mean frame times in A B B A order were 4.817, 6.214, 4.863 and 5.920 ms. Both meshlet runs again met the 60 fps average budget. [Four raw benchmark logs](measurements/ocak-meshlets)
 
-The next step is to trace the deferred depth and material data that Solari reads at a visible rock pixel.
+An experimental change to run meshlet depth before the early prepass and meshlet materials after the late deferred prepass stalled before the first capture. The branch omits that change. The next step is to trace the deferred depth and material data that Solari reads at a visible rock pixel.
