@@ -64,6 +64,9 @@ struct Args {
     /// only run the view with this name.
     #[argh(option)]
     view: Option<String>,
+    /// force the depth of field mode in every view: `gaussian`, `hex` or `polygon`.
+    #[argh(option)]
+    bokeh: Option<String>,
     /// width in pixels of the offscreen picture.
     #[argh(option, default = "1920")]
     width: u32,
@@ -685,6 +688,12 @@ fn drive_view(
 
     runner.frame += 1;
     (view.script)(runner.frame, &mut cam, &mut tf, &scene);
+    match args.bokeh.as_deref() {
+        Some("gaussian") => cam.lens.bokeh = DepthOfFieldMode::Gaussian,
+        Some("hex") => cam.lens.bokeh = DepthOfFieldMode::Bokeh,
+        Some("polygon") => cam.lens.bokeh = DepthOfFieldMode::Polygon,
+        _ => {}
+    }
 
     if interactive {
         // In a window the last view loops back to the first with the arrow keys, not by itself.
@@ -821,6 +830,4 @@ fn keyboard(
             CineFocus::CenterRay { .. } => CineFocus::Manual,
         };
     }
-    // Keep the bokeh mode honest if someone swaps it from code.
-    let _ = DepthOfFieldMode::Polygon;
 }

@@ -7,6 +7,9 @@ use bevy_math::ops;
 /// The lens setting that is brightest to the sensor in the formulas below, f/1.4.
 pub const WIDE_OPEN_F_STOP: f32 = 1.4;
 
+/// `log2(0.18)`, the middle gray an auto exposure meter aims the average luminance at.
+pub const MIDDLE_GRAY_EV: f32 = -2.473_931;
+
 /// Exposure value at ISO 100: `EV100 = log2(N² / t · 100 / S)`.
 ///
 /// * `f_stop` is the aperture number N.
@@ -134,6 +137,11 @@ mod tests {
         assert!(close(ev100(1.0, 1.0, 100.0), 0.0, 1e-5));
         // f/2.8, 1/60 s, ISO 100 is about EV 8.9.
         assert!(close(ev100(2.8, 1.0 / 60.0, 100.0), 8.88, 0.01));
+    }
+
+    #[test]
+    fn middle_gray_constant_is_log2_of_point_18() {
+        assert!(close(MIDDLE_GRAY_EV, 0.18f32.log2(), 1e-5));
     }
 
     #[test]

@@ -562,9 +562,12 @@ fn apply_cine_camera(
                         (state.curve.clone(), state.compensation)
                     }
                     _ => {
+                        // The meter drives the average luminance to 2^value. Aim for middle
+                        // gray, 0.18, moved by the compensation.
+                        let target = cine.ev_compensation + MIDDLE_GRAY_EV;
                         let spline = LinearSpline::new([
-                            Vec2::new(-16.0, cine.ev_compensation),
-                            Vec2::new(16.0, cine.ev_compensation),
+                            Vec2::new(-16.0, target),
+                            Vec2::new(16.0, target),
                         ]);
                         let curve = curves.add(
                             AutoExposureCompensationCurve::from_curve(spline)

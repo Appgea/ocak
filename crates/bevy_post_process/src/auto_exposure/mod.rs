@@ -103,7 +103,12 @@ fn queue_view_auto_exposure_pipelines(
     mut compute_pipelines: ResMut<SpecializedComputePipelines<AutoExposurePipeline>>,
     pipeline: Res<AutoExposurePipeline>,
     view_targets: Query<(Entity, &AutoExposure)>,
+    stale_views: Query<Entity, (With<ViewAutoExposurePipeline>, Without<AutoExposure>)>,
 ) {
+    // A camera that lost its `AutoExposure` must stop metering, or it keeps its last exposure.
+    for entity in stale_views.iter() {
+        commands.entity(entity).remove::<ViewAutoExposurePipeline>();
+    }
     for (entity, auto_exposure) in view_targets.iter() {
         let histogram_pipeline =
             compute_pipelines.specialize(&pipeline_cache, &pipeline, AutoExposurePass::Histogram);
