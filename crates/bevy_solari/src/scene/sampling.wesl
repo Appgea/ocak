@@ -224,7 +224,7 @@ fn calculate_resolved_light_contribution(resolved_light_sample: ResolvedLightSam
     return LightContribution(radiance, resolved_light_sample.inverse_pdf, inverse_solid_angle_pdf, wi, resolved_light_sample.world_position.w == 1.0);
 }
 
-fn trace_visibility(ray_origin: vec3<f32>, point: vec4<f32>) -> f32 {
+fn trace_visibility(ray_origin: vec3<f32>, point: vec4<f32>) -> vec3<f32> {
     var ray_direction = point.xyz;
     var ray_t_max = RAY_T_MAX;
 
@@ -235,13 +235,14 @@ fn trace_visibility(ray_origin: vec3<f32>, point: vec4<f32>) -> f32 {
         ray_t_max = dist - RAY_T_MIN;
     }
 
-    if ray_t_max < RAY_T_MIN { return 0.0; }
+    if ray_t_max < RAY_T_MIN { return vec3(0.0); }
 
-    let ray_hit = trace_ray(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-    return f32(ray_hit.kind == RAY_QUERY_INTERSECTION_NONE);
+    var tint = vec3(1.0);
+    let ray_hit = trace_ray(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT, &tint);
+    return tint * f32(ray_hit.kind == RAY_QUERY_INTERSECTION_NONE);
 }
 
-fn trace_visibility_previous_frame(ray_origin: vec3<f32>, point: vec4<f32>) -> f32 {
+fn trace_visibility_previous_frame(ray_origin: vec3<f32>, point: vec4<f32>) -> vec3<f32> {
     var ray_direction = point.xyz;
     var ray_t_max = RAY_T_MAX;
 
@@ -252,10 +253,11 @@ fn trace_visibility_previous_frame(ray_origin: vec3<f32>, point: vec4<f32>) -> f
         ray_t_max = dist - RAY_T_MIN;
     }
 
-    if ray_t_max < RAY_T_MIN { return 0.0; }
+    if ray_t_max < RAY_T_MIN { return vec3(0.0); }
 
-    let ray_hit = trace_ray_previous_frame(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-    return f32(ray_hit.kind == RAY_QUERY_INTERSECTION_NONE);
+    var tint = vec3(1.0);
+    let ray_hit = trace_ray_previous_frame(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT, &tint);
+    return tint * f32(ray_hit.kind == RAY_QUERY_INTERSECTION_NONE);
 }
 
 /// https://www.realtimerendering.com/raytracinggems/unofficial_RayTracingGems_v1.9.pdf#0004286901.INDD%3ASec22%3A297

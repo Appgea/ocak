@@ -13,7 +13,7 @@ use bevy_ecs::{
 use bevy_math::{Affine3, Affine3Ext, Vec4};
 use bevy_mesh::Mesh;
 use bevy_pbr::{MeshMaterial3d, PreviousGlobalTransform, StandardMaterial};
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     impl_atomic_pod,
     mesh::allocator::MeshAllocator,
@@ -89,6 +89,7 @@ pub struct InstanceState {
     pub slots: IndexAllocator,
     records: EntityHashMap<Instance>,
     pub live_count: u32,
+    pub requested_candidate_meshes: HashSet<AssetId<Mesh>>,
     pub pending_refresh: EntityHashSet,
     mesh_instances: HashMap<AssetId<Mesh>, EntityHashSet>,
     pub material_instances: HashMap<AssetId<StandardMaterial>, EntityHashSet>,
@@ -107,6 +108,7 @@ impl InstanceState {
             slots: IndexAllocator::new(),
             records: EntityHashMap::default(),
             live_count: 0,
+            requested_candidate_meshes: HashSet::default(),
             pending_refresh: EntityHashSet::default(),
             mesh_instances: HashMap::default(),
             material_instances: HashMap::default(),
@@ -118,11 +120,19 @@ impl InstanceState {
     /// Only the `wgpu-core` TLAS build path needs this, to fill in the instance descriptors that
     /// the raw path sets up on the GPU. Slots with a null acceleration structure reference are not
     /// currently drawable, and are left out.
-    pub fn drawable(&self) -> impl Iterator<Item = (u32, AssetId<Mesh>, [f32; 12])> + '_ {
+    pub fn drawable(
+        &self,
+    ) -> impl Iterator<Item = (u32, AssetId<Mesh>, AssetId<StandardMaterial>, [f32; 12])> + '_ {
         self.records.values().filter_map(|instance| {
             let slot = instance.slot;
-            (self.blas_refs.get(slot) != GpuBlasRef::NONE)
-                .then(|| (slot, instance.mesh, self.transforms.get(slot).rows()))
+            (self.blas_refs.get(slot) != GpuBlasRef::NONE).then(|| {
+                (
+                    slot,
+                    instance.mesh,
+                    instance.material,
+                    self.transforms.get(slot).rows(),
+                )
+            })
         })
     }
 
@@ -290,11 +300,23 @@ impl InstanceState {
         instance: &mut Instance,
     ) -> bool {
         let slot = instance.slot;
+        let candidate = inputs
+            .assets
+            .candidate_materials
+            .contains(&instance.material);
+        if candidate
+            && inputs.blas_manager.get(&instance.mesh, false).is_some()
+            && inputs.blas_manager.get(&instance.mesh, true).is_none()
+        {
+            self.requested_candidate_meshes.insert(instance.mesh);
+        }
         let (Some(vertex_slice), Some(index_slice), Some(material_slot), Some(blas_address)) = (
             inputs.mesh_allocator.mesh_vertex_slice(&instance.mesh),
             inputs.mesh_allocator.mesh_index_slice(&instance.mesh),
             inputs.assets.material_slots.get(&instance.material),
-            inputs.blas_manager.device_address(&instance.mesh),
+            inputs
+                .blas_manager
+                .device_address(&instance.mesh, candidate),
         ) else {
             self.deactivate_instance(lights, entity, instance);
             return false;

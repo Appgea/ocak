@@ -196,7 +196,11 @@ fn merge_reservoirs(
     let canonical_wo = normalize(view.world_position - canonical_world_position);
     let canonical_NdotV = max(dot(canonical_world_normal, canonical_wo), 0.0001);
     let canonical_F_ab = F_AB(canonical_material.perceptual_roughness, canonical_NdotV);
-    let canonical_sample_at_canonical = reservoir_contribution(canonical_reservoir, canonical_resolved, canonical_world_position, canonical_world_normal, canonical_wo, canonical_material, canonical_F_ab);
+    var canonical_sample_at_canonical = reservoir_contribution(canonical_reservoir, canonical_resolved, canonical_world_position, canonical_world_normal, canonical_wo, canonical_material, canonical_F_ab);
+    if canonical_reservoir.light_sample.light_id != NULL_LIGHT_ID {
+        canonical_sample_at_canonical.brdf_radiance *= canonical_reservoir.radiance;
+        canonical_sample_at_canonical.target_function = luminance(canonical_sample_at_canonical.brdf_radiance);
+    }
 
     // Skip resampling empty reservoirs
     if other_reservoir.confidence_weight == 0.0 {
@@ -213,7 +217,11 @@ fn merge_reservoirs(
 
     var other_sample_at_canonical = reservoir_contribution(other_reservoir, other_resolved, canonical_world_position, canonical_world_normal, canonical_wo, canonical_material, canonical_F_ab);
     var canonical_sample_at_other = reservoir_contribution(canonical_reservoir, canonical_resolved, other_world_position, other_world_normal, other_wo, other_material, other_F_ab);
-    let other_sample_at_other = reservoir_contribution(other_reservoir, other_resolved, other_world_position, other_world_normal, other_wo, other_material, other_F_ab);
+    var other_sample_at_other = reservoir_contribution(other_reservoir, other_resolved, other_world_position, other_world_normal, other_wo, other_material, other_F_ab);
+    if other_reservoir.light_sample.light_id != NULL_LIGHT_ID {
+        other_sample_at_other.brdf_radiance *= other_reservoir.radiance;
+        other_sample_at_other.target_function = luminance(other_sample_at_other.brdf_radiance);
+    }
 
     var other_sample_at_canonical_jacobian = 1.0;
     if other_reservoir.light_sample.light_id == NULL_LIGHT_ID {
@@ -241,16 +249,18 @@ fn merge_reservoirs(
         canonical_sample_at_other_jacobian = 0.0;
     }
 
+    var reconnected_visibility = vec3(1.0);
     if other_reservoir.unbiased_contribution_weight > 0.0 && other_sample_at_canonical.target_function > 0.0 && other_sample_at_canonical_jacobian > 0.0 {
-        let visibility = trace_visibility(canonical_world_position + canonical_world_normal * RAY_T_MIN, other_sample_at_canonical.sample_world_position);
-        other_sample_at_canonical.target_function *= visibility;
+        reconnected_visibility = trace_visibility(canonical_world_position + canonical_world_normal * RAY_T_MIN, other_sample_at_canonical.sample_world_position);
+        other_sample_at_canonical.brdf_radiance *= reconnected_visibility;
+        other_sample_at_canonical.target_function = luminance(other_sample_at_canonical.brdf_radiance);
     }
     if canonical_reservoir.unbiased_contribution_weight > 0.0 && canonical_sample_at_other.target_function > 0.0 && canonical_sample_at_other_jacobian > 0.0 {
         @if(SPATIAL_MERGE)
         let visibility = trace_visibility(other_world_position + other_world_normal * RAY_T_MIN, canonical_sample_at_other.sample_world_position);
         @else
         let visibility = trace_visibility_previous_frame(other_world_position + other_world_normal * RAY_T_MIN, canonical_sample_at_other.sample_world_position);
-        canonical_sample_at_other.target_function *= visibility;
+        canonical_sample_at_other.target_function = luminance(canonical_sample_at_other.brdf_radiance * visibility);
     }
 
     // Defensive balance heuristic MIS (for spatial reuse only)
@@ -283,7 +293,7 @@ fn merge_reservoirs(
     if rand_f(rng) * weight_sum < other_sample_resampling_weight {
         combined_reservoir.sample_point_world_position = other_reservoir.sample_point_world_position;
         combined_reservoir.sample_point_world_normal = other_reservoir.sample_point_world_normal;
-        combined_reservoir.radiance = other_reservoir.radiance;
+        combined_reservoir.radiance = select(other_reservoir.radiance, reconnected_visibility, other_reservoir.light_sample.light_id != NULL_LIGHT_ID);
         combined_reservoir.light_sample = other_reservoir.light_sample;
 
         let inverse_target_function = select(0.0, 1.0 / other_sample_at_canonical.target_function, other_sample_at_canonical.target_function > 0.0);

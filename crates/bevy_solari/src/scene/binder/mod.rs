@@ -46,7 +46,7 @@ pub struct RaytracingSceneBindings {
     pub bind_group: Option<BindGroup>,
     pub bind_group_layout: BindGroupLayoutDescriptor,
     assets: AssetState,
-    instances: InstanceState,
+    pub(super) instances: InstanceState,
     lights: LightState,
     tlas: TlasState,
     bind_groups: BindGroupCacheState,
