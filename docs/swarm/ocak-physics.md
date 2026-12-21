@@ -9,12 +9,12 @@ Decided: use Avian 0.8.0. Its published manifest targets Bevy 0.20. Both engines
 From this checkout in PowerShell:
 
 ```powershell
-$env:CARGO_BUILD_JOBS = '8'
+$env:CARGO_BUILD_JOBS = '6'
 $env:RUSTC_WRAPPER = 'sccache'
 cargo run --release --no-default-features --features ocak,ocak_physics,png --example ocak_physics_playground
 cargo run --release --no-default-features --features ocak,ocak_physics,png --example ocak_physics_playground -- --bench --shoot docs/swarm/shots/ocak-physics
 cargo test --lib --no-default-features --features ocak_physics ocak_physics::tests
-cargo check -p ocak_game --features ocak_physics
+cargo test -p ocak_game --lib --features ocak_physics controller::physics_contact::tests
 ```
 
 The scripted run warms up for 30 fixed steps, measures 120 frames, then holds simulation time still while capturing both views at step 150. The GPU median comes from the hardware frame timer when available. The frame average includes physics and the wait for GPU completion.
