@@ -1,0 +1,94 @@
+{
+  "product": "D:\\projects\\swarm\\ocak-winbench\\ocak\\bench",
+  "order": [
+    "A",
+    "B",
+    "B",
+    "A"
+  ],
+  "A": {
+    "engine": "stock",
+    "exe": "D:\\projects\\swarm\\ocak-winbench\\target\\ab-cache\\bench-36754b5d0d\\target-08c4242b5f58\\release\\ocak-bench.exe",
+    "build_s": 18.5,
+    "bytes": 80441856,
+    "adapter": "NVIDIA GeForce RTX 4080 (Dx12)",
+    "frame_ms": [
+      62.2989,
+      69.018
+    ],
+    "frame_ms_median": 65.66,
+    "gpu_ms": [
+      1.43155,
+      1.43155
+    ],
+    "gpu_ms_median": 1.43155,
+    "gpu_passes_median": {
+      "auxiliary_views": 0.0,
+      "bin_unpacking": 0.1239,
+      "clustering": 0.24116,
+      "early_mesh_preprocessing": 0.08806,
+      "main_opaque_pass_3d": 0.08499,
+      "per_view_shadow_pass": 0.07066,
+      "uniform_allocation": 0.21504,
+      "upscaling": 0.01536
+    }
+  },
+  "B": {
+    "engine": "stock",
+    "exe": "D:\\projects\\swarm\\ocak-winbench\\target\\ab-cache\\bench-36754b5d0d\\target-08c4242b5f58\\release\\ocak-bench.exe",
+    "build_s": 19.2,
+    "bytes": 80441856,
+    "adapter": "NVIDIA GeForce RTX 4080 (Dx12)",
+    "frame_ms": [
+      48.9323,
+      58.4472
+    ],
+    "frame_ms_median": 53.69,
+    "gpu_ms": [
+      0.74547,
+      1.43258
+    ],
+    "gpu_ms_median": 1.08902,
+    "gpu_passes_median": {
+      "auxiliary_views": 0.0,
+      "bin_unpacking": 0.09472,
+      "clustering": 0.18227,
+      "early_mesh_preprocessing": 0.06758,
+      "main_opaque_pass_3d": 0.06169,
+      "per_view_shadow_pass": 0.05632,
+      "uniform_allocation": 0.16026,
+      "upscaling": 0.01228
+    }
+  },
+  "frame_change": -0.1823,
+  "images": {
+    "blocks.png": {
+      "rmse": 0.0,
+      "changed_px": 0.0,
+      "changed_pixels": 0,
+      "pixels": 92160,
+      "same": true
+    }
+  },
+  "image_pairs": [
+    {
+      "blocks.png": {
+        "rmse": 0.0,
+        "changed_px": 0.0,
+        "changed_pixels": 0,
+        "pixels": 92160,
+        "same": true
+      }
+    },
+    {
+      "blocks.png": {
+        "rmse": 0.0,
+        "changed_px": 0.0,
+        "changed_pixels": 0,
+        "pixels": 92160,
+        "same": true
+      }
+    }
+  ],
+  "gpu_change": -0.2393
+}

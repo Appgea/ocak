@@ -34,3 +34,4 @@ Sample fields from [the complete Vulkan control JSON](ocak-winbench-vulkan.json)
 To keep your own image, run `cargo run --release --manifest-path ocak/bench/Cargo.toml -- --bench --shoot target/bench-shots` with `$env:WGPU_BACKEND = 'vulkan'`. The geometry is generated in code.
 
 DX12 on this adapter lacks the buffer binding array feature Solari requires. Metal hardware was unavailable. The next check is to run the same control on Apple hardware.
+The [DX12 raster control](ocak-winbench-dx12.json) produced pixel-identical images in both pairs. GPU medians were 1.43155 and 1.08902 ms. Shared GPU load can affect hardware times too.
