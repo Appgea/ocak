@@ -19,6 +19,7 @@
 //! - none: interactive. Keys 1-6 jump to the six views, free camera with WASD + mouse.
 //! - `--bench`: renders the six views offscreen and prints `frame time average: X ms`, then exits.
 //! - `--shoot DIR`: writes one PNG per view into `DIR`, then exits.
+//! - Both together: the bench window runs first, then the six shots.
 //! - `--views a,b,c`: only these view names. `--size WxH`: render size, default 1920x1080.
 //! - `--warmup N`: warm-up frames per view (Solari needs time to converge).
 
@@ -1376,6 +1377,8 @@ struct DriveState {
     per_view: Vec<(String, f64)>,
     view_acc: Vec<f64>,
     started: bool,
+    /// Set once the bench window is over and `--shoot` runs the views again.
+    bench_done: bool,
 }
 
 fn drive_views(
@@ -1416,10 +1419,14 @@ fn drive_views(
         st.frame = 0;
         return;
     }
-    let warm = if st.idx == 0 { args.first_warmup } else { args.warmup };
+    let warm = if st.idx == 0 && !st.bench_done {
+        args.first_warmup
+    } else {
+        args.warmup
+    };
     st.frame += 1;
 
-    if args.bench {
+    if args.bench && !st.bench_done {
         if st.frame > warm {
             st.view_acc.push(time.delta_secs_f64() * 1000.0);
         }
@@ -1448,8 +1455,14 @@ fn drive_views(
                         println!("gpu {p}: {v:.2} ms");
                     }
                 }
-                commands.write_message(AppExit::Success);
-                return;
+                if args.shoot.is_some() {
+                    // Bench and shoot together: shoot after the bench window.
+                    st.bench_done = true;
+                    st.idx = 0;
+                } else {
+                    commands.write_message(AppExit::Success);
+                    return;
+                }
             }
             apply_view(&VIEWS[args.views[st.idx]], &mut cam);
         }
