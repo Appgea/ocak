@@ -5846,3 +5846,9 @@ name = "bake_meshlet"
 path = "ocak/meshlets/bake.rs"
 required-features = ["meshlet", "meshlet_processor"]
 doc-scrape-examples = false
+
+[[example]]
+name = "coastal_meshlets"
+path = "ocak/meshlets/coast.rs"
+required-features = ["ocak", "meshlet", "png"]
+doc-scrape-examples = false

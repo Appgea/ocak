@@ -98,6 +98,7 @@ pub fn meshlet_visibility_buffer_raster(
     );
 
     ctx.command_encoder().push_debug_group("meshlet_first_pass");
+    let cull = diagnostics.time_span(ctx.command_encoder(), "cull_first");
     first_cull(
         &mut ctx,
         meshlet_view_bind_groups,
@@ -109,6 +110,8 @@ pub fn meshlet_visibility_buffer_raster(
         first_meshlet_cull_pipeline,
         remap_1d_to_2d_dispatch_pipeline,
     );
+    cull.end(ctx.command_encoder());
+    let raster = diagnostics.time_span(ctx.command_encoder(), "raster_first");
     raster_pass(
         true,
         &mut ctx,
@@ -123,6 +126,7 @@ pub fn meshlet_visibility_buffer_raster(
         Some(camera),
         meshlet_view_resources.rightmost_slot,
     );
+    raster.end(ctx.command_encoder());
     ctx.command_encoder().pop_debug_group();
 
     meshlet_view_resources
@@ -138,6 +142,7 @@ pub fn meshlet_visibility_buffer_raster(
 
     ctx.command_encoder()
         .push_debug_group("meshlet_second_pass");
+    let cull = diagnostics.time_span(ctx.command_encoder(), "cull_second");
     second_cull(
         &mut ctx,
         meshlet_view_bind_groups,
@@ -149,6 +154,8 @@ pub fn meshlet_visibility_buffer_raster(
         second_meshlet_cull_pipeline,
         remap_1d_to_2d_dispatch_pipeline,
     );
+    cull.end(ctx.command_encoder());
+    let raster = diagnostics.time_span(ctx.command_encoder(), "raster_second");
     raster_pass(
         false,
         &mut ctx,
@@ -163,8 +170,10 @@ pub fn meshlet_visibility_buffer_raster(
         Some(camera),
         meshlet_view_resources.rightmost_slot,
     );
+    raster.end(ctx.command_encoder());
     ctx.command_encoder().pop_debug_group();
 
+    let resolve = diagnostics.time_span(ctx.command_encoder(), "resolve");
     resolve_depth(
         &mut ctx,
         view_depth.get_attachment(StoreOp::Store),
@@ -179,6 +188,7 @@ pub fn meshlet_visibility_buffer_raster(
         resolve_material_depth_pipeline,
         camera,
     );
+    resolve.end(ctx.command_encoder());
     meshlet_view_resources
         .depth_pyramid
         .downsample_depth_with_ctx(

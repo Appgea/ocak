@@ -60,6 +60,9 @@ fn main() -> Result<()> {
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
     .with_inserted_indices(Indices::U32(indices));
+    bevy::tasks::AsyncComputeTaskPool::get_or_init(|| {
+        bevy::tasks::TaskPoolBuilder::new().num_threads(8).build()
+    });
     let baked = MeshletMesh::from_mesh(&mesh, MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR)?;
     let mut bytes = Vec::new();
     block_on(MeshletMeshSaver.save(
