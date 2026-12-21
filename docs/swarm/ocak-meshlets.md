@@ -1,4 +1,4 @@
-﻿# Coastal meshlets
+# Coastal meshlets
 
 The RTX 4080 rendered a 103,291,680-source-triangle rock field at 1080p in 6.29 and 8.06 ms per frame on Vulkan. Both measured averages met the 16.67 ms budget for 60 fps.
 
@@ -48,7 +48,7 @@ Meshlet B pass medians, in GPU milliseconds:
 | Field | 0.112 | 0.057 | 0.211 | 0.026 | 0.030 |
 | Detail | 0.120 | 0.058 | 0.265 | 0.026 | 0.037 |
 
-wgpu reported 183.4 MiB allocated for meshlets and 142.3 MiB for conventional LODs. Each reserved 512 MiB. These figures cover the GPU allocator. Run-to-run variation prevents a clear overall speed ranking.
+wgpu reported 183.4 MiB allocated for meshlets and 142.3 MiB for conventional LODs. Each reserved 512 MiB. In separate Vulkan runs, Windows GPU Process Memory counters sampled about every 100 ms showed peak dedicated memory of 505.9 MiB for each renderer on the active adapter. Run-to-run variation prevents a clear overall speed ranking.
 
 ## What changes in the picture
 
@@ -67,6 +67,6 @@ The stock meshlet example rendered both rows of bunnies, cluster colors and dire
 
 ![Stock example on Vulkan](shots/ocak-meshlets/stock-vulkan.png)
 
-DX12 selected the same RTX 4080 using the Windows SDK DXC compiler. Initialization failed at binding 7 of the meshlet raster layout. wgpu reported "Atomic access to storage textures with format R64Uint is not supported." A supported DX12 visibility-buffer path is still needed.
+DX12 selected the same RTX 4080 using the Windows SDK DXC compiler. Initialization failed at binding 7 of the meshlet raster layout. wgpu reported "Atomic access to storage textures with format R64Uint is not supported." A supported DX12 visibility-buffer path is still needed. The conventional LOD scene did render on DX12 at 1080p. A single run gave 0.319 ms field and 0.725 ms close-view GPU medians, with a 5.583 ms mean wall time.
 
 The first Solari test found a material bind-group slot mismatch in the meshlet prepass. Measurements above use direct and ambient lighting. The next verification is the same scene with Solari and a shared far-LOD secondary-ray proxy.
