@@ -87,7 +87,7 @@ Frame time, `--bench` at 1280x720, all ten views, wall clock, A B B A order with
 
 The new polygon gather costs about the same as Gaussian here and about half of the existing hex bokeh. These are wall-clock numbers, not GPU timestamps. I did not get a quiet machine for a GPU per-pass number.
 
-Unit tests: `cargo test --release -p bevy_post_process --lib --features cine_raycast` (see the end of this file for the result).
+Unit tests: `cargo test --release -p bevy_post_process --lib --features cine_raycast`. Result: 13 passed, 0 failed. They cover EV100 (sunny 16, one-stop steps, shutter inverse), FOV and focal length round trip, shutter fraction, circle of confusion, hyperfocal and DOF limits, lens fade with aperture, grain with ISO, focus smoothing and the middle gray constant.
 
 ## What was missing before, compared with UE5 Cine Camera and HDRP
 
