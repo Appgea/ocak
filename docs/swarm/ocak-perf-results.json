@@ -1,0 +1,158 @@
+{
+  "many_cubes": [
+    {
+      "side": "A",
+      "sd": 0.06413597613573074,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 44.3892,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0113,
+        "pass render/clustering": 0.0553,
+        "pass render/auxiliary_views": 0.0031,
+        "pass render/per_view_shadow_pass": 0.0625,
+        "pass render/main_opaque_pass_3d": 0.0389,
+        "frame": 0.3338,
+        "pass render/upscaling": 0.0041,
+        "pass render/uniform_allocation": 0.0164,
+        "pass render/early_mesh_preprocessing": 0.0287
+      },
+      "png_sha256": "7f3ac71f7bae8837dccf9eaae7542de8f1196460bdfc2e1fad9e123eab04d58e"
+    },
+    {
+      "side": "B",
+      "sd": 0.06413597613573074,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 39.0331,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0113,
+        "pass render/uniform_allocation": 0.0174,
+        "pass render/auxiliary_views": 0.0031,
+        "pass render/per_view_shadow_pass": 0.0625,
+        "pass render/main_opaque_pass_3d": 0.0389,
+        "frame": 0.3369,
+        "pass render/upscaling": 0.0031,
+        "pass render/clustering": 0.0563,
+        "pass render/early_mesh_preprocessing": 0.0287
+      },
+      "png_sha256": "7f3ac71f7bae8837dccf9eaae7542de8f1196460bdfc2e1fad9e123eab04d58e"
+    },
+    {
+      "side": "B",
+      "sd": 0.06413597613573074,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 39.9336,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0113,
+        "pass render/clustering": 0.0532,
+        "pass render/auxiliary_views": 0.0031,
+        "pass render/per_view_shadow_pass": 0.0594,
+        "pass render/main_opaque_pass_3d": 0.0358,
+        "frame": 0.3267,
+        "pass render/upscaling": 0.0041,
+        "pass render/uniform_allocation": 0.0164,
+        "pass render/early_mesh_preprocessing": 0.0276
+      },
+      "png_sha256": "7f3ac71f7bae8837dccf9eaae7542de8f1196460bdfc2e1fad9e123eab04d58e"
+    },
+    {
+      "side": "A",
+      "sd": 0.06413597613573074,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 29.6569,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0102,
+        "pass render/uniform_allocation": 0.0154,
+        "pass render/auxiliary_views": 0.0031,
+        "pass render/per_view_shadow_pass": 0.0573,
+        "pass render/main_opaque_pass_3d": 0.0379,
+        "frame": 0.3072,
+        "pass render/upscaling": 0.0041,
+        "pass render/clustering": 0.0532,
+        "pass render/early_mesh_preprocessing": 0.0256
+      },
+      "png_sha256": "7f3ac71f7bae8837dccf9eaae7542de8f1196460bdfc2e1fad9e123eab04d58e"
+    }
+  ],
+  "many_lights": [
+    {
+      "side": "A",
+      "sd": 0.1041962206363678,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 52.3091,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0113,
+        "pass render/clustering": 0.086,
+        "pass render/auxiliary_views": 0.0031,
+        "pass render/per_view_shadow_pass": 0.002,
+        "pass render/main_opaque_pass_3d": 0.5386,
+        "frame": 0.7608,
+        "pass render/upscaling": 0.0041,
+        "pass render/uniform_allocation": 0.0123,
+        "pass render/early_mesh_preprocessing": 0.0123
+      },
+      "png_sha256": "100c1d47c4e2e12271ce105e00dc34df29cc11b837bf17875ff14ebd29c405b0"
+    },
+    {
+      "side": "B",
+      "sd": 0.1041962206363678,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 22.4894,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0092,
+        "pass render/clustering": 0.0666,
+        "pass render/auxiliary_views": 0.0031,
+        "pass render/per_view_shadow_pass": 0.002,
+        "pass render/main_opaque_pass_3d": 0.1905,
+        "frame": 0.3584,
+        "pass render/upscaling": 0.0041,
+        "pass render/uniform_allocation": 0.0102,
+        "pass render/early_mesh_preprocessing": 0.0102
+      },
+      "png_sha256": "100c1d47c4e2e12271ce105e00dc34df29cc11b837bf17875ff14ebd29c405b0"
+    },
+    {
+      "side": "B",
+      "sd": 0.1041962206363678,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 30.0606,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0092,
+        "pass render/clustering": 0.0666,
+        "pass render/auxiliary_views": 0.002,
+        "pass render/per_view_shadow_pass": 0.002,
+        "pass render/main_opaque_pass_3d": 0.1905,
+        "frame": 0.3574,
+        "pass render/upscaling": 0.0041,
+        "pass render/uniform_allocation": 0.0102,
+        "pass render/early_mesh_preprocessing": 0.0102
+      },
+      "png_sha256": "100c1d47c4e2e12271ce105e00dc34df29cc11b837bf17875ff14ebd29c405b0"
+    },
+    {
+      "side": "A",
+      "sd": 0.1041962206363678,
+      "rmse": 0.0,
+      "changed": 0.0,
+      "frame_ms": 42.4081,
+      "gpu": {
+        "pass render/bin_unpacking": 0.0113,
+        "pass render/clustering": 0.084,
+        "pass render/auxiliary_views": 0.0031,
+        "pass render/per_view_shadow_pass": 0.002,
+        "pass render/main_opaque_pass_3d": 0.511,
+        "frame": 0.725,
+        "pass render/upscaling": 0.0041,
+        "pass render/uniform_allocation": 0.0113,
+        "pass render/early_mesh_preprocessing": 0.0123
+      },
+      "png_sha256": "100c1d47c4e2e12271ce105e00dc34df29cc11b837bf17875ff14ebd29c405b0"
+    }
+  ]
+}
