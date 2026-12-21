@@ -29,21 +29,50 @@ The baseline disables ReSTIR, caps confidence at 8, traces up to 3 bounces and r
 
 ## Window
 
-Reference capture: reference-2048. Successive-reference RGB RMSE: 0.03487.
+Reference capture: reference-spp-32768. Successive-reference RGB RMSE: 0.01805.
 
-Measured Pareto front (RMSE and GPU frame time): restir, cap4, bounce2, taa, restir-taa. The right-hand image shows bounce2, the lowest RMSE within the measured baseline frame time.
+Measured Pareto front (RMSE and GPU frame time): restir, cap4, bounce2, restir-taa. The right-hand image shows cap4, the lowest RMSE within the measured baseline frame time.
 
 ![Reference, baseline and selected result for window](shots/ocak-solari/window.png)
 
 | Preset | Runs | RMSE | SSIM | Shade ms | Presample ms | Cache ms | Lighting ms | Frame ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| default | 1 | 0.2253 | 0.1030 | 0.3113 | 0.1423 | 0.5857 | 1.0394 | 2.3091 |
-| restir | 1 | 0.1367 | 0.1889 | 0.7680 | 0.1423 | 0.5919 | 1.5022 | 2.8058 |
-| cap4 | 1 | 0.1427 | 0.1701 | 0.7823 | 0.1485 | 0.5908 | 1.5217 | 2.7976 |
-| bounce2 | 1 | 0.2206 | 0.1057 | 0.2642 | 0.1495 | 0.5837 | 0.9974 | 2.2559 |
-| cache16 | 1 | 0.2250 | 0.1028 | 0.3113 | 0.1423 | 0.5857 | 1.0394 | 2.3101 |
-| taa | 1 | 0.1597 | 0.3803 | 0.3113 | 0.1423 | 0.5919 | 1.0455 | 2.3839 |
-| restir-taa | 1 | 0.0865 | 0.4879 | 0.7875 | 0.1495 | 0.5868 | 1.5237 | 2.8641 |
+| default | 2 | 0.2258 | 0.1093 | 0.3098 | 0.1423 | 0.5878 | 1.0399 | 2.3096 |
+| restir | 2 | 0.1355 | 0.2164 | 0.7670 | 0.1418 | 0.5883 | 1.4971 | 2.7889 |
+| cap4 | 2 | 0.1416 | 0.1892 | 0.6072 | 0.1147 | 0.4716 | 1.1935 | 2.2595 |
+| bounce2 | 2 | 0.2213 | 0.1126 | 0.2263 | 0.1275 | 0.5100 | 0.8637 | 2.0188 |
+| cache16 | 2 | 0.2259 | 0.1092 | 0.3113 | 0.1444 | 0.5960 | 1.0516 | 2.3951 |
+| taa | 2 | 0.1593 | 0.5228 | 0.3144 | 0.1469 | 0.7363 | 1.1976 | 2.5180 |
+| restir-taa | 2 | 0.0829 | 0.7079 | 0.7854 | 0.1490 | 0.5862 | 1.5206 | 2.8636 |
+| cache16-taa | 2 | 0.1581 | 0.5228 | 0.3103 | 0.1418 | 0.5903 | 1.0424 | 2.3818 |
+
+## Panels
+
+Reference capture: reference-spp-8192. Successive-reference RGB RMSE: 0.01939.
+
+Measured Pareto front (RMSE and GPU frame time): restir, cap4, bounce2. The right-hand image shows bounce2, the lowest RMSE within the measured baseline frame time.
+
+![Reference, baseline and selected result for panels](shots/ocak-solari/panels.png)
+
+| Preset | Runs | RMSE | SSIM | Shade ms | Presample ms | Cache ms | Lighting ms | Frame ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| default | 1 | 0.1372 | 0.1292 | 0.0901 | 0.0317 | 0.1444 | 0.2662 | 0.7588 |
+| restir | 1 | 0.0772 | 0.3309 | 0.2744 | 0.0307 | 0.1434 | 0.4485 | 1.0322 |
+| cap4 | 1 | 0.0759 | 0.3201 | 0.5970 | 0.0645 | 0.3512 | 1.0127 | 1.8657 |
+| bounce2 | 1 | 0.1345 | 0.1365 | 0.0399 | 0.0164 | 0.0758 | 0.1321 | 0.4372 |
+| cache16 | 1 | 0.1370 | 0.1304 | 0.0922 | 0.0317 | 0.1423 | 0.2662 | 0.9155 |
+
+## Metal
+
+Reference capture: reference-1024. Successive-reference RGB RMSE: 0.02758.
+
+Measured Pareto front (RMSE and GPU frame time): default. The right-hand image shows default, the lowest RMSE within the measured baseline frame time.
+
+![Reference, baseline and selected result for metal](shots/ocak-solari/metal.png)
+
+| Preset | Runs | RMSE | SSIM | Shade ms | Presample ms | Cache ms | Lighting ms | Frame ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| default | 1 | 0.1315 | 0.1459 | 0.4065 | 0.1413 | 0.6513 | 1.1991 | 2.3931 |
 
 ## Limits and next step
 
