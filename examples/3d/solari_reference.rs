@@ -40,7 +40,7 @@ struct Args {
     /// capture exposed linear RGB to a Radiance HDR file
     #[argh(switch)]
     hdr: bool,
-    /// spatial denoiser radius in pixels (0, 1 or 2)
+    /// harness-side spatial filter radius in pixels (0, 1 or 2)
     #[argh(option, default = "0")]
     filter_radius: u32,
     /// use reference renderer
@@ -52,6 +52,15 @@ struct Args {
     /// enable reservoir reuse
     #[argh(switch)]
     restir: bool,
+    /// filter Solari lighting with the engine denoiser
+    #[argh(switch)]
+    denoise: bool,
+    /// render at 1920 by 1080
+    #[argh(switch)]
+    full_hd: bool,
+    /// also capture the preceding frame in the shoot directory
+    #[argh(switch)]
+    pair: bool,
     /// apply temporal anti-aliasing to the real-time result
     #[argh(switch)]
     taa: bool,
@@ -137,8 +146,8 @@ fn setup(
 ) {
     let scene = args.scene.as_deref().unwrap();
     let target = images.add(Image::new_target_texture(
-        320,
-        192,
+        if args.full_hd { 1920 } else { 320 },
+        if args.full_hd { 1080 } else { 192 },
         if args.hdr {
             TextureFormat::Rgba16Float
         } else {
@@ -165,6 +174,7 @@ fn setup(
     } else {
         let mut light = SolariLighting {
             restir: args.restir,
+            denoise: args.denoise,
             ..default()
         };
         if let Some(v) = args.cap {
@@ -278,10 +288,11 @@ fn capture(
     if *frame == 64 {
         *start = Some(Instant::now());
     }
-    if *frame != 64 + args.frames {
+    let preceding = args.pair && *frame + 1 == 64 + args.frames;
+    if !preceding && *frame != 64 + args.frames {
         return;
     }
-    if args.bench {
+    if args.bench && !preceding {
         println!(
             "frame time average: {:.4} ms",
             start.unwrap().elapsed().as_secs_f64() * 1000. / f64::from(args.frames)
@@ -299,10 +310,13 @@ fn capture(
     }
     let hdr = args.hdr;
     let extension = if hdr { "hdr" } else { "png" };
-    let path = args
-        .shoot
-        .as_ref()
-        .map(|dir| dir.join(format!("{}.{extension}", args.scene.as_deref().unwrap())));
+    let path = args.shoot.as_ref().map(|dir| {
+        dir.join(format!(
+            "{}{}.{extension}",
+            args.scene.as_deref().unwrap(),
+            if preceding { "-previous" } else { "" }
+        ))
+    });
     commands.spawn(Screenshot::image(target.0.clone())).observe(
         move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
             let image = event.image.clone().try_into_dynamic().unwrap();
@@ -320,7 +334,9 @@ fn capture(
                 if let Some(path) = path.as_ref() {
                     rgb.save(path).unwrap();
                 }
-                exit.write(AppExit::Success);
+                if !preceding {
+                    exit.write(AppExit::Success);
+                }
                 return;
             }
             let rgb = image.into_rgb8();
@@ -332,7 +348,9 @@ fn capture(
             if let Some(path) = &path {
                 rgb.save(path).unwrap();
             }
-            exit.write(AppExit::Success);
+            if !preceding {
+                exit.write(AppExit::Success);
+            }
         },
     );
 }

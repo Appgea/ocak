@@ -28,6 +28,10 @@ PRESETS = {
     "bounce2-cache16": ["--bounces", "2", "--cache-samples", "16"],
     "bounce2-cache8": ["--bounces", "2", "--cache-samples", "8"],
     "cache8-filter2-taa": ["--cache-samples", "8", "--filter-radius", "2", "--taa"],
+    "denoise": ["--denoise"],
+    "denoise-taa": ["--denoise", "--taa"],
+    "restir-denoise-taa": ["--restir", "--denoise", "--taa"],
+    "bounce2-denoise-taa": ["--bounces", "2", "--denoise", "--taa"],
 }
 
 
