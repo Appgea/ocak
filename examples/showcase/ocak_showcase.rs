@@ -50,8 +50,12 @@ use bevy::{
         render_resource::{TextureFormat, TextureUsages},
         view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
     },
-    solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
+    solari::{
+        prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
+        scene::SolariSunTint,
+    },
     window::PresentMode,
+    world_serialization::WorldInstanceReady,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -168,6 +172,14 @@ fn parse_args() -> Args {
     a
 }
 
+/// Tuning knob: `SHOWCASE_<NAME>=value` overrides a default without rebuilding.
+fn knob(name: &str, default: f32) -> f32 {
+    std::env::var(format!("SHOWCASE_{name}"))
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 fn main() {
     let args = parse_args();
     let offscreen = args.bench || args.shoot.is_some();
@@ -177,19 +189,25 @@ fn main() {
         .insert_resource(GlobalAmbientLight::NONE)
         .insert_resource(ClearColor(Color::BLACK))
         .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "Ocak showcase".into(),
-                    resolution: if offscreen {
-                        (640, 360).into()
-                    } else {
-                        (1600, 900).into()
-                    },
-                    present_mode: PresentMode::AutoNoVsync,
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Ocak showcase".into(),
+                        resolution: if offscreen {
+                            (640, 360).into()
+                        } else {
+                            (1600, 900).into()
+                        },
+                        present_mode: PresentMode::AutoNoVsync,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    // Textures live in the repo's assets/ folder whatever the working directory.
+                    file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
                     ..default()
                 }),
-                ..default()
-            }),
             SolariPlugins,
             RenderDiagnosticsPlugin,
         ))
@@ -202,6 +220,40 @@ fn main() {
             .add_systems(Update, jump_to_view);
     }
     app.run();
+}
+
+/// Fraction of sunlight left after crossing Earth's atmosphere at sea level, per color channel.
+/// Same medium as `ScatteringMedium::earth`: Rayleigh, Mie and ozone. Raster shading reads this
+/// from the atmosphere's lookup table; Solari does not, so the scene computes it once.
+fn sun_transmittance(elevation: f32) -> Vec3 {
+    const R: f64 = 6_360_000.0;
+    const TOP: f64 = 6_460_000.0;
+    let rayleigh = [5.802e-6, 13.558e-6, 33.1e-6];
+    let mie = 4.44e-6;
+    let ozone = [0.65e-6, 1.881e-6, 0.085e-6];
+    let mu = (elevation as f64).sin();
+    // Distance from the ground to the top of the atmosphere along the sun ray.
+    let b = R * mu;
+    let t_max = -b + (b * b + TOP * TOP - R * R).sqrt();
+    let steps = 400;
+    let dt = t_max / steps as f64;
+    let mut tau = [0.0f64; 3];
+    for i in 0..steps {
+        let t = (i as f64 + 0.5) * dt;
+        let r = (R * R + 2.0 * R * mu * t + t * t).sqrt();
+        let h = r - R;
+        let d_r = (-h / 8000.0).exp();
+        let d_m = (-h / 1200.0).exp();
+        let d_o = (1.0 - (h - 25_000.0).abs() / 15_000.0).max(0.0);
+        for c in 0..3 {
+            tau[c] += (rayleigh[c] * d_r + mie * d_m + ozone[c] * d_o) * dt;
+        }
+    }
+    Vec3::new(
+        (-tau[0]).exp() as f32,
+        (-tau[1]).exp() as f32,
+        (-tau[2]).exp() as f32,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -394,11 +446,16 @@ fn setup_scene(
     s.commands.spawn((
         DirectionalLight {
             // The atmosphere tints the sun for the sky and fog; Solari needs the tint by hand.
-            color: Color::srgb(1.0, 0.66, 0.34),
-            illuminance: lux::RAW_SUNLIGHT * 0.8,
+            // White: the atmosphere colors the sky from this light, and tints the sun for raster
+            // shading itself. Solari gets the transmitted sun color through SolariSunTint.
+            color: Color::WHITE,
+            illuminance: lux::RAW_SUNLIGHT * knob("SUN", 1.0),
             shadow_maps_enabled: true,
             ..default()
         },
+        SolariSunTint(LinearRgba::from_vec3(sun_transmittance(
+            sun_dir.y.asin(),
+        ))),
         Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
         CascadeShadowConfigBuilder {
             num_cascades: 3,
@@ -415,7 +472,7 @@ fn setup_scene(
     s.commands.spawn((
         FogVolume {
             fog_color: Color::srgb(1.0, 0.85, 0.65),
-            density_factor: 0.012,
+            density_factor: knob("FOG", 0.012),
             scattering: 0.6,
             absorption: 0.05,
             scattering_asymmetry: 0.55,
@@ -425,7 +482,7 @@ fn setup_scene(
     ));
 
     // ---- Ground ----
-    let size = 120.0;
+    let size = 800.0;
     s.block(
         Vec3::new(-size, -0.6, -size),
         Vec3::new(size, 0.0, size),
@@ -630,12 +687,12 @@ fn setup_scene(
 
     // Rocks along the path (flattened spheres).
     for (i, (rx, rz, r)) in [
-        (-2.8, 7.5, 0.55),
-        (1.3, 9.0, 0.4),
-        (-3.3, 12.0, 0.7),
-        (2.0, 14.5, 0.5),
-        (6.5, 8.0, 0.45),
-        (7.4, 3.2, 0.38),
+        (-3.6, 9.0, 0.5),
+        (2.6, 10.5, 0.38),
+        (-4.5, 14.0, 0.65),
+        (3.6, 17.0, 0.5),
+        (6.5, 7.5, 0.45),
+        (7.6, 3.8, 0.38),
         (-11.0, 3.0, 0.8),
     ]
     .into_iter()
@@ -650,9 +707,83 @@ fn setup_scene(
                 .with_scale(Vec3::new(r * 1.3, r * 0.75, r)),
         );
     }
+    // CC0 glTF props from the Khronos sample assets (see ocak/showcase_assets.py).
+    let model = |name: &str| {
+        WorldAssetRoot(
+            asset_server.load(
+                GltfAssetLabel::Scene(0).from_asset(format!("ocak_showcase/models/{name}/{name}.gltf")),
+            ),
+        )
+    };
+    s.commands
+        .spawn((
+            model("FlightHelmet"),
+            Transform::from_translation(Vec3::new(tx - 0.3, 0.77, tz))
+                .with_scale(Vec3::splat(0.55))
+                .with_rotation(Quat::from_rotation_y(0.9)),
+        ))
+        .observe(raytrace_gltf);
+    s.commands
+        .spawn((
+            model("Lantern"),
+            Transform::from_translation(Vec3::new(3.9, 0.78, 3.0)).with_scale(Vec3::splat(0.03)),
+        ))
+        .observe(raytrace_gltf);
+    s.commands
+        .spawn((
+            model("WaterBottle"),
+            Transform::from_translation(Vec3::new(tx + 0.5, 0.77 + 0.15, tz + 0.1))
+                .with_scale(Vec3::splat(0.9)),
+        ))
+        .observe(raytrace_gltf);
+    s.commands
+        .spawn((
+            model("AntiqueCamera"),
+            Transform::from_translation(Vec3::new(2.0, 0.85, z0 + T + 0.25))
+                .with_scale(Vec3::splat(0.04))
+                .with_rotation(Quat::from_rotation_y(-0.5)),
+        ))
+        .observe(raytrace_gltf);
     // A low dry-stone wall at the yard edge.
     s.block(Vec3::new(-14.0, 0.0, -0.2), Vec3::new(-8.8, 0.9, 0.2), &m.rock, 1.4);
     s.block(Vec3::new(8.8, 0.0, 0.0), Vec3::new(15.0, 0.8, 0.4), &m.rock, 1.4);
+}
+
+/// Makes every mesh of a loaded glTF scene Solari-ready: UVs, tangents, 32-bit indices, opaque.
+fn raytrace_gltf(
+    ready: On<WorldInstanceReady>,
+    children: Query<&Children>,
+    query: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut commands: Commands,
+) {
+    for e in children.iter_descendants(ready.entity) {
+        let Ok((Mesh3d(mesh_handle), MeshMaterial3d(mat_handle))) = query.get(e) else {
+            continue;
+        };
+        commands.entity(e).insert(RaytracingMesh3d(mesh_handle.clone()));
+        let mut mesh = meshes.get_mut(mesh_handle).unwrap();
+        if !mesh.contains_attribute(Mesh::ATTRIBUTE_UV_0) {
+            let n = mesh.count_vertices();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; n]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[0.0, 0.0, 0.0, 0.0]; n]);
+        }
+        if !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
+            mesh.generate_tangents().unwrap();
+        }
+        if mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1) {
+            mesh.remove_attribute(Mesh::ATTRIBUTE_UV_1);
+        }
+        if let Some(Indices::U16(i)) = mesh.indices() {
+            let v: Vec<u32> = i.iter().map(|&x| x as u32).collect();
+            mesh.insert_indices(Indices::U32(v));
+        }
+        if let Some(mut mat) = materials.get_mut(mat_handle) {
+            mat.alpha_mode = AlphaMode::Opaque;
+            mat.specular_transmission = 0.0;
+        }
+    }
 }
 
 fn setup_camera(
@@ -729,7 +860,7 @@ fn apply_view(
     cam: &mut (Mut<Transform>, Mut<Exposure>, Mut<Projection>),
 ) {
     *cam.0 = Transform::from_translation(v.eye).looking_at(v.target, Vec3::Y);
-    cam.1.ev100 = v.ev100;
+    cam.1.ev100 = v.ev100 + knob("EV", 0.0);
     if let Projection::Perspective(p) = &mut *cam.2 {
         p.fov = v.fov_deg.to_radians();
     }

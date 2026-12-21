@@ -6,13 +6,14 @@ mod types;
 use bevy_asset::embedded_asset;
 use bevy_shader::load_shader_library;
 pub use binder::prepare_raytracing_scene_resources;
-pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData};
+pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData, SolariSunTint};
 pub use types::RaytracingMesh3d;
 
 use crate::SolariPlugins;
 use bevy_app::{App, Plugin};
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_render::{
+    extract_component::ExtractComponentPlugin,
     mesh::{
         allocator::{allocate_and_free_meshes, MeshAllocatorSettings},
         RenderMesh,
@@ -42,6 +43,8 @@ impl Plugin for RaytracingScenePlugin {
         load_shader_library!(app, "bindings.wesl");
         load_shader_library!(app, "sampling.wesl");
         embedded_asset!(app, "binder/setup_tlas_instances.wesl");
+        app.register_type::<SolariSunTint>()
+            .add_plugins(ExtractComponentPlugin::<SolariSunTint>::default());
     }
 
     fn finish(&self, app: &mut App) {

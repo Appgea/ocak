@@ -1,14 +1,21 @@
 use super::allocator::SlotAllocator;
-use bevy_color::ColorToComponents;
+use bevy_color::{ColorToComponents, LinearRgba};
 use bevy_ecs::{
+    component::Component,
     entity::{Entity, EntityHashSet},
+    query::QueryItem,
+    reflect::ReflectComponent,
     system::Query,
 };
+use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_math::{ops::cos, Vec3};
 use bevy_pbr::ExtractedDirectionalLight;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::render_resource::{AtomicSparseBufferVec, BufferUsages};
-use bevy_render::{impl_atomic_pod, render_resource::AtomicPod};
+use bevy_render::{
+    extract_component::ExtractComponent, impl_atomic_pod, render_resource::AtomicPod,
+    sync_component::SyncComponent, RenderApp,
+};
 use bytemuck::{Pod, Zeroable};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{f32::consts::TAU, hash::Hash};
@@ -118,12 +125,43 @@ pub struct GpuDirectionalLight {
 impl_atomic_pod!(GpuLightSource, GpuLightSourceBlob);
 impl_atomic_pod!(GpuDirectionalLight, GpuDirectionalLightBlob);
 
+/// Multiplies a directional light's color for Solari only.
+///
+/// The atmosphere reads the light's color to tint the sky, so a golden-hour sun cannot be colored
+/// on the light itself without also coloring the sky. Raster shading multiplies the sun by the
+/// atmosphere's transmittance; Solari does not, so put the transmitted sun color here.
+/// Linear RGB, `1.0` means no change.
+#[derive(Component, Clone, Copy, Debug, Reflect)]
+#[reflect(Component, Default, Clone)]
+pub struct SolariSunTint(pub LinearRgba);
+
+impl Default for SolariSunTint {
+    fn default() -> Self {
+        Self(LinearRgba::WHITE)
+    }
+}
+
+impl SyncComponent<RenderApp> for SolariSunTint {
+    type Target = Self;
+}
+
+impl ExtractComponent<RenderApp> for SolariSunTint {
+    type QueryData = &'static SolariSunTint;
+    type QueryFilter = ();
+    type Out = Self;
+
+    fn extract_component(tint: QueryItem<'_, '_, Self::QueryData>) -> Option<Self::Out> {
+        Some(*tint)
+    }
+}
+
 impl GpuDirectionalLight {
-    fn new(directional_light: &ExtractedDirectionalLight) -> Self {
+    fn new(directional_light: &ExtractedDirectionalLight, tint: Option<&SolariSunTint>) -> Self {
         let cos_theta_max = cos(directional_light.sun_disk_angular_size / 2.0);
         let solid_angle = TAU * (1.0 - cos_theta_max);
+        let tint = tint.map_or(Vec3::ONE, |t| t.0.to_vec3());
         let luminance =
-            (directional_light.color.to_vec3() * directional_light.illuminance) / solid_angle;
+            (directional_light.color.to_vec3() * tint * directional_light.illuminance) / solid_angle;
 
         Self {
             direction_to_light: directional_light.transform.back().into(),
@@ -172,17 +210,20 @@ impl LightState {
         }
     }
 
-    pub fn update(&mut self, directional_lights: &Query<(Entity, &ExtractedDirectionalLight)>) {
+    pub fn update(
+        &mut self,
+        directional_lights: &Query<(Entity, &ExtractedDirectionalLight, Option<&SolariSunTint>)>,
+    ) {
         // There are few enough directional lights to just walk them every frame
         let _span = info_span!("update_lights").entered();
 
         let mut live_directional_lights = EntityHashSet::default();
-        for (entity, directional_light) in directional_lights {
+        for (entity, directional_light, tint) in directional_lights {
             live_directional_lights.insert(entity);
 
             let slot = self.directional_slots.get_or_allocate(entity);
             self.directional_lights
-                .grow_and_set(slot, GpuDirectionalLight::new(directional_light));
+                .grow_and_set(slot, GpuDirectionalLight::new(directional_light, tint));
             self.add_light(
                 LightSourceId::Directional(entity),
                 GpuLightSource::new_directional_light(slot),
