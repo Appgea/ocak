@@ -1498,6 +1498,18 @@ category = "3D Rendering"
 wasm = true
 
 [[example]]
+name = "ocak_cine_camera"
+path = "examples/3d/ocak_cine_camera.rs"
+doc-scrape-examples = true
+required-features = ["png", "mesh_picking", "smaa_luts"]
+
+[package.metadata.example.ocak_cine_camera]
+name = "Ocak Cine Camera"
+description = "A physical cinema camera: focal length, f-stop, shutter, ISO, autofocus and lens bokeh"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
 name = "motion_blur"
 path = "examples/3d/motion_blur.rs"
 doc-scrape-examples = true
