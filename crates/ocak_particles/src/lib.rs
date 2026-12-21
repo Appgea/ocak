@@ -1,7 +1,18 @@
 //! Fixed-capacity GPU emitters. Positions, velocities, radii and acceleration use world units.
+//!
+//! Beyond the simulator: flipbook flames with motion-vector blending, self-shadowed smoke,
+//! heat haze, flickering emitter lights and a preset library (`Preset`).
 
 use bytemuck::{Pod, Zeroable};
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, sync::Arc};
+
+mod flipbook;
+mod haze;
+mod light;
+mod preset;
+pub use flipbook::{generate as generate_flipbook, Flipbook, FlipbookKind};
+pub use light::{EmitterLight, FlameEmissive, LightSample};
+pub use preset::{Effect, Preset};
 
 #[derive(Clone, Debug)]
 pub struct Emitter {
@@ -24,6 +35,21 @@ pub struct Emitter {
     pub stretch: f32,
     pub emissive: bool,
     pub points: bool,
+    /// Extra speed in a random direction at birth, for blasts and shells.
+    pub radial: f32,
+    /// Heat haze strength as a fraction of image height. Above zero the emitter draws no colour:
+    /// it bends the picture behind it instead, and its `color` alpha shapes the bend.
+    pub distort: f32,
+    /// Smoke self-shadowing. 0 is off. 1 means a particle's alpha is its optical depth.
+    pub shadow: f32,
+    /// Tint on light scattered by the smoke.
+    pub scatter: [f32; 3],
+    /// Share of the light that scatters forward, toward a camera looking at the light.
+    pub forward: f32,
+    /// Flame or blast sprites played over each particle's life.
+    pub flipbook: Option<Flipbook>,
+    /// Centre and half size of the shadow grid. Derived from the emitter when unset.
+    pub volume: Option<([f32; 3], f32)>,
 }
 
 /// Derive a repeatable, independent emitter seed from a scene seed and stream number.
@@ -54,7 +80,51 @@ impl Default for Emitter {
             stretch: 0.,
             emissive: false,
             points: false,
+            radial: 0.,
+            distort: 0.,
+            shadow: 0.,
+            scatter: [1.; 3],
+            forward: 0.,
+            flipbook: None,
+            volume: None,
         }
+    }
+}
+
+const GRID: u32 = 32;
+
+impl Emitter {
+    /// Centre and half size of the cube that holds this emitter's smoke, in world units.
+    pub fn volume_bounds(&self) -> ([f32; 3], f32) {
+        if let Some(v) = self.volume {
+            return v;
+        }
+        let life = self.lifetime[1].max(self.lifetime[0]);
+        let drag = self.drag.max(0.);
+        let travel = |v: f32, g: f32| {
+            if drag > 1e-3 {
+                g / drag * life + (v - g / drag) * (1. - (-drag * life).exp()) / drag
+            } else {
+                v * life + 0.5 * g * life * life
+            }
+        };
+        let rmax = self.radius.into_iter().fold(0f32, f32::max);
+        let wander = self.turbulence.abs() * 0.35 * life;
+        let mut lo = [0f32; 3];
+        let mut hi = [0f32; 3];
+        for axis in 0..3 {
+            let a = travel(self.velocity[axis] - self.spread[axis], self.gravity[axis]);
+            let b = travel(self.velocity[axis] + self.spread[axis], self.gravity[axis]);
+            let margin = self.extent[axis] + rmax + wander;
+            lo[axis] = self.origin[axis] + a.min(b).min(0.) - margin;
+            hi[axis] = self.origin[axis] + a.max(b).max(0.) + margin;
+        }
+        let centre = [0, 1, 2].map(|i| 0.5 * (lo[i] + hi[i]));
+        let half = (0..3)
+            .map(|i| 0.5 * (hi[i] - lo[i]))
+            .fold(0f32, f32::max)
+            .clamp(0.5, 8.);
+        (centre, half)
     }
 }
 
@@ -97,6 +167,15 @@ pub struct View {
     pub ambient: [f32; 4],
 }
 
+/// The nearest point lights, already scaled by exposure.
+/// Position and range, then colour times candela over pi.
+#[derive(Clone, Copy, Default)]
+pub struct Lights {
+    pub position: [[f32; 4]; 3],
+    pub color: [[f32; 4]; 3],
+    pub count: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Parameters {
@@ -110,17 +189,106 @@ struct Parameters {
     motion: [f32; 4],
     radius: [f32; 4],
     color: [[f32; 4]; 3],
+    light_position: [[f32; 4]; 3],
+    light_color: [[f32; 4]; 3],
+    volume: [f32; 4],
+    shadow: [f32; 4],
+    scatter: [f32; 4],
+    flip: [f32; 4],
+    fx: [f32; 4],
 }
 
 mod sort;
+
+/// A flipbook on the GPU. Shared by every pool that uses the same kind.
+pub struct Atlas {
+    pub(crate) view: wgpu::TextureView,
+    _texture: wgpu::Texture,
+}
+
+impl Atlas {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, book: Option<&Flipbook>) -> Self {
+        use wgpu::{util::DeviceExt, *};
+        let (pixels, width, height) = match book {
+            Some(book) => flipbook::generate(book),
+            None => (vec![255; 4], 1, 1),
+        };
+        let texture = device.create_texture_with_data(
+            queue,
+            &TextureDescriptor {
+                label: Some("Particle flipbook"),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            util::TextureDataOrder::LayerMajor,
+            &pixels,
+        );
+        Self {
+            view: texture.create_view(&Default::default()),
+            _texture: texture,
+        }
+    }
+}
+
+/// What forces a pool to be rebuilt when an emitter changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PoolKey {
+    capacity: NonZeroU32,
+    points: bool,
+    emissive: bool,
+    haze: bool,
+    volume: bool,
+    flipbook: Option<(FlipbookKind, u32, u32)>,
+}
+
+impl PoolKey {
+    pub fn of(e: &Emitter) -> Self {
+        Self {
+            capacity: e.capacity,
+            points: e.points,
+            emissive: e.emissive,
+            haze: e.distort > 0.,
+            volume: e.shadow > 0. && !e.emissive && !e.points && e.distort <= 0.,
+            flipbook: e.flipbook.map(|f| f.key()),
+        }
+    }
+    pub fn sorted(&self) -> bool {
+        !self.emissive && !self.points && !self.haze
+    }
+}
+
+pub struct Targets<'a> {
+    pub color: &'a wgpu::TextureView,
+    pub depth: &'a wgpu::TextureView,
+    /// Offsets texture for emitters with `distort > 0`.
+    pub haze: Option<&'a wgpu::TextureView>,
+}
+
 pub struct ParticlePool {
     sort: Option<sort::AlphaSort>,
     state: wgpu::Buffer,
     params: wgpu::Buffer,
+    density: wgpu::Buffer,
+    lit: wgpu::Buffer,
+    atlas: Arc<Atlas>,
+    sampler: wgpu::Sampler,
+    sim_layout: wgpu::BindGroupLayout,
+    draw_layout: wgpu::BindGroupLayout,
     compute: wgpu::ComputePipeline,
+    vol_clear: wgpu::ComputePipeline,
+    vol_splat: wgpu::ComputePipeline,
+    vol_march: wgpu::ComputePipeline,
     render: wgpu::RenderPipeline,
-    capacity: NonZeroU32,
-    points: bool,
+    pub key: PoolKey,
     clock: SpawnClock,
     time: f32,
 }
@@ -129,24 +297,131 @@ fn pack(v: [f32; 3], w: f32) -> [f32; 4] {
     [v[0], v[1], v[2], w]
 }
 
+fn layout_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    }
+}
+
+fn storage(read_only: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    }
+}
+
 impl ParticlePool {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, emitter: &Emitter) -> Self {
-        use wgpu::*;
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        emitter: &Emitter,
+        atlas: Arc<Atlas>,
+    ) -> Self {
+        use wgpu::{ShaderStages as S, *};
+        let key = PoolKey::of(emitter);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Ocak particles"),
             source: ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
         });
-        let compute = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        let uniform = BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let depth_texture = BindingType::Texture {
+            sample_type: TextureSampleType::Depth,
+            view_dimension: TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let sim_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Simulate particles"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("simulate"),
-            compilation_options: Default::default(),
-            cache: None,
+            entries: &[
+                layout_entry(0, S::COMPUTE, uniform),
+                layout_entry(1, S::COMPUTE, depth_texture),
+                layout_entry(2, S::COMPUTE, storage(false)),
+                layout_entry(5, S::COMPUTE, storage(false)),
+                layout_entry(6, S::COMPUTE, storage(false)),
+            ],
         });
+        let draw_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Draw particles"),
+            entries: &[
+                layout_entry(0, S::VERTEX_FRAGMENT, uniform),
+                layout_entry(1, S::FRAGMENT, depth_texture),
+                layout_entry(
+                    3,
+                    S::FRAGMENT,
+                    BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                layout_entry(
+                    4,
+                    S::FRAGMENT,
+                    BindingType::Sampler(SamplerBindingType::Filtering),
+                ),
+                layout_entry(7, S::FRAGMENT, storage(true)),
+            ],
+        });
+        let layout = |label, group: &BindGroupLayout| {
+            device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(group)],
+                immediate_size: 0,
+            })
+        };
+        let sim_pipeline_layout = layout("Simulate particles", &sim_layout);
+        let draw_pipeline_layout = layout("Draw particles", &draw_layout);
+        let compute_pipeline = |entry: &'static str| {
+            device.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&sim_pipeline_layout),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let compute = compute_pipeline("simulate");
+        let vol_clear = compute_pipeline("vol_clear");
+        let vol_splat = compute_pipeline("vol_splat");
+        let vol_march = compute_pipeline("vol_march");
+        let (target_format, blend, fragment) = if key.haze {
+            let add = BlendComponent {
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            };
+            (
+                haze::OFFSET_FORMAT,
+                BlendState {
+                    color: add,
+                    alpha: add,
+                },
+                "haze",
+            )
+        } else if emitter.points {
+            (
+                format,
+                BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                "point_color",
+            )
+        } else {
+            (format, BlendState::PREMULTIPLIED_ALPHA_BLENDING, "shade")
+        };
         let render = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("Draw soft particles"),
-            layout: None,
+            layout: Some(&draw_pipeline_layout),
             vertex: VertexState {
                 module: &shader,
                 entry_point: Some(if emitter.points { "point" } else { "billboard" }),
@@ -167,15 +442,11 @@ impl ParticlePool {
             },
             fragment: Some(FragmentState {
                 module: &shader,
-                entry_point: Some(if emitter.points {
-                    "point_color"
-                } else {
-                    "shade"
-                }),
+                entry_point: Some(fragment),
                 compilation_options: Default::default(),
                 targets: &[Some(ColorTargetState {
-                    format,
-                    blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    format: target_format,
+                    blend: Some(blend),
                     write_mask: ColorWrites::ALL,
                 })],
             }),
@@ -202,16 +473,42 @@ impl ParticlePool {
             size_of::<Parameters>() as u64,
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         );
-        let sort = (!emitter.emissive && !emitter.points)
+        let cells = u64::from(GRID * GRID * GRID);
+        let (density, lit) = if key.volume {
+            (
+                buffer("Smoke extinction grid", cells * 4, BufferUsages::STORAGE),
+                buffer("Smoke light grid", cells * 16, BufferUsages::STORAGE),
+            )
+        } else {
+            (
+                buffer("Unused extinction grid", 16, BufferUsages::STORAGE),
+                buffer("Unused light grid", 16, BufferUsages::STORAGE),
+            )
+        };
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let sort = key
+            .sorted()
             .then(|| sort::AlphaSort::new(device, emitter.capacity.get(), &params, &state));
         Self {
             state,
             params,
+            density,
+            lit,
+            atlas,
+            sampler,
+            sim_layout,
+            draw_layout,
             sort,
             compute,
+            vol_clear,
+            vol_splat,
+            vol_march,
             render,
-            capacity: emitter.capacity,
-            points: emitter.points,
+            key,
             clock: Default::default(),
             time: 0.,
         }
@@ -223,17 +520,25 @@ impl ParticlePool {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
+        targets: &Targets,
         view: View,
+        lights: &Lights,
         e: &Emitter,
         dt: f32,
         burst: u32,
         timestamps: Option<&wgpu::QuerySet>,
     ) {
         use wgpu::*;
-        let [first, count, serial] = self.clock.advance(self.capacity, e.rate, dt, burst);
+        let target = if self.key.haze {
+            let Some(haze) = targets.haze else { return };
+            haze
+        } else {
+            targets.color
+        };
+        let [first, count, serial] = self.clock.advance(self.key.capacity, e.rate, dt, burst);
         self.time += dt;
+        let (centre, half) = e.volume_bounds();
+        let book = e.flipbook.filter(|_| self.key.flipbook.is_some());
         let params = Parameters {
             view,
             birth: [first, count, serial, e.seed],
@@ -246,10 +551,28 @@ impl ParticlePool {
                 e.turbulence,
                 self.time,
                 if e.emissive { 1. } else { 0. },
-                0.,
+                e.radial,
             ],
             radius: pack(e.radius, e.stretch),
             color: e.color,
+            light_position: lights.position,
+            light_color: lights.color,
+            volume: if self.key.volume {
+                pack(centre, half)
+            } else {
+                [0.; 4]
+            },
+            shadow: [
+                e.shadow,
+                lights.count as f32,
+                if self.key.volume { 0.85 } else { 0. },
+                0.,
+            ],
+            scatter: pack(e.scatter, e.forward),
+            flip: book.map_or([0.; 4], |b| {
+                [b.grid as f32, b.frames() as f32, b.motion, 1.]
+            }),
+            fx: [e.distort, 1.7, 0., 0.],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let uniform = BindGroupEntry {
@@ -258,16 +581,27 @@ impl ParticlePool {
         };
         let depth_entry = BindGroupEntry {
             binding: 1,
-            resource: BindingResource::TextureView(depth),
-        };
-        let state = BindGroupEntry {
-            binding: 2,
-            resource: self.state.as_entire_binding(),
+            resource: BindingResource::TextureView(targets.depth),
         };
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Simulate particles"),
-            layout: &self.compute.get_bind_group_layout(0),
-            entries: &[uniform.clone(), depth_entry.clone(), state],
+            layout: &self.sim_layout,
+            entries: &[
+                uniform.clone(),
+                depth_entry.clone(),
+                BindGroupEntry {
+                    binding: 2,
+                    resource: self.state.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: self.density.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: self.lit.as_entire_binding(),
+                },
+            ],
         });
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
@@ -278,18 +612,41 @@ impl ParticlePool {
                     end_of_pass_write_index: Some(1),
                 }),
             });
-            pass.set_pipeline(&self.compute);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(self.capacity.get().div_ceil(128), 1, 1);
+            pass.set_pipeline(&self.compute);
+            pass.dispatch_workgroups(self.key.capacity.get().div_ceil(128), 1, 1);
+            if self.key.volume {
+                let cells = GRID * GRID * GRID / 64;
+                pass.set_pipeline(&self.vol_clear);
+                pass.dispatch_workgroups(cells, 1, 1);
+                pass.set_pipeline(&self.vol_splat);
+                pass.dispatch_workgroups(self.key.capacity.get().div_ceil(128), 1, 1);
+                pass.set_pipeline(&self.vol_march);
+                pass.dispatch_workgroups(cells, 1, 1);
+            }
         }
         if let Some(sort) = &self.sort {
             sort.encode(encoder);
         }
-        let entries = [uniform, depth_entry];
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Draw particles"),
-            layout: &self.render.get_bind_group_layout(0),
-            entries: &entries,
+            layout: &self.draw_layout,
+            entries: &[
+                uniform,
+                depth_entry,
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&self.atlas.view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: self.lit.as_entire_binding(),
+                },
+            ],
         });
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("Particle drawing"),
@@ -318,7 +675,10 @@ impl ParticlePool {
                 .map_or(&self.state, |s| &s.ordered)
                 .slice(..),
         );
-        pass.draw(0..if self.points { 1 } else { 6 }, 0..self.capacity.get());
+        pass.draw(
+            0..if self.key.points { 1 } else { 6 },
+            0..self.key.capacity.get(),
+        );
     }
 }
 
@@ -358,6 +718,65 @@ mod tests {
             [-1., 0.25, 0.5, 0.75, 2.].map(|t| sample_curve([1., 5., 3.], t)),
             [1., 3., 5., 4., 3.]
         );
+    }
+    #[test]
+    fn plume_volume_covers_the_rising_smoke() {
+        let smoke = Emitter {
+            origin: [0., 0.7, 0.],
+            velocity: [0., 1.28, 0.],
+            spread: [0.2; 3],
+            lifetime: [2.2, 3.8],
+            drag: 0.25,
+            ..Default::default()
+        };
+        let (centre, half) = smoke.volume_bounds();
+        // Travel with drag: 1.28/0.25*(1-e^-0.95) = 3.1 m above the vent.
+        assert!(centre[1] + half > 0.7 + 3.1, "top {}", centre[1] + half);
+        assert!(centre[1] - half < 0.7, "bottom {}", centre[1] - half);
+        assert!((0.5..=8.).contains(&half));
+        let pinned = Emitter {
+            volume: Some(([1., 2., 3.], 4.)),
+            ..smoke
+        };
+        assert_eq!(pinned.volume_bounds(), ([1., 2., 3.], 4.));
+    }
+    #[test]
+    fn pool_key_reacts_to_what_changes_the_pipeline() {
+        let base = Emitter::default();
+        let key = PoolKey::of(&base);
+        assert!(key.sorted());
+        assert_eq!(
+            key,
+            PoolKey::of(&Emitter {
+                rate: 1.,
+                ..base.clone()
+            })
+        );
+        for changed in [
+            Emitter {
+                emissive: true,
+                ..base.clone()
+            },
+            Emitter {
+                distort: 0.01,
+                ..base.clone()
+            },
+            Emitter {
+                shadow: 1.,
+                ..base.clone()
+            },
+            Emitter {
+                flipbook: Some(Flipbook::flame()),
+                ..base.clone()
+            },
+        ] {
+            assert_ne!(key, PoolKey::of(&changed));
+        }
+        assert!(!PoolKey::of(&Emitter {
+            distort: 0.01,
+            ..base
+        })
+        .sorted());
     }
 }
 
