@@ -142,7 +142,13 @@ fn setup(
         Msaa::Off,
     ));
     if study.bench || study.dir.is_some() {
-        let mut image = Image::new_target_texture(1920, 1080, TextureFormat::Bgra8UnormSrgb, None);
+        let (width, height) = if study.bench {
+            (1920, 1080)
+        } else {
+            (1280, 720)
+        };
+        let mut image =
+            Image::new_target_texture(width, height, TextureFormat::Bgra8UnormSrgb, None);
         image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         let handle = images.add(image);
         camera.insert(RenderTarget::Image(handle.clone().into()));

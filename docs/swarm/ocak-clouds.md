@@ -7,7 +7,7 @@ Add `CloudLayer::default()` to the camera's `AtmosphereSettings.clouds` using `S
 Run these commands in Git Bash from the repository root.
 
 ```bash
-export CARGO_BUILD_JOBS=8 RUSTC_WRAPPER=sccache
+export CARGO_BUILD_JOBS=6 RUSTC_WRAPPER=sccache
 cargo build --example ocak_clouds --no-default-features --features ocak,png
 cargo run --example ocak_clouds --no-default-features --features ocak,png
 cargo run --example ocak_clouds --no-default-features --features ocak,png -- --shoot target/cloud-shots
