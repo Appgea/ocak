@@ -16,7 +16,9 @@ pub struct BenchmarkMode;
 
 pub fn install(app: &mut App, shots: Option<PathBuf>) {
     app.insert_resource(BenchmarkMode);
-    app.add_plugins(RenderDiagnosticsPlugin);
+    if !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
+        app.add_plugins(RenderDiagnosticsPlugin);
+    }
     app.add_systems(
         PostStartup,
         move |mut commands: Commands,

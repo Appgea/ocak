@@ -9,7 +9,7 @@ Decided: use a fixed perspective camera at 960 × 540 in two procedural scenes. O
 In PowerShell at the repository root:
 
 ```powershell
-$env:CARGO_BUILD_JOBS = "8"
+$env:CARGO_BUILD_JOBS = "6"
 $env:RUSTC_WRAPPER = "sccache"
 $env:WGPU_BACKEND = "vulkan"
 $env:BEVY_ASSET_ROOT = (Get-Location).Path
