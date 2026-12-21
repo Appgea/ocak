@@ -198,11 +198,11 @@ fn fragment(
 
     // Rock: big photo-scanned tile plus a finer one for close ups. Strata: bands that follow
     // altitude, wobbled by noise, like the layers the erosion treated as hard and soft.
-    let wob = fbm2(wp.xz * 0.006) * 24.0 + vnoise(wp.xz * 0.05) * 2.0;
-    let band = 0.5 + 0.5 * sin((wp.y + wob) / 11.0 * 6.2831853);
-    let band2 = 0.5 + 0.5 * sin((wp.y + wob * 0.6) / 3.1 * 6.2831853 + 1.3);
-    let strata = 0.82 + 0.36 * band * (0.6 + 0.4 * band2);
-    let warm = mix(vec3<f32>(0.9, 0.95, 1.05), vec3<f32>(1.12, 1.0, 0.86), smoothstep(0.35, 0.8, band2 * band));
+    let wob = fbm2(wp.xz * 0.004) * 60.0 + fbm2(wp.xz * 0.02) * 9.0;
+    let band = 0.5 + 0.5 * sin((wp.y + wob) / 19.0 * 6.2831853);
+    let band2 = 0.5 + 0.5 * sin((wp.y * 0.7 + wob * 1.3) / 41.0 * 6.2831853 + 1.3);
+    let strata = 0.9 + 0.2 * mix(band, band2, 0.5);
+    let warm = mix(vec3<f32>(0.94, 0.97, 1.03), vec3<f32>(1.08, 1.0, 0.9), smoothstep(0.3, 0.9, band2 * band));
     var r_col = mix(r0.color * mix(vec3<f32>(1.0), r1.color * 1.6, 0.4), layer_mean(L_ROCK) * 1.05, far * 0.5);
     // The scan is mossy and green. Rock gets greyer with height and with steepness.
     let luma = dot(r_col, vec3<f32>(0.3, 0.55, 0.15));

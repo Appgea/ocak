@@ -83,7 +83,7 @@ const WATER_Y: f32 = 0.0;
 /// Distances at which a terrain chunk drops to the next level of detail.
 const LOD_DISTANCES: [f32; 3] = [260.0, 620.0, 1300.0];
 /// Snow starts around this altitude (metres), with noise and a slope check.
-const SNOW_LINE: f32 = 300.0;
+const SNOW_LINE: f32 = 340.0;
 /// Grass is baked in cells of this size.
 const GRASS_CELL: f32 = 32.0;
 const GRASS_RADIUS: f32 = 150.0;
@@ -276,16 +276,16 @@ struct ErosionConfig {
 impl ErosionConfig {
     fn from_env() -> Self {
         let mut c = Self {
-            iters: 400,
+            iters: 300,
             dt: 0.05,
-            rain: 0.012,
+            rain: 0.004,
             evap: 0.4,
-            kc: 0.35,
+            kc: 0.25,
             ks: 0.5,
             kd: 0.5,
             talus_soft: 0.75,
-            talus_hard: 1.9,
-            thermal: 0.5,
+            talus_hard: 1.5,
+            thermal: 0.2,
             dmax: 0.6,
         };
         if let Ok(v) = std::env::var("OCAK_ERO") {
@@ -544,8 +544,8 @@ fn down2(src: &[f32]) -> Vec<f32> {
         for i in 0..ERO_N {
             let (x, y) = (2 * i as i32, 2 * j as i32);
             let mut s = 0.0;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
                     let w = (2 - dx.abs()) * (2 - dy.abs());
                     s += at(x + dx, y + dy) * w as f32;
                 }
@@ -737,8 +737,27 @@ impl Heightfield {
                     let strength: f32 = std::env::var("OCAK_ERO_STRENGTH")
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .unwrap_or(1.0);
-                    land = base.iter().zip(&delta).map(|(b, d)| b + d * strength).collect();
+                        .unwrap_or(3.0);
+                    // Meadows stay smooth: erosion shows on slopes and on high ground.
+                    let mask: Vec<f32> = (0..GRID * GRID)
+                        .map(|i| {
+                            let (x, y) = ((i % GRID) as i32, (i / GRID) as i32);
+                            let at = |dx: i32, dy: i32| {
+                                base[(y + dy).clamp(0, GRID as i32 - 1) as usize * GRID + (x + dx).clamp(0, GRID as i32 - 1) as usize]
+                            };
+                            let gx = (at(2, 0) - at(-2, 0)) / (4.0 * CELL);
+                            let gy = (at(0, 2) - at(0, -2)) / (4.0 * CELL);
+                            let slope = 1.0 - 1.0 / (1.0 + gx * gx + gy * gy).sqrt();
+                            smooth(0.04, 0.16, slope).max(smooth(60.0, 160.0, base[i]))
+                        })
+                        .collect();
+                    let mask = box_blur(&mask, 6);
+                    land = base
+                        .iter()
+                        .zip(&delta)
+                        .zip(&mask)
+                        .map(|((b, d), m)| b + d * strength * m)
+                        .collect();
                     flow_raw = Some(up2(&out.flow));
                 }
                 Err(e) => eprintln!("erosion failed, using the uneroded land: {e}"),
@@ -1338,11 +1357,13 @@ fn far_height(p: Vec2, seed: u32, hf: &Heightfield) -> f32 {
     let inside = Vec2::new(p.x.clamp(-HALF, HALF), p.y.clamp(-HALF, HALF));
     let edge_h = hf.sample(inside);
     let near = terrain_base(p, seed).0;
-    let ridged = ridged_fbm(p * 0.00042, 6, seed ^ 0x72);
+    let ridged = ridged_fbm(p * 0.00042, 4, seed ^ 0x72);
     let broad = 0.5 + 0.5 * noised(p * 0.0003, seed ^ 0x73).x;
-    let big = 110.0 + 560.0 * ridged * (0.45 + 0.55 * broad);
+    let big = 90.0 + 400.0 * ridged * (0.45 + 0.55 * broad);
     let far = lerp(near, big, smooth(0.0, 1800.0, d)) * (1.0 - 0.45 * smooth(4000.0, 14000.0, d));
-    lerp(edge_h, far, smooth(0.0, 160.0, d))
+    // Carry the edge's difference from the plain noise outward, fading, so there are no streaks.
+    let offset = edge_h - terrain_base(inside, seed).0;
+    far + offset * (1.0 - smooth(0.0, 260.0, d))
 }
 
 /// A ring of land around the world: square rings that grow geometrically, so detail is dense

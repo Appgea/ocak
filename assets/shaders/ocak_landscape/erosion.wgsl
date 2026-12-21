@@ -92,7 +92,7 @@ fn k_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let band = smoothstep(0.30, 0.62, 0.5 + 0.5 * sin(ph * 6.2831853));
     let band2 = smoothstep(0.35, 0.65, 0.5 + 0.5 * sin(ph2 * 6.2831853 + 1.3));
     let region = vn(q * 0.004, p.seed + 3u);
-    hard[i] = clamp(0.22 + 0.55 * band + 0.18 * band2 + 0.25 * (region - 0.5), 0.05, 1.0);
+    hard[i] = clamp(0.5 + 0.22 * band + 0.08 * band2 + 0.5 * (region - 0.5), 0.1, 1.0);
 }
 
 @compute @workgroup_size(16, 16, 1)
