@@ -93,6 +93,20 @@ def bake():
                 del nodes[old]["children"]
             nodes[new].setdefault("children", []).append(node)
     del doc["animations"]
+    # The pinned export puts mesh and bind data before its animation tracks.
+    used = {skin["inverseBindMatrices"] for skin in doc["skins"]}
+    for mesh in doc["meshes"]:
+        for primitive in mesh["primitives"]:
+            used.add(primitive["indices"])
+            used.update(primitive["attributes"].values())
+    assert used == set(range(len(used))) and not doc.get("images")
+    doc["accessors"] = doc["accessors"][:len(used)]
+    views = {a["bufferView"] for a in doc["accessors"]}
+    assert views == set(range(len(views)))
+    doc["bufferViews"] = doc["bufferViews"][:len(views)]
+    end = max(v.get("byteOffset", 0) + v["byteLength"] for v in doc["bufferViews"])
+    doc["buffers"][0]["byteLength"] = end
+    payload = payload[:end] + bytes(-end % 4)
     chunk = json.dumps(doc, separators=(",", ":")).encode()
     chunk += b" " * (-len(chunk) % 4)
     header = struct.pack("<4sIIII", b"glTF", 2, 28 + len(chunk) + len(payload), len(chunk), 0x4e4f534a)
