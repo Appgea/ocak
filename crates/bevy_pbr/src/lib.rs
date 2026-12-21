@@ -51,6 +51,7 @@ mod prepass;
 mod render;
 mod ssao;
 mod ssr;
+mod subsurface;
 mod transmission;
 mod volumetric_fog;
 
@@ -76,6 +77,7 @@ pub use prepass::*;
 pub use render::*;
 pub use ssao::*;
 pub use ssr::*;
+pub use subsurface::*;
 pub use transmission::*;
 pub use volumetric_fog::VolumetricFogPlugin;
 
@@ -245,6 +247,7 @@ impl Plugin for PbrPlugin {
                 ScatteringMediumPlugin,
                 AtmospherePlugin,
                 GpuClusteringPlugin,
+                SubsurfaceScatteringPlugin,
             ));
 
         #[cfg(feature = "bevy_gltf")]

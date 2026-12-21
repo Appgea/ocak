@@ -43,6 +43,28 @@ import bevy_render::maths::{PI, orthonormalize, quat_rotate};
 const LAYER_BASE: u32 = 0;
 const LAYER_CLEARCOAT: u32 = 1;
 
+// Skin subsurface scattering (`SKIN_SSS`). The skin material fragment shader keeps the specular
+// part of the lit color apart from the diffuse part, so the screen-space blur can leave the
+// specular alone.
+//
+// Each light function writes the share of its result that is specular (per channel, 0 to 1).
+// `apply_pbr_lighting` multiplies it into the shadowed light and sums it into
+// `skin_specular_out`. The skin shader sets `skin_transmission_tint` before lighting.
+@if(SKIN_SSS)
+var<private> last_specular_fraction: vec3<f32> = vec3<f32>(0.0);
+@if(SKIN_SSS)
+var<private> skin_specular_out: vec3<f32> = vec3<f32>(0.0);
+@if(SKIN_SSS)
+var<private> skin_transmission_tint: vec3<f32> = vec3<f32>(1.0);
+
+// Dual lobe specular: share of the narrow lobe, and the roughness scale of each lobe.
+@if(SKIN_SSS)
+const SKIN_LOBE_WEIGHT_NARROW: f32 = 0.65;
+@if(SKIN_SSS)
+const SKIN_LOBE_SCALE_NARROW: f32 = 0.55;
+@if(SKIN_SSS)
+const SKIN_LOBE_SCALE_WIDE: f32 = 2.2;
+
 /// Input to a lighting function for a single layer (either the base layer or the
 /// clearcoat layer).
 struct LayerLightingInput {
@@ -416,6 +438,11 @@ fn specular(
     let LdotH = (*derived_input).LdotH;
 
     // Calculate distribution.
+@if(SKIN_SSS)
+    // Skin: two GGX lobes. A tight one for the oily film and a wide one for the sheen.
+    let D = SKIN_LOBE_WEIGHT_NARROW * D_GGX(roughness * SKIN_LOBE_SCALE_NARROW, NdotH)
+        + (1.0 - SKIN_LOBE_WEIGHT_NARROW) * D_GGX(min(roughness * SKIN_LOBE_SCALE_WIDE, 1.0), NdotH);
+@else   // SKIN_SSS
     let D = D_GGX(roughness, NdotH);
     // Calculate visibility.
     let V = V_SmithGGXCorrelated(roughness, NdotV, NdotL);
@@ -771,6 +798,13 @@ fn point_light(
 @else   // STANDARD_MATERIAL_CLEARCOAT
     color_times_NdotL = diffuse * derived_input.NdotL + specular_light * specular_derived_input.NdotL;
 
+@if(SKIN_SSS)
+    last_specular_fraction = clamp(
+        (specular_light * specular_derived_input.NdotL) / max(color_times_NdotL, vec3<f32>(1.0e-6)),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+
     var texture_sample = 1f;
 
 @if(LIGHT_TEXTURES)
@@ -896,6 +930,13 @@ fn directional_light(
         Frc * derived_clearcoat_input.NdotL;
 @else   // STANDARD_MATERIAL_CLEARCOAT
     color = (diffuse + specular_light) * derived_input.NdotL;
+
+@if(SKIN_SSS)
+    last_specular_fraction = clamp(
+        specular_light / max(diffuse + specular_light, vec3<f32>(1.0e-6)),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
 
     var texture_sample = 1f;
 

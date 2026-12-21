@@ -1667,6 +1667,11 @@ category = "3D Rendering"
 wasm = true
 
 [[example]]
+name = "ocak_skin"
+path = "examples/3d/ocak_skin.rs"
+required-features = ["ocak", "png"]
+
+[[example]]
 name = "transmission"
 path = "examples/3d/transmission.rs"
 doc-scrape-examples = true
