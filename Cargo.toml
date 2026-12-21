@@ -1349,6 +1349,17 @@ category = "3D Rendering"
 wasm = true
 
 [[example]]
+name = "ocak_landscape"
+path = "examples/3d/ocak_landscape.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.ocak_landscape]
+name = "Ocak landscape"
+description = "Seeded terrain, scatter, water and atmosphere with the Ocak bench contract (--bench, --shoot DIR)"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
 name = "atmosphere"
 path = "examples/3d/atmosphere.rs"
 doc-scrape-examples = true
