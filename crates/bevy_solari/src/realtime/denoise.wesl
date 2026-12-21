@@ -70,7 +70,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 let limit = 0.08 + 3.0 * sigma;
                 let clipped = clamp(old_lum, max(0.0, mean - limit), mean + limit);
                 let scale = (exp2(clipped) - 1.0) / max(exp2(old_lum) - 1.0, 0.00001);
-                age = min(stats.y + 1.0, 24.0);
+                age = min(stats.y + 1.0, 40.0);
                 let a = 1.0 / age;
                 rgb = mix(old_rgb * scale, rgb, a);
                 variance = (1.0 - a) * (stats.x + a * (lum - clipped) * (lum - clipped));
@@ -96,17 +96,18 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let world = reconstruct_world_position(p, depth, vec2f(size), view.world_from_clip);
     let n = normal(center.z);
     let tolerance = max(0.001, 0.002 * distance(world, view.world_position));
-    var total = 4.0 * rgb;
-    var weights = 4.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
+    var total = 36.0 * rgb;
+    var weights = 36.0;
+    let kernel = array<f32, 5>(1.0, 4.0, 6.0, 4.0, 1.0);
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
             if x == 0 && y == 0 { continue; }
             let q = vec2u(clamp(vec2i(p) + vec2i(x,y), vec2i(0), vec2i(size) - 1));
             let h = textureLoad(accumulation, q);
             if h.w == 0u { continue; }
             let neighbor = rgb9e5_to_vec3_(h.x);
             let pos = reconstruct_world_position(q, bitcast<f32>(h.w), vec2f(size), view.world_from_clip);
-            let weight = f32(2 - abs(x)) * f32(2 - abs(y)) * pow(max(dot(n, normal(h.z)), 0.0), 32.0)
+            let weight = kernel[x + 2] * kernel[y + 2] * pow(max(dot(n, normal(h.z)), 0.0), 32.0)
                 * exp2(-abs(dot(n, pos - world)) / tolerance - abs(lum - brightness(neighbor)) / sigma);
             total += weight * neighbor;
             weights += weight;
