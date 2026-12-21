@@ -102,22 +102,22 @@ const VIEWS: [ViewDef; 6] = [
     },
     ViewDef {
         name: "05_terrace_low",
-        eye: Vec3::new(-7.5, 0.55, 5.5),
-        target: Vec3::new(2.0, 1.4, 0.0),
+        eye: Vec3::new(-2.5, 0.6, 9.5),
+        target: Vec3::new(3.5, 1.5, 0.5),
         fov_deg: 55.0,
         ev100: 13.5,
     },
     ViewDef {
         name: "06_sunward",
-        eye: Vec3::new(-2.0, 1.6, 6.0),
-        target: Vec3::new(12.0, 2.2, 7.5),
-        fov_deg: 60.0,
+        eye: Vec3::new(-3.0, 1.2, 8.0),
+        target: Vec3::new(13.0, 3.6, 19.0),
+        fov_deg: 62.0,
         ev100: 14.5,
     },
 ];
 
 /// Direction from the scene toward the sun. Low, from the right and slightly toward the viewer.
-const SUN_DIR: Vec3 = Vec3::new(0.93, 0.19, 0.30);
+const SUN_DIR: Vec3 = Vec3::new(0.82, 0.17, 0.54);
 
 // ---------------------------------------------------------------------------------------------
 // Entry
@@ -459,7 +459,7 @@ fn setup_scene(
     let m = Mats {
         plaster: textured(&mut materials, &tex("plaster"), Color::srgb(1.0, 0.93, 0.82), 1.0),
         floor: textured(&mut materials, &tex("floor"), Color::srgb(0.95, 0.80, 0.62), 1.0),
-        grass: textured(&mut materials, &tex("grass"), Color::srgb(0.85, 0.9, 0.7), 1.0),
+        grass: textured(&mut materials, &tex("grass"), Color::srgb(0.75, 1.0, 0.6), 1.0),
         paving: textured(&mut materials, &tex("paving"), Color::srgb(1.0, 0.95, 0.88), 1.0),
         rock: textured(&mut materials, &tex("rock"), Color::srgb(0.95, 0.92, 0.85), 1.0),
         roof: textured(&mut materials, &tex("roof"), Color::srgb(1.4, 1.3, 1.25), 1.0),
@@ -468,8 +468,8 @@ fn setup_scene(
         rust: textured(&mut materials, &tex("brass"), Color::WHITE, 1.0),
         dirt: textured(&mut materials, &tex("dirt"), Color::srgb(0.9, 0.85, 0.75), 1.0),
         fabric: textured(&mut materials, &tex("fabric"), Color::srgb(0.9, 0.55, 0.45), 1.0),
-        cypress: textured(&mut materials, &tex("grass"), Color::srgb(0.16, 0.26, 0.12), 1.0),
-        leaf: textured(&mut materials, &tex("grass"), Color::srgb(0.38, 0.5, 0.2), 1.0),
+        cypress: textured(&mut materials, &tex("grass"), Color::srgb(0.3, 0.42, 0.18), 1.0),
+        leaf: textured(&mut materials, &tex("grass"), Color::srgb(0.62, 0.75, 0.3), 1.0),
         hill: textured(&mut materials, &tex("grass"), Color::srgb(0.5, 0.55, 0.3), 1.0),
         white: materials.add(StandardMaterial {
             base_color: Color::srgb(0.9, 0.88, 0.84),
@@ -767,18 +767,15 @@ fn setup_scene(
         (-9.5, -4.0, 7.0),
         (9.5, -6.0, 6.5),
         (-13.0, 9.0, 8.0),
-        (14.0, 12.0, 9.0),
         (-22.0, -12.0, 10.0),
         (20.0, -14.0, 9.5),
         (-3.0, 26.0, 7.0),
         (3.8, 27.0, 7.5),
         (-30.0, 20.0, 9.0),
-        (32.0, 6.0, 9.0),
     ] {
         s.cypress(Vec3::new(x, 0.0, z), h, &m.cypress);
     }
     for (x, z, sz, seed) in [
-        (10.5, 5.5, 1.3, 0.3),
         (-14.5, 4.0, 1.5, 1.9),
         (12.0, -9.0, 1.7, 4.0),
         (-16.0, -9.0, 1.6, 2.7),
@@ -786,9 +783,11 @@ fn setup_scene(
     ] {
         s.tree(Vec3::new(x, 0.0, z), sz, &m.dark_wood, &m.leaf, seed);
     }
-    // Clipped hedges along the terrace edge.
-    s.block(Vec3::new(-8.5, 0.0, 6.0), Vec3::new(-2.6, 0.75, 6.7), &m.leaf, 0.5);
-    s.block(Vec3::new(0.9, 0.0, 6.0), Vec3::new(8.5, 0.75, 6.7), &m.leaf, 0.5);
+    // Far trees toward the sun: silhouettes in view 06. Far enough that their shadows miss the house.
+    s.cypress(Vec3::new(72.0, 0.0, 34.0), 13.0, &m.cypress);
+    s.cypress(Vec3::new(60.0, 0.0, 54.0), 11.0, &m.cypress);
+    s.tree(Vec3::new(66.0, 0.0, 44.0), 2.6, &m.dark_wood, &m.leaf, 1.0);
+    s.tree(Vec3::new(85.0, 0.0, 70.0), 3.0, &m.dark_wood, &m.leaf, 3.0);
     // Hills on the horizon.
     for (x, z, sx, sy, sz) in [
         (-420.0, -520.0, 420.0, 70.0, 160.0),
