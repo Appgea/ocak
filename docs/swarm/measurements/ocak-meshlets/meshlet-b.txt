@@ -1,0 +1,28 @@
+2026-12-21T15:16:11.324095Z  INFO bevy_render::renderer: AdapterInfo { name: "NVIDIA GeForce RTX 4080", vendor: 4318, device: 9988, device_type: DiscreteGpu, device_pci_bus_id: "0000:01:00.0", driver: "NVIDIA", driver_info: "610.88", backend: Vulkan, subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: Some(false), limit_bucket: None }
+2026-12-21T15:16:11.501997Z  INFO bevy_pbr::cluster: GPU clustering is supported on this device.
+2026-12-21T15:16:11.502139Z  INFO bevy_render::batching::gpu_preprocessing: GPU preprocessing is fully supported on this device.
+field frame average 4.590 ms
+field render/gpu_frame/elapsed_gpu median 0.679 ms
+field render/meshlet_material_opaque_3d_pass/elapsed_gpu median 0.077 ms
+field render/meshlet_visibility_buffer_raster/cull_first/cull_second/elapsed_gpu median 0.046 ms
+field render/meshlet_visibility_buffer_raster/cull_first/elapsed_gpu median 0.096 ms
+field render/meshlet_visibility_buffer_raster/cull_first/raster_first/elapsed_gpu median 0.189 ms
+field render/meshlet_visibility_buffer_raster/cull_first/raster_second/elapsed_gpu median 0.020 ms
+field render/meshlet_visibility_buffer_raster/cull_first/resolve/elapsed_gpu median 0.027 ms
+field render/meshlet_visibility_buffer_raster/cull_second/elapsed_gpu median 0.048 ms
+field render/meshlet_visibility_buffer_raster/elapsed_gpu median 0.465 ms
+field render/meshlet_visibility_buffer_raster/raster_first/elapsed_gpu median 0.189 ms
+field render/meshlet_visibility_buffer_raster/raster_second/elapsed_gpu median 0.022 ms
+field render/meshlet_visibility_buffer_raster/resolve/elapsed_gpu median 0.027 ms
+field GPU allocator: 183.4 MiB in use, 512.0 MiB reserved
+detail frame average 5.135 ms
+detail render/gpu_frame/elapsed_gpu median 0.767 ms
+detail render/meshlet_material_opaque_3d_pass/elapsed_gpu median 0.102 ms
+detail render/meshlet_visibility_buffer_raster/cull_first/elapsed_gpu median 0.103 ms
+detail render/meshlet_visibility_buffer_raster/cull_second/elapsed_gpu median 0.049 ms
+detail render/meshlet_visibility_buffer_raster/elapsed_gpu median 0.529 ms
+detail render/meshlet_visibility_buffer_raster/raster_first/elapsed_gpu median 0.240 ms
+detail render/meshlet_visibility_buffer_raster/raster_second/elapsed_gpu median 0.022 ms
+detail render/meshlet_visibility_buffer_raster/resolve/elapsed_gpu median 0.033 ms
+detail GPU allocator: 183.4 MiB in use, 512.0 MiB reserved
+frame time average: 4.863 ms

@@ -54,7 +54,7 @@ wgpu reported 183.4 MiB allocated for meshlets and 142.3 MiB for conventional LO
 
 ![Meshlet close view](shots/ocak-meshlets/detail.png)
 
-The pairs below are native-resolution crops. Conventional LODs are on the left and meshlets on the right. The foreground rock in the field crop has a smoother top and fewer recesses on the left. The hash of light and dark facets remains visible on the right. Both renderers keep substantial detail near the camera.
+The pairs below are native-resolution crops. Conventional LODs are on the left and meshlets on the right. The foreground rock in the field crop has a smoother top and fewer recesses on the left. Small ridges remain distinct on the right. Both renderers keep substantial detail near the camera.
 
 ![Field crop, regular at left and meshlets at right](shots/ocak-meshlets/field-crop.png)
 ![Close crop, regular at left and meshlets at right](shots/ocak-meshlets/detail-crop.png)
@@ -69,4 +69,22 @@ The stock meshlet example rendered both rows of bunnies, cluster colors and dire
 
 DX12 selected the same RTX 4080 using the Windows SDK DXC compiler. Initialization failed at binding 7 of the meshlet raster layout. wgpu reported "Atomic access to storage textures with format R64Uint is not supported." A supported DX12 visibility-buffer path is still needed. The conventional LOD scene did render on DX12 at 1080p. A single run gave 0.319 ms field and 0.725 ms close-view GPU medians, with a 5.583 ms mean wall time.
 
-The first Solari test found a material bind-group slot mismatch in the meshlet prepass. Measurements above use direct and ambient lighting. The next verification is the same scene with Solari and a shared far-LOD secondary-ray proxy.
+The full-daylight sun and shadow maps also rendered both views on Vulkan.
+
+![Daylight with directional shadows](shots/ocak-meshlets/daylight.png)
+
+The Solari test uses one shared far-LOD mesh for secondary rays. Correcting the meshlet material binding removed a GPU validation error. Conventional meshes showed shaded rocks with Solari. Native meshlets produced a nearly uniform blue view, so that run supplies no performance result.
+
+To repeat the lighting checks after building, run these separately.
+
+```powershell
+$env:WGPU_BACKEND = 'vulkan'
+$env:BEVY_ASSET_ROOT = $PWD.Path
+target/release/examples/coastal_meshlets.exe --daylight --shoot target/daylight
+target/release/examples/coastal_meshlets.exe --solari --shoot target/meshlet-solari
+target/release/examples/coastal_meshlets.exe --regular --solari --shoot target/regular-solari
+```
+
+A second Vulkan comparison sampled only newly delivered GPU timestamps. Mean frame times in A B B A order were 4.817, 6.214, 4.863 and 5.920 ms. Both meshlet runs again met the 60 fps average budget. [Four raw benchmark logs](measurements/ocak-meshlets)
+
+The next step is to trace the deferred depth and material data that Solari reads at a visible rock pixel.

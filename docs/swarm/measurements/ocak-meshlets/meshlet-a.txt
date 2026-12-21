@@ -1,0 +1,35 @@
+2026-12-21T15:16:09.113767Z  INFO bevy_render::renderer: AdapterInfo { name: "NVIDIA GeForce RTX 4080", vendor: 4318, device: 9988, device_type: DiscreteGpu, device_pci_bus_id: "0000:01:00.0", driver: "NVIDIA", driver_info: "610.88", backend: Vulkan, subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: Some(false), limit_bucket: None }
+2026-12-21T15:16:09.291619Z  INFO bevy_pbr::cluster: GPU clustering is supported on this device.
+2026-12-21T15:16:09.291718Z  INFO bevy_render::batching::gpu_preprocessing: GPU preprocessing is fully supported on this device.
+field frame average 6.665 ms
+field render/gpu_frame/elapsed_gpu median 0.705 ms
+field render/meshlet_material_opaque_3d_pass/elapsed_gpu median 0.078 ms
+field render/meshlet_visibility_buffer_raster/cull_first/cull_second/elapsed_gpu median 0.057 ms
+field render/meshlet_visibility_buffer_raster/cull_first/elapsed_gpu median 0.103 ms
+field render/meshlet_visibility_buffer_raster/cull_first/raster_first/elapsed_gpu median 0.193 ms
+field render/meshlet_visibility_buffer_raster/cull_first/raster_second/elapsed_gpu median 0.025 ms
+field render/meshlet_visibility_buffer_raster/cull_first/resolve/elapsed_gpu median 0.028 ms
+field render/meshlet_visibility_buffer_raster/cull_second/elapsed_gpu median 0.051 ms
+field render/meshlet_visibility_buffer_raster/elapsed_gpu median 0.480 ms
+field render/meshlet_visibility_buffer_raster/raster_first/cull_second/elapsed_gpu median 0.048 ms
+field render/meshlet_visibility_buffer_raster/raster_first/elapsed_gpu median 0.191 ms
+field render/meshlet_visibility_buffer_raster/raster_first/raster_second/elapsed_gpu median 0.022 ms
+field render/meshlet_visibility_buffer_raster/raster_first/resolve/elapsed_gpu median 0.028 ms
+field render/meshlet_visibility_buffer_raster/raster_second/elapsed_gpu median 0.024 ms
+field render/meshlet_visibility_buffer_raster/resolve/elapsed_gpu median 0.027 ms
+field GPU allocator: 183.4 MiB in use, 512.0 MiB reserved
+detail frame average 5.763 ms
+detail render/gpu_frame/elapsed_gpu median 0.783 ms
+detail render/meshlet_material_opaque_3d_pass/elapsed_gpu median 0.103 ms
+detail render/meshlet_visibility_buffer_raster/cull_first/cull_second/elapsed_gpu median 0.046 ms
+detail render/meshlet_visibility_buffer_raster/cull_first/elapsed_gpu median 0.106 ms
+detail render/meshlet_visibility_buffer_raster/cull_first/raster_first/elapsed_gpu median 0.241 ms
+detail render/meshlet_visibility_buffer_raster/cull_first/raster_second/elapsed_gpu median 0.022 ms
+detail render/meshlet_visibility_buffer_raster/cull_first/resolve/elapsed_gpu median 0.033 ms
+detail render/meshlet_visibility_buffer_raster/cull_second/elapsed_gpu median 0.050 ms
+detail render/meshlet_visibility_buffer_raster/elapsed_gpu median 0.538 ms
+detail render/meshlet_visibility_buffer_raster/raster_first/elapsed_gpu median 0.241 ms
+detail render/meshlet_visibility_buffer_raster/raster_second/elapsed_gpu median 0.023 ms
+detail render/meshlet_visibility_buffer_raster/resolve/elapsed_gpu median 0.033 ms
+detail GPU allocator: 183.4 MiB in use, 512.0 MiB reserved
+frame time average: 6.214 ms

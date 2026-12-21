@@ -1,0 +1,10 @@
+2026-12-21T15:16:13.304278Z  INFO bevy_render::renderer: AdapterInfo { name: "NVIDIA GeForce RTX 4080", vendor: 4318, device: 9988, device_type: DiscreteGpu, device_pci_bus_id: "0000:01:00.0", driver: "NVIDIA", driver_info: "610.88", backend: Vulkan, subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: Some(false), limit_bucket: None }
+2026-12-21T15:16:13.448966Z  INFO bevy_pbr::cluster: GPU clustering is supported on this device.
+2026-12-21T15:16:13.449081Z  INFO bevy_render::batching::gpu_preprocessing: GPU preprocessing is fully supported on this device.
+field frame average 4.669 ms
+field render/gpu_frame/elapsed_gpu median 0.423 ms
+field GPU allocator: 142.3 MiB in use, 512.0 MiB reserved
+detail frame average 7.172 ms
+detail render/gpu_frame/elapsed_gpu median 0.840 ms
+detail GPU allocator: 142.3 MiB in use, 512.0 MiB reserved
+frame time average: 5.920 ms
