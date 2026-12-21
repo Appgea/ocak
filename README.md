@@ -40,6 +40,13 @@ Owner, 2026-12-18: work in code and measure. Never tune by trying one look at a 
   a 4-frame `QuerySet` pool and TBDR overlap clamping (`render/gpu_frame/elapsed_gpu`). Loop time drifts up to 45%
   under shared GPU load; GPU timestamps stay steady within ~5%.
 
+## Showcase scene
+
+`examples/showcase/ocak_showcase.rs`: golden-hour villa with Solari GI, atmosphere sky, volumetric beams, CC0 PBR.
+`python ocak/showcase_assets.py` once, then
+`cargo run --release --example ocak_showcase --no-default-features --features ocak,png,free_camera`
+(add `-- --bench` or `-- --shoot DIR`). Details: `docs/swarm/ocak-showcase.md`.
+
 ## Who uses it
 
 - Constantinople's Mese slice: `sevres/tools/engine/city/bevy`, run with `--bench` and `--shoot DIR`.
