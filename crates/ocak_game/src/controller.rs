@@ -462,6 +462,9 @@ pub struct Facing {
     pub yaw: f32,
 }
 
+#[cfg(feature = "ocak_physics")]
+mod physics_contact;
+
 /// Plugin-side system: read actions, move every character, write transforms.
 pub fn drive_characters(
     time: Res<Time>,
@@ -490,53 +493,7 @@ pub fn drive_characters(
         step_character(&mut state, &input, cfg, &world, time.delta_secs());
         #[cfg(feature = "ocak_physics")]
         {
-            use bevy::ocak_physics::*;
-            let dt = time.delta_secs().min(0.1);
-            let shape = Collider::capsule(cfg.radius, (cfg.height - 2.0 * cfg.radius).max(0.0));
-            let center = Vec3::Y * (cfg.height * 0.5);
-            let filter = SpatialQueryFilter::from_excluded_entities([_entity]);
-            let ground = |feet: Vec3, distance| spatial.cast_shape(
-                &shape, feet + center + Vec3::Y * SKIN, Quat::IDENTITY, Dir3::NEG_Y,
-                &ShapeCastConfig::from_max_distance(distance), &filter,
-            ).filter(|hit| hit.normal1.y >= cfg.min_ground_normal_y());
-            if previous.grounded && let Some(hit) = ground(previous.feet, 0.04)
-                && let Ok((_, velocity)) = bodies.get(hit.entity)
-            {
-                state.feet += velocity.0 * dt;
-            }
-            let delta = state.feet - previous.feet;
-            let mut remaining = delta;
-            let mut feet = previous.feet;
-            for _ in 0..3 {
-                let Ok(direction) = Dir3::new(remaining) else { break };
-                let Some(hit) = spatial.cast_shape(
-                    &shape, feet + center, Quat::IDENTITY, direction,
-                    &ShapeCastConfig::from_max_distance(remaining.length()), &filter,
-                ) else {
-                    feet += remaining;
-                    break;
-                };
-                let travel = direction * (hit.distance - SKIN).max(0.0);
-                feet += travel;
-                remaining -= travel;
-                let inward = remaining.dot(hit.normal1).min(0.0);
-                if let Ok((body, mut velocity)) = bodies.get_mut(hit.entity)
-                    && *body == RigidBody::Dynamic && dt > 0.0
-                {
-                    let closing = (delta / dt - velocity.0).dot(-hit.normal1).max(0.0);
-                    velocity.0 -= hit.normal1 * closing;
-                }
-                if inward >= -f32::EPSILON { break; }
-                remaining -= hit.normal1 * inward;
-            }
-            state.feet = feet;
-            if state.velocity.y <= 0.0 && let Some(hit) = ground(state.feet, 0.04) {
-                state.feet.y -= hit.distance - 2.0 * SKIN;
-                state.just_landed = !previous.grounded;
-                state.grounded = true;
-                state.ground_normal = hit.normal1;
-                state.velocity.y = 0.0;
-            }
+            physics_contact::resolve(_entity, cfg, &previous, &mut state, time.delta_secs().min(0.1), &spatial, &mut bodies);
         }
         facing.yaw = turn_towards(facing.yaw, input.wish, 14.0, time.delta_secs());
         transform.translation = state.feet;
