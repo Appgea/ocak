@@ -59,6 +59,10 @@ impl AtmosphereBindGroupLayouts {
                     (5, texture_2d(TextureSampleType::default())),
                     (6, texture_2d(TextureSampleType::default())),
                     (7, sampler(SamplerBindingType::Filtering)),
+                    (3, uniform_buffer::<ViewUniform>(true)),
+                    (4, uniform_buffer::<GpuLights>(true)),
+                    (14, texture_3d(TextureSampleType::default())),
+                    (15, sampler(SamplerBindingType::Filtering)),
                     // transmittance lut storage texture
                     (
                         13,
@@ -115,6 +119,9 @@ impl AtmosphereBindGroupLayouts {
                     (8, texture_2d(TextureSampleType::default())), // transmittance
                     (9, texture_2d(TextureSampleType::default())), // multiscattering
                     (12, sampler(SamplerBindingType::Filtering)),
+                    (16, texture_2d(TextureSampleType::default())),
+                    (14, texture_3d(TextureSampleType::default())),
+                    (15, sampler(SamplerBindingType::Filtering)),
                     // sky view lut storage texture
                     (
                         13,
@@ -248,6 +255,11 @@ impl FromWorld for AtmosphereSampler {
 
 #[derive(Resource)]
 pub(crate) struct AtmosphereLutPipelines {
+    pub noise: CachedComputePipelineId,
+    pub noise_view: TextureView,
+    pub noise_sampler: Sampler,
+    pub noise_group: BindGroup,
+    pub noise_ready: core::sync::atomic::AtomicBool,
     pub transmittance_lut: CachedComputePipelineId,
     pub multiscattering_lut: CachedComputePipelineId,
     pub sky_view_lut: CachedComputePipelineId,
@@ -288,7 +300,55 @@ impl FromWorld for AtmosphereLutPipelines {
             ..default()
         });
 
+        let device = world.resource::<RenderDevice>();
+        let layout = BindGroupLayoutDescriptor::new(
+            "cloud noise",
+            &BindGroupLayoutEntries::single(
+                ShaderStages::COMPUTE,
+                texture_storage_3d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
+            ),
+        );
+        let noise_view = device
+            .create_texture(&TextureDescriptor {
+                label: Some("cloud shape and erosion"),
+                size: Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 64,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D3,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&TextureViewDescriptor::default());
+        let noise_sampler = device.create_sampler(&SamplerDescriptor {
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
+            address_mode_w: AddressMode::Repeat,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..default()
+        });
+        let noise_group = device.create_bind_group(
+            "cloud noise",
+            &pipeline_cache.get_bind_group_layout(&layout),
+            &BindGroupEntries::single(&noise_view),
+        );
+        let noise = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("cloud noise".into()),
+            layout: vec![layout],
+            shader: load_embedded_asset!(world, "cloud_noise.wesl"),
+            ..default()
+        });
         Self {
+            noise,
+            noise_view,
+            noise_sampler,
+            noise_group,
+            noise_ready: default(),
             transmittance_lut,
             multiscattering_lut,
             sky_view_lut,
@@ -388,6 +448,13 @@ pub(super) fn queue_render_sky_pipelines(
 
 #[derive(Component)]
 pub struct AtmosphereTextures {
+    pub(crate) history: CachedTexture,
+    pub(crate) history_valid: core::sync::atomic::AtomicBool,
+    history_delta: bevy_math::Vec4,
+    cloud_origin: Vec3,
+    cloud_layer: bevy_math::Vec4,
+    cloud_type: f32,
+    phase: u32,
     pub transmittance_lut: CachedTexture,
     pub multiscattering_lut: CachedTexture,
     pub sky_view_lut: CachedTexture,
@@ -395,12 +462,20 @@ pub struct AtmosphereTextures {
 }
 
 pub(super) fn prepare_atmosphere_textures(
-    views: Query<(Entity, &GpuAtmosphereSettings), With<ExtractedAtmosphere>>,
+    views: Query<
+        (
+            Entity,
+            &GpuAtmosphereSettings,
+            &ExtractedView,
+            Option<&AtmosphereTextures>,
+        ),
+        With<ExtractedAtmosphere>,
+    >,
     render_device: Res<RenderDevice>,
     mut texture_cache: ResMut<TextureCache>,
     mut commands: Commands,
 ) {
-    for (entity, lut_settings) in &views {
+    for (entity, lut_settings, view, previous) in &views {
         let transmittance_lut = texture_cache.get(
             &render_device,
             TextureDescriptor {
@@ -438,7 +513,9 @@ pub(super) fn prepare_atmosphere_textures(
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                usage: TextureUsages::STORAGE_BINDING
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
         );
@@ -457,8 +534,60 @@ pub(super) fn prepare_atmosphere_textures(
             },
         );
 
+        let enabled = lut_settings.cloud_layer.z > 0.0 && lut_settings.cloud_layer.w > 0.0;
+        let size = if enabled {
+            lut_settings.sky_view_lut_size
+        } else {
+            bevy_math::UVec2::ONE
+        };
+        let same_size = previous.filter(|p| p.history.texture.size() == size.to_extents());
+        let history = same_size.map_or_else(
+            || {
+                let texture = render_device.create_texture(&TextureDescriptor {
+                    label: Some("previous cloud sky"),
+                    size: size.to_extents(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba16Float,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                CachedTexture {
+                    default_view: texture.create_view(&default()),
+                    texture,
+                }
+            },
+            |p| p.history.clone(),
+        );
+        let cloud_origin = view.world_from_view.translation()
+            + Vec3::new(
+                lut_settings.cloud_weather.x,
+                0.0,
+                lut_settings.cloud_weather.y,
+            );
+        let mut history_delta = bevy_math::Vec4::ZERO;
+        let phase = same_size.map_or(0, |p| (p.phase + 1) % 4);
+        if let Some(p) = same_size {
+            let delta = cloud_origin - p.cloud_origin;
+            if enabled
+                && p.history_valid.load(core::sync::atomic::Ordering::Acquire)
+                && delta.length_squared() < 250.0 * 250.0
+                && p.cloud_layer == lut_settings.cloud_layer
+                && p.cloud_type == lut_settings.cloud_weather.z
+            {
+                history_delta = delta.extend((phase + 1) as f32);
+            }
+        }
         commands.entity(entity).insert({
             AtmosphereTextures {
+                history,
+                history_valid: default(),
+                history_delta,
+                phase,
+                cloud_origin,
+                cloud_layer: lut_settings.cloud_layer,
+                cloud_type: lut_settings.cloud_weather.z,
                 transmittance_lut,
                 multiscattering_lut,
                 sky_view_lut,
@@ -479,18 +608,20 @@ pub struct GpuAtmosphere {
     pub ground_albedo: Vec3,
     pub inner_radius: f32,
     pub outer_radius: f32,
+    pub cloud_shadow: u32,
     pub world_to_atmosphere: Mat4,
 }
 
 pub fn prepare_atmosphere_uniforms(
     mut commands: Commands,
-    atmospheres: Query<(Entity, &ExtractedAtmosphere)>,
+    atmospheres: Query<(Entity, &ExtractedAtmosphere, &GpuAtmosphereSettings)>,
 ) -> Result<(), BevyError> {
-    for (entity, atmosphere) in atmospheres {
+    for (entity, atmosphere, settings) in atmospheres {
         commands.entity(entity).insert(GpuAtmosphere {
             ground_albedo: atmosphere.ground_albedo,
             inner_radius: atmosphere.inner_radius,
             outer_radius: atmosphere.outer_radius,
+            cloud_shadow: u32::from(settings.cloud_layer.z > 0.0 && settings.cloud_layer.w > 0.0),
             world_to_atmosphere: atmosphere.world_to_atmosphere,
         });
     }
@@ -517,6 +648,7 @@ impl AtmosphereTransforms {
 /// to up. It may drift slightly from world-horizontal but stays camera-independent.
 #[derive(ShaderType)]
 pub struct AtmosphereTransform {
+    history_delta: bevy_math::Vec4,
     world_from_atmosphere: Mat4,
     atmosphere_from_world: Mat4,
 }
@@ -535,7 +667,7 @@ impl AtmosphereTransformsOffset {
 
 pub(super) fn prepare_atmosphere_transforms(
     views: Query<
-        (Entity, &ExtractedView, &GpuAtmosphere),
+        (Entity, &ExtractedView, &GpuAtmosphere, &AtmosphereTextures),
         (With<ExtractedAtmosphere>, With<Camera3d>),
     >,
     render_device: Res<RenderDevice>,
@@ -552,7 +684,7 @@ pub(super) fn prepare_atmosphere_transforms(
         return;
     };
 
-    for (entity, view, gpu_atmosphere) in &views {
+    for (entity, view, gpu_atmosphere, textures) in &views {
         // Camera position in atmosphere space
         let cam_world = view.world_from_view.translation();
         let cam_pos = Vec3A::from(
@@ -586,6 +718,7 @@ pub(super) fn prepare_atmosphere_transforms(
 
         commands.entity(entity).insert(AtmosphereTransformsOffset {
             index: writer.write(&AtmosphereTransform {
+                history_delta: textures.history_delta,
                 world_from_atmosphere,
                 atmosphere_from_world,
             }),
@@ -633,6 +766,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
     layouts: Res<AtmosphereBindGroupLayouts>,
     render_sky_layouts: Res<RenderSkyBindGroupLayouts>,
     atmosphere_sampler: Res<AtmosphereSampler>,
+    cloud_pipelines: Res<AtmosphereLutPipelines>,
     view_uniforms: Res<ViewUniforms>,
     lights_uniforms: Res<LightMeta>,
     atmosphere_transforms: Res<AtmosphereTransforms>,
@@ -695,6 +829,10 @@ pub(super) fn prepare_atmosphere_bind_groups(
                 (7, medium_sampler.sampler()),
                 // transmittance lut storage texture
                 (13, &textures.transmittance_lut.default_view),
+                (3, view_binding.clone()),
+                (4, lights_binding.clone()),
+                (14, &cloud_pipelines.noise_view),
+                (15, &cloud_pipelines.noise_sampler),
             )),
         );
 
@@ -737,6 +875,9 @@ pub(super) fn prepare_atmosphere_bind_groups(
                 (12, &**atmosphere_sampler),
                 // sky view lut storage texture
                 (13, &textures.sky_view_lut.default_view),
+                (16, &textures.history.default_view),
+                (14, &cloud_pipelines.noise_view),
+                (15, &cloud_pipelines.noise_sampler),
             )),
         );
 

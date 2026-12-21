@@ -23,6 +23,7 @@ use super::{
 pub fn atmosphere_luts(
     view: ViewQuery<(
         &GpuAtmosphereSettings,
+        &super::resources::AtmosphereTextures,
         &AtmosphereBindGroups,
         &DynamicUniformIndex<GpuAtmosphere>,
         &DynamicUniformIndex<GpuAtmosphereSettings>,
@@ -36,6 +37,7 @@ pub fn atmosphere_luts(
 ) {
     let (
         settings,
+        textures,
         bind_groups,
         atmosphere_uniforms_offset,
         settings_uniforms_offset,
@@ -64,6 +66,25 @@ pub fn atmosphere_luts(
 
     let command_encoder = ctx.command_encoder();
 
+    if settings.cloud_layer.z > 0.0
+        && !pipelines
+            .noise_ready
+            .load(core::sync::atomic::Ordering::Acquire)
+    {
+        let Some(pipeline) = pipeline_cache.get_compute_pipeline(pipelines.noise) else {
+            return;
+        };
+        let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("cloud noise generation"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &pipelines.noise_group, &[]);
+        pass.dispatch_workgroups(16, 16, 16);
+        pipelines
+            .noise_ready
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
     let mut luts_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some("atmosphere_luts"),
         timestamp_writes: None,
@@ -86,6 +107,8 @@ pub fn atmosphere_luts(
         &[
             atmosphere_uniforms_offset.index(),
             settings_uniforms_offset.index(),
+            view_uniforms_offset.offset,
+            lights_uniforms_offset.offset,
         ],
     );
 
@@ -142,6 +165,17 @@ pub fn atmosphere_luts(
 
     dispatch_2d(&mut luts_pass, settings.aerial_view_lut_size.xy());
     pass_span.end(&mut luts_pass);
+    drop(luts_pass);
+    if settings.cloud_layer.z > 0.0 && settings.cloud_layer.w > 0.0 {
+        command_encoder.copy_texture_to_texture(
+            textures.sky_view_lut.texture.as_image_copy(),
+            textures.history.texture.as_image_copy(),
+            textures.history.texture.size(),
+        );
+        textures
+            .history_valid
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
 }
 
 pub fn render_sky(

@@ -941,6 +941,14 @@ color *= (*light).color.rgb * texture_sample;
 
     // Apply atmospheric effects
     color *= transmittance * sun_visibility;
+    if atmosphere.cloud_shadow != 0u && light_id == 0u && L.y > 0.01 {
+        let ground = P.xz - L.xz * (r-atmosphere.inner_radius) / L.y;
+        let uv = (ground-view_bindings::view.world_position.xz)/32000.0 + 0.5;
+        let fade = saturate((0.5-max(abs(uv.x-0.5),abs(uv.y-0.5)))*16.0);
+        let shadow = textureSampleLevel(view_bindings::atmosphere_transmittance_texture,
+            view_bindings::atmosphere_transmittance_sampler, uv, 0.0).a;
+        color *= mix(1.0,shadow,fade);
+    }
 }
 
     return color;

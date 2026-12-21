@@ -1,5 +1,6 @@
 import package::atmosphere::{
-    bindings::settings,
+    bindings::{settings, view, lights},
+    clouds::density,
     functions::{
         sample_density_lut, get_local_r, max_atmosphere_distance,
         MIDPOINT_RATIO, ABSORPTION_DENSITY, SCATTERING_DENSITY
@@ -22,7 +23,22 @@ fn main(@builtin(global_invocation_id) idx: vec3<u32>) {
     let optical_depth = ray_optical_depth(r_mu.x, r_mu.y, settings.transmittance_lut_samples);
     let transmittance = exp(-optical_depth);
 
-    textureStore(transmittance_lut_out, idx.xy, vec4(transmittance, 1.0));
+    var shadow = 1.0;
+    let layer = settings.cloud_layer;
+    if layer.z > 0.0 && layer.w > 0.0 && lights.n_directional_lights > 0u {
+        let sun = lights.directional_lights[0].direction_to_light;
+        if sun.y > 0.01 {
+            let origin = view.world_position.xz + (uv-0.5)*32000.0;
+            let ds = layer.y/(12.0*sun.y);
+            var optical_depth_cloud = 0.0;
+            for(var i=0; i<12; i++) {
+                let t = layer.x/sun.y + (f32(i)+0.5)*ds;
+                optical_depth_cloud += density(vec3(origin.x,0.0,origin.y)+sun*t);
+            }
+            shadow = exp(-optical_depth_cloud*ds*layer.z*0.004);
+        }
+    }
+    textureStore(transmittance_lut_out, idx.xy, vec4(transmittance, shadow));
 }
 
 /// Compute the optical depth of the atmosphere from the ground to the top atmosphere boundary
