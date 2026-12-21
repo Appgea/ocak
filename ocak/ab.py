@@ -20,6 +20,9 @@ import tempfile
 import time
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
 REPO = 'https://github.com/Appgea/ocak'
 if sys.platform == 'win32':
     cache_root = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local'))
@@ -70,8 +73,6 @@ def build(crate: Path, target: Path) -> dict:
 
 
 def pixels(path):
-    from PIL import Image
-    import numpy as np
     with Image.open(path) as image:
         return np.asarray(image.convert('RGB'), dtype=np.float32) / 255
 
@@ -94,13 +95,12 @@ def run(exe: str, cwd: Path, shots: Path, env: dict, args: list) -> dict:
         if sd < BLANK_SD:
             sys.exit(f'{exe} drew a blank {p.name}, so its frame time is void:\n' + r.stderr[-3000:])
     gm = re.search(r'gpu frame: ([\d.]+) ms', r.stdout)
-    passes = {k: float(v) for k, v in re.findall(r'^gpu pass ([^:]+): ([\d.]+) ms$', r.stdout, re.M) if k != 'total'}
+    passes = {k: float(v) for k, v in re.findall(r'^gpu pass ([^:\n]+): ([\d.]+) ms$', r.stdout, re.M) if k != 'total'}
     adapter = re.search(r'^gpu adapter: (.+)$', r.stdout, re.M)
     return {'adapter': adapter.group(1) if adapter else None, 'frame_ms': float(m.group(1)), 'gpu_ms': float(gm.group(1)) if gm else None, 'passes': passes}
 
 
 def diff(a: Path, b: Path) -> dict:
-    import numpy as np
     views = {p.name for p in a.glob('*.png')}
     other = {p.name for p in b.glob('*.png')}
     if views != other:
@@ -132,6 +132,8 @@ def main() -> None:
     o = ap.parse_args(argv[:cut])
     rest = argv[cut + 1:]
     product = o.product.resolve()
+    if any('=' not in pair or not pair.split('=', 1)[0] for pair in o.env):
+        ap.error('--env needs KEY=VALUE')
     env = dict(kv.split('=', 1) for kv in o.env)
     if o.runs < 1:
         ap.error('--runs must be positive')
@@ -142,7 +144,6 @@ def main() -> None:
 
 
 def compare(product, cache, work, o, env, rest):
-
     sides = {}
     for side, engine in (('A', o.a), ('B', o.b)):
         if engine == 'stock':
@@ -150,11 +151,13 @@ def compare(product, cache, work, o, env, rest):
         else:
             crate = work / f'src-{side}'
             on_ocak(product, crate, engine)
-        sides[side] = {'engine': engine, **build(crate, cache / ('target-' + hashlib.sha256(engine.encode()).hexdigest()[:12]))}
+        target = cache / ('target-' + hashlib.sha256(engine.encode()).hexdigest()[:12])
+        sides[side] = {'engine': engine, **build(crate, target)}
     order = ['A', 'B', 'B', 'A'] * (o.runs // 2) + ['A', 'B'] * (o.runs % 2)
     samples = {'A': [], 'B': []}
     for side in order:
-        samples[side].append(run(sides[side]['exe'], product, work / f'shots-{side}', env, rest))
+        shots = work / f'shots-{side}-{len(samples[side])}'
+        samples[side].append(run(sides[side]['exe'], product, shots, env, rest))
     for side in sides:
         adapters = {s['adapter'] for s in samples[side]}
         if len(adapters) > 1:
@@ -176,8 +179,13 @@ def compare(product, cache, work, o, env, rest):
                 for k in pkeys
             }
     a, b = sides['A']['frame_ms_median'], sides['B']['frame_ms_median']
+    if sides['A']['adapter'] != sides['B']['adapter'] and all(s['adapter'] for s in sides.values()):
+        sys.exit('A and B used different GPU adapters or backends')
+    pairs = [diff(work / f'shots-A-{i}', work / f'shots-B-{i}') for i in range(o.runs)]
+    if any(pair.keys() != pairs[0].keys() for pair in pairs):
+        sys.exit('view names changed between runs')
     out = {'product': str(product), 'order': order, 'A': sides['A'], 'B': sides['B'],
-           'frame_change': round((b - a) / a, 4), 'images': diff(work / 'shots-A', work / 'shots-B')}
+           'frame_change': round((b - a) / a, 4), 'images': pairs[-1], 'image_pairs': pairs}
     if 'gpu_ms_median' in sides['A'] and 'gpu_ms_median' in sides['B']:
         ga, gb = sides['A']['gpu_ms_median'], sides['B']['gpu_ms_median']
         out['gpu_change'] = round((gb - ga) / ga, 4)
