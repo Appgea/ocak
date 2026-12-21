@@ -276,6 +276,10 @@ fn main() {
     if let Some(list) = value("--scenes") {
         let names: Vec<&str> = list.split(',').collect();
         all.retain(|s| names.contains(&s.name));
+    } else {
+        // The underwater scene is not finished (the atmosphere breaks below sea level), so it
+        // only runs when asked for by name.
+        all.retain(|s| !s.underwater);
     }
     let run = Run {
         mode,

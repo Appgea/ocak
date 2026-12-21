@@ -1,6 +1,6 @@
 # ocak-ocean: an FFT ocean for Ocak
 
-**Outcome:** a real-time ocean (Tessendorf FFT, three cascades, JONSWAP waves) with sun glitter, foam, a shore, an overcast storm, an underwater view, and a CPU `height_at` that matches the GPU to 7 cm RMS. The whole GPU frame at 1080p is about 1.8 ms on the RTX 4080.
+**Outcome:** a real-time ocean (Tessendorf FFT, three cascades, JONSWAP waves) with sun glitter, foam, a shore, an overcast storm, and a CPU `height_at` that matches the GPU to 6 cm RMS. The whole GPU frame at 1080p is 1.9 ms on a quiet RTX 4080. An underwater view exists but is not finished (see Unfinished).
 
 ## What a stranger can do now
 
@@ -15,7 +15,7 @@
 export CARGO_BUILD_JOBS=6 RUSTC_WRAPPER=sccache
 cargo build --release --example ocak_ocean --no-default-features --features ocak,png,free_camera
 export BEVY_ASSET_ROOT="$(pwd -W)"
-./target/release/examples/ocak_ocean.exe                      # fly around, keys 1-7 pick a scene, Space pauses
+./target/release/examples/ocak_ocean.exe                      # fly around, keys 1-6 pick a scene, Space pauses
 ./target/release/examples/ocak_ocean.exe --shoot OUT_DIR      # one PNG per scene, then exits
 ./target/release/examples/ocak_ocean.exe --bench --size 1920x1080   # prints frame times and GPU pass times, then exits
 ./target/release/examples/ocak_ocean.exe --verify --scenes boat     # CPU sea vs GPU sea
@@ -24,7 +24,7 @@ export BEVY_ASSET_ROOT="$(pwd -W)"
 Other flags: `--scenes calm_noon,stormy`, `--size 1280x720`, `--msaa 0|4`, `--no-ocean`.
 `BEVY_ASSET_ROOT` points the example at the repo's `assets/` folder when run from `target/`.
 
-Scenes: `calm_noon`, `stormy`, `golden_hour`, `boat`, `shore`, `underwater`, `swell_low_sun`.
+Scenes: `calm_noon`, `stormy`, `golden_hour`, `boat`, `shore`, `swell_low_sun`. The unfinished `underwater` scene only runs when named: `--scenes underwater`.
 
 ## Pictures
 
@@ -34,24 +34,27 @@ All in `docs/swarm/shots/ocak-ocean/`, 1280x720.
 - `02_stormy.png`: 23 m/s wind, heavy cloud, whitecaps.
 - `03_golden_hour.png`: sun 5 degrees above the horizon, glitter path.
 - `04_boat.png`: boat riding the swell, its shadow on the water.
-- `05_shore.png`: island, depth colour, shore foam.
-- `06_underwater.png`: looking up through the surface.
-- `07_swell_low_sun.png`: 13 m/s wind, low sun.
+- `05_shore.png`: island, depth colour, glitter.
+- `06_swell_low_sun.png`: 13 m/s wind, low sun.
+
+(960x540 palette PNGs of the 1280x720 renders, to keep the repo small.)
 
 ## Numbers
 
-Measured on this PC with other agents running, so wall-clock frame time is noisy. GPU times come from timestamp queries (`--bench`).
+Measured on this PC while other agents were rendering. GPU times come from timestamp queries (`--bench --size 1920x1080`, MSAA 4x). When the GPU is shared the numbers climb, so both are shown.
 
-- 1080p, MSAA 4x, whole GPU frame (`render/gpu_frame`): about 1.8 ms. Target was under 2.5 ms.
-- Ocean simulation (spectrum, 12 FFTs of 256x256, foam, textures): 0.066 ms.
-- Ocean mip chain: 0.026 ms.
-- Main opaque pass, which holds the ocean surface and the boat: 0.31 to 0.36 ms.
-- Atmosphere LUTs 0.2 ms, sky 0.06 ms, environment map 0.55 ms (not ocean cost).
+- Whole GPU frame (`render/gpu_frame`), GPU quiet (calm_noon, swell_low_sun): 1.9 ms. An earlier quiet run read 1.75 to 1.8 ms. Target was under 2.5 ms.
+- Same scenes while other agents hammered the GPU (stormy, golden_hour, boat, shore): 5.2 to 6.1 ms. The ocean cost did not change, the GPU was shared.
+- Ocean simulation (spectrum, 12 FFTs of 256x256, foam, textures), quiet: 0.064 ms. Shared: 0.34 to 1.3 ms.
+- Ocean mip chain: 0.025 ms.
+- Main opaque pass, which holds the ocean surface and the boat: 0.23 to 0.38 ms.
+- Atmosphere LUTs 0.2 to 0.4 ms, sky 0.06 ms, light probes 0.4 ms (not ocean cost).
+- Wall-clock frame time (noisy, other agents): 2.9 to 7.4 ms per scene, 4.6 ms average.
 
 CPU against GPU (`--verify`, 4000 random points in a 1 km square, wind 10 m/s):
 
 - Significant wave height read from the GPU texture: 2.387 m. The JONSWAP formula says 2.367 m. So the spectrum and FFT scale are right.
-- Height error of the CPU copy against the GPU: 0.07 m RMS, 0.30 m worst. The CPU runs only the long waves (128x128 on the biggest cascade, 64x64 on the second, none on the smallest), so it misses the short chop. That is under 3% of the wave height.
+- Height error of the CPU copy against the GPU: 0.064 m RMS, 0.30 m worst. The CPU runs only the two long cascades at 128x128 and skips the 40 m one, so it misses the short chop. That is under 3% of the wave height.
 
 ## How it works
 
@@ -78,10 +81,10 @@ Ideas used:
 
 ## Unfinished
 
-- The CPU copy skips the 40 m cascade. Add a 128x128 second cascade for 2 cm accuracy, at about 1 ms more CPU.
+- The CPU copy skips the 40 m cascade. Making the second cascade 128x128 only moved the error from 7.0 to 6.4 cm, so the rest is the 40 m cascade. Adding it would cost about 1 ms of CPU.
+- The underwater scene (camera 4 m under the surface, looking up) does not render right. The surface shader has a Snell window and total internal reflection, but Bevy's atmosphere breaks when the camera is below sea level: the sky pass multiplies everything toward black or beige. I moved the planet 60 m down for that scene and it did not help. Probably needs the atmosphere skipped for that camera and a simple underwater fog instead. The shader branch is untested for looks.
 - No wake, bow spray, rain, or objects pushing foam. Foam only comes from the waves and the shore.
 - The shore is a depth map, not a real contact test. Water does not refract the sea floor. A strong shore break would need a depth-buffer pass in the transparent phase.
-- Underwater has no light shafts, caustics, or fog on objects. Only the surface and a flat volume colour.
 - Overcast is faked with a grey scattering term in the atmosphere, not real clouds. Another agent (ocak-clouds) is on clouds.
 - No temporal anti-aliasing: the ocean skips the prepass, so TAA has no depth for it. MSAA 4x is used.
 - The boat is a rough lofted hull with a slab sail.
