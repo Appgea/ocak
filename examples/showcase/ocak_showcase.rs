@@ -996,6 +996,7 @@ fn drive_views(
     time: Res<Time<Real>>,
     diagnostics: Res<DiagnosticsStore>,
     cam: Single<(&mut Transform, &mut Exposure, &mut Projection), With<Camera3d>>,
+    pending: Query<(), (With<WorldAssetRoot>, Without<Children>)>,
     mut commands: Commands,
 ) {
     let Some(target) = target else { return };
@@ -1018,6 +1019,11 @@ fn drive_views(
             return;
         }
         apply_view(&VIEWS[args.views[st.idx]], &mut cam);
+        return;
+    }
+    // Big glTF trees load slowly. Do not start counting warm-up until all of them are in.
+    if !pending.is_empty() {
+        st.frame = 0;
         return;
     }
     let warm = if st.idx == 0 { args.first_warmup } else { args.warmup };
