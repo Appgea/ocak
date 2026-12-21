@@ -10,10 +10,12 @@ fn density(pos: vec3<f32>) -> f32 {
     let h = (pos.y-layer.x)/layer.y;
     if h <= 0.0 || h >= 1.0 { return 0.0; }
     let p = vec3(pos.x+settings.cloud_weather.x, pos.y, pos.z+settings.cloud_weather.y);
+    // A horizontal slice controls regional coverage and cloud type.
     let weather = textureSampleLevel(noise, periodic, vec3(p.xz/58000.0,0.31),0.0);
     let tower = saturate(settings.cloud_weather.z + weather.b*0.4-0.2);
     let cap = mix(0.35,1.0,tower);
     let profile = smoothstep(0.0,0.11,h)*(1.0-smoothstep(0.25*cap,cap,h));
+    // Bend the large cloud bodies before eroding their edges at smaller scales.
     let warp = textureSampleLevel(noise, periodic, p/7300.0, 0.0).gba;
     let shape = textureSampleLevel(noise, periodic, p/14200.0 + 0.085*warp, 0.0);
     let detail = textureSampleLevel(noise, periodic, p/2400.0, 0.0);
@@ -48,6 +50,7 @@ fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>, limit: f32) -> vec4
         direct = light.color.rgb*sample_transmittance_lut(r,sun.y)*smoothstep(-0.02,0.01,sun.y);
         ambient = light.color.rgb*sample_multiscattering_lut(r,sun.y);
     }
+    // A broad backward lobe lights the underside. The forward lobe lights the rim.
     let phase = mix(hg(dot(ray,sun),-0.23),hg(dot(ray,sun),0.76),0.78);
     var tr = 1.0;
     var radiance = vec3(0.0);
@@ -65,7 +68,9 @@ fn cloud_sky(cam: vec3<f32>, ray: vec3<f32>, sky: vec3<f32>, limit: f32) -> vec4
             }
             tau *= layer.z*0.004;
             let sky_visibility = mix(0.28,1.25,smoothstep(0.0,0.65,(p.y-layer.x)/layer.y));
-            let source = ambient*sky_visibility + direct*(phase*exp(-tau)+0.046*exp(-tau*0.45)+0.018*exp(-tau*0.18))*(1.0-0.45*exp(-extinction*300.0));
+            let scattering = phase*exp(-tau) + 0.046*exp(-tau*0.45) + 0.018*exp(-tau*0.18);
+            let powder = 1.0 - 0.45*exp(-extinction*300.0);
+            let source = ambient*sky_visibility + direct*scattering*powder;
             let opacity = 1.0-exp(-extinction*ds);
             radiance += tr*opacity*source;
             tr *= 1.0-opacity;

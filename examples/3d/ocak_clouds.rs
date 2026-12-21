@@ -33,7 +33,9 @@ struct Study {
     seconds: f64,
     waiting: bool,
     clear: bool,
+    sky_width: u32,
     gpu: BTreeMap<String, Vec<f64>>,
+    gpu_by_view: [BTreeMap<String, Vec<f64>>; 4],
 }
 
 fn main() {
@@ -50,6 +52,16 @@ fn main() {
             dir,
             bench: args.iter().any(|a| a == "--bench"),
             clear: args.iter().any(|a| a == "--clear"),
+            sky_width: args
+                .iter()
+                .position(|a| a == "--sky-width")
+                .map_or(640, |i| {
+                    args.get(i + 1)
+                        .and_then(|v| v.to_str())
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .expect("--sky-width requires a pixel count")
+                        .clamp(128, 2048)
+                }),
             ..default()
         })
         .add_plugins(DefaultPlugins.set(RenderPlugin {
@@ -107,11 +119,19 @@ fn setup(
     ));
     commands.spawn((
         Mesh3d(meshes.add(foothills())),
-        MeshMaterial3d(materials.add(Color::srgb(0.27, 0.31, 0.21))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.27, 0.31, 0.21),
+            perceptual_roughness: 0.98,
+            reflectance: 0.18,
+            ..default()
+        })),
     ));
     let mut camera = commands.spawn((
         Camera3d::default(),
-        AtmosphereSettings::default(),
+        AtmosphereSettings {
+            sky_view_lut_size: UVec2::new(study.sky_width, study.sky_width / 2),
+            ..default()
+        },
         AtmosphereEnvironmentMapLight::default(),
         Projection::Perspective(PerspectiveProjection {
             far: 90000.0,
@@ -175,6 +195,12 @@ fn run(
                     println!("gpu pass {name}: {median:.4} ms");
                 }
             }
+            for (scene, passes) in NAMES.iter().zip(&mut study.gpu_by_view) {
+                for (pass, samples) in passes {
+                    samples.sort_by(f64::total_cmp);
+                    println!("view {scene} {pass}: {:.4} ms", samples[samples.len() / 2]);
+                }
+            }
         }
         exit.write(AppExit::Success);
         return;
@@ -223,6 +249,16 @@ fn run(
                 && let Some(value) = d.value()
             {
                 study.gpu.entry(name.to_string()).or_default().push(value);
+                if matches!(
+                    name,
+                    "gpu_frame" | "atmosphere_luts" | "render_sky" | "main_opaque_pass_3d"
+                ) {
+                    let view = study.view;
+                    study.gpu_by_view[view]
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(value);
+                }
             }
         }
     }
