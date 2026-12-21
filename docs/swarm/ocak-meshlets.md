@@ -1,42 +1,72 @@
-# Coastal meshlets
+﻿# Coastal meshlets
 
-The scene places 103,291,680 source triangles across 80 copies of a coastal rock scan. The source count describes the scene before visibility and detail selection.
+The RTX 4080 rendered a 103,291,680-source-triangle rock field at 1080p in 6.29 and 8.06 ms per frame on Vulkan. Both measured averages met the 16.67 ms budget for 60 fps.
 
-Decided: use one shared scan and the same camera transforms, texture and sun for both renderers. The conventional renderer picks one of three meshes per patch according to camera distance. The meshlet renderer chooses detail within each patch.
+![Coastal rock field](shots/ocak-meshlets/field.png)
+
+## What you can run
+
+Bake a CC0 scan into a native meshlet asset, place 80 instances in a scene, and compare two cameras against whole-patch LODs. Both renderers use the same transforms, 1K texture, 22,000-lux sun and ambient light. The grid exposes the scan boundaries and gaps. It is a geometry test scene.
+
+The source scan has 1,291,146 triangles. Both conventional LODs were generated from it, with 129,113 and 21,569 triangles. Conventional rendering uses the full mesh within 8 m of each patch origin, the middle LOD within 24 m and the far LOD beyond that. The native meshlet bake is 33,985,158 bytes. All instances share the asset. The source count includes distant and hidden triangles.
+
+Decided: use one shared scan and identical cameras so each renderer faces the same geometry. The scan comes from Rob Tuytel and Rico Cilliers. [Poly Haven scan](https://polyhaven.com/a/coast_land_rocks_02) | [CC0 license](https://polyhaven.com/license)
 
 ## Reproduce on Windows
 
-Run these PowerShell commands from the repository root with Python, Node.js, Rust, sccache and the Windows build tools available.
+From the repository root, with Rust, MSVC, sccache, Python, Pillow and Node.js available, run the following in PowerShell. These measurements used release builds with the PBR crate at optimization level 1 to fit shared system memory. GPU shader sources were identical in both modes.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '6'
 $env:RUSTC_WRAPPER = 'sccache'
-python ocak/meshlets/prepare.py
-cargo build --release --example coastal_meshlets --no-default-features --features ocak,meshlet,png
-$env:BEVY_ASSET_ROOT = (Get-Location).Path
-$env:WGPU_BACKEND = 'vulkan'
-target/release/examples/coastal_meshlets.exe --bench --shoot target/shots/meshlet
-target/release/examples/coastal_meshlets.exe --regular --bench --shoot target/shots/regular
+python ocak/meshlets/prepare.py --fetch-only
+$scan = 'assets/ocak_meshlets/coast_land_rocks_02'
+npx --yes gltfpack@1.3.0 -i "$scan.gltf" -o assets/ocak_meshlets/mid.glb -noq -si 0.1
+npx --yes gltfpack@1.3.0 -i "$scan.gltf" -o assets/ocak_meshlets/far.glb -noq -si 0.01
+cargo build --config profile.release.package.bevy_pbr.opt-level=1 --release --no-default-features --features ocak,meshlet,meshlet_processor,png --example bake_meshlet --example coastal_meshlets
+target/release/examples/bake_meshlet.exe "$scan.gltf" "$scan.meshlet_mesh"
+python ocak/meshlets/compare.py vulkan
 ```
 
-The source has 1,291,146 triangles. The two generated whole-patch LODs have 129,113 and 21,569 triangles. All instances share the meshes. No scan downloads or build products are committed. The scan comes from Rob Tuytel and Rico Cilliers. [Poly Haven scan](https://polyhaven.com/a/coast_land_rocks_02) | [CC0 license](https://polyhaven.com/license)
+The comparison writes two 1920 by 1080 PNGs and a timestamp log per run under target/coastal-comparison/vulkan. For a standard build, prepare.py without arguments also downloads, simplifies and bakes the source in one command.
 
-## Verification
+## RTX 4080 results
 
-The source download and both conventional LOD conversions ran on Windows. GPU performance, pictures and backend compatibility are pending verification.
+Windows 11, NVIDIA driver 610.88, Vulkan. Each camera warmed up for 32 frames and sampled 60 frames. Runs were sequential. GPU numbers are medians, in milliseconds. Wall time includes a blocking device poll each frame. Averages do not establish a minimum frame rate.
 
-To collect two timed runs of each renderer in A B B A order, install Pillow and run `python ocak/meshlets/compare.py vulkan` or `python ocak/meshlets/compare.py dx12`. It keeps each run's log and two full-resolution images under `target/coastal-comparison`. It rejects flat captures and missing GPU frame timestamps. Add `--solari` to a direct showcase invocation to test the far LOD as secondary-ray geometry.
+| Run order | Field GPU | Detail GPU | Mean wall time across both views |
+|---|---:|---:|---:|
+| Regular A | 1.028 | 1.033 | 8.499 |
+| Meshlet A | 0.771 | 1.337 | 6.289 |
+| Meshlet B | 0.769 | 0.870 | 8.062 |
+| Regular B | 0.586 | 1.274 | 8.072 |
 
-## Stock example on the RTX 4080
+Meshlet B pass medians, in GPU milliseconds:
 
-The release build of the stock meshlet example opened its window on Vulkan with NVIDIA driver 610.88. The DX12 build selected the same card with the Windows SDK DXC compiler. Initialization failed at binding 7 of the meshlet raster layout. wgpu reported "Atomic access to storage textures with format R64Uint is not supported." This was an actual device run on each backend. The Vulkan window launch alone does not establish image quality or speed.
+| View | First cull | Second cull | First raster | Second raster | Resolve |
+|---|---:|---:|---:|---:|---:|
+| Field | 0.112 | 0.057 | 0.211 | 0.026 | 0.030 |
+| Detail | 0.120 | 0.058 | 0.265 | 0.026 | 0.037 |
 
-## Unfinished
+wgpu reported 183.4 MiB allocated for meshlets and 142.3 MiB for conventional LODs. Each reserved 512 MiB. These figures cover the GPU allocator. Run-to-run variation prevents a clear overall speed ranking.
 
-The stock release executable linked. The custom baker and showcase did not complete their release build on this PC. Both the Microsoft linker and a subsequent LLVM retry stopped with exit code 0xffffffff. The cause was not established. The repeated release build produced the native baker. It converted the full scan to a 33,985,158-byte meshlet asset on this PC. No showcase image, per-pass GPU time, VRAM figure, close-up quality difference or 60 fps result was obtained. Solari and the showcase daylight settings remain untested.
+## What changes in the picture
 
-The next step is to finish the baker and showcase release build when the PC is available, then run the Vulkan comparison above. Inspect both views before interpreting the timings. DX12 meshlets also need a supported atomic visibility-buffer path.
+![Meshlet close view](shots/ocak-meshlets/detail.png)
 
-The repeated Vulkan run rendered both rows of bunnies, including cluster colors and directional shadows, at 1280 by 720. The picture below is reduced to 960 by 540. It shows the stock example only.
+The pairs below are native-resolution crops. Conventional LODs are on the left and meshlets on the right. The foreground rock in the field crop has a smoother top and fewer recesses on the left. The hash of light and dark facets remains visible on the right. Both renderers keep substantial detail near the camera.
 
-![Stock meshlet example on Vulkan](shots/ocak-meshlets/stock-vulkan.png)
+![Field crop, regular at left and meshlets at right](shots/ocak-meshlets/field-crop.png)
+![Close crop, regular at left and meshlets at right](shots/ocak-meshlets/detail-crop.png)
+
+Each crop is 224 by 160 pixels per side. The crops start at (240,592) in the field and (48,304) in the detail view. They were selected for high pixel difference. They show local differences rather than a whole-image quality score.
+
+## Backend checks
+
+The stock meshlet example rendered both rows of bunnies, cluster colors and directional shadows on Vulkan at 1280 by 720.
+
+![Stock example on Vulkan](shots/ocak-meshlets/stock-vulkan.png)
+
+DX12 selected the same RTX 4080 using the Windows SDK DXC compiler. Initialization failed at binding 7 of the meshlet raster layout. wgpu reported "Atomic access to storage textures with format R64Uint is not supported." A supported DX12 visibility-buffer path is still needed.
+
+The first Solari test found a material bind-group slot mismatch in the meshlet prepass. Measurements above use direct and ambient lighting. The next verification is the same scene with Solari and a shared far-LOD secondary-ray proxy.
