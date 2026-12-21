@@ -73,4 +73,14 @@ The following pairs use the same camera, geometry, material, four-tap filter and
 ![Character feet](shots/ocak-shadows/vsm-feet.png)
 ![Distant building shadows](shots/ocak-shadows/vsm-distant.png)
 
+A camera move can change the appearance of a shadow even when every cached page is correct. The following strips project the same 51,200 points on the house wall into both views. The last panel magnifies the absolute RGB difference eight times. The 2k map gave a mean change of 0.253 on the 0–255 scale. The sharper virtual map gave 2.751. The 95th percentiles were 1.437 and 20.325 respectively. These residuals include image sampling and reprojection error. This test gives no evidence that the sharper map reduces shimmer.
+
+![Dense-map wall after camera reprojection](shots/ocak-shadows/dense-motion.png)
+![Virtual-map wall after camera reprojection](shots/ocak-shadows/vsm-motion.png)
+
+```powershell
+python ocak/shadow_motion.py target/dense-A --out target/dense-motion.png
+python ocak/shadow_motion.py target/virtual-B --out target/virtual-motion.png
+```
+
 The prototype currently targets this fixture and one fixed sun. It instances the scene once per dirty page and reads page requests back to the CPU when the camera or figure moves. It has no production PBR integration, rotating-sun invalidation, streaming or animated foliage. The next step is GPU-side page allocation and per-page caster culling before considering a game default.
