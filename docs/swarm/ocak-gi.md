@@ -69,3 +69,5 @@ At 1920 by 1080 the window room took 1.70, 3.49, 3.52 and 1.98 ms in the no-GI, 
 
 The next step is a local reflection capture for polished materials. The metal-room strip shows exactly where diffuse-only lighting loses the floor and sphere reflections. Performance on integrated GPUs and Apple Silicon remains unmeasured.
 
+
+The daylight preset rendered both 640 by 360 views with Solari inactive. The arcade becomes darker under the roof. The probe tracer currently treats rays escaping to the sky as black, so the outdoor preset can underlight shade. [Daylight comparison](shots/ocak-gi/daylight.png).
