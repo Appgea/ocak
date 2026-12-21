@@ -45,7 +45,7 @@ Owner, 2026-12-18: work in code and measure. Never tune by trying one look at a 
 From the checkout root in PowerShell, install the image comparison libraries and run a same-engine control:
 
 ```powershell
-$env:CARGO_BUILD_JOBS = '8'
+$env:CARGO_BUILD_JOBS = '6'
 $env:RUSTC_WRAPPER = 'sccache'
 $env:OCAK_AB_CACHE = "$PWD/target/ab-cache"
 python -m pip install Pillow numpy

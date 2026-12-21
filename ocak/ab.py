@@ -59,11 +59,11 @@ def on_ocak(src: Path, dst: Path, rev: str) -> None:
 
 def build(crate: Path, target: Path) -> dict:
     t = time.perf_counter()
-    r = subprocess.run(['cargo', 'build', '--release', '--bins', '--message-format', 'json-render-diagnostics'], cwd=crate,
+    r = subprocess.run([shutil.which('cargo') or 'cargo', 'build', '--release', '--bins', '--message-format', 'json-render-diagnostics'], cwd=crate,
                        env={**os.environ, 'CARGO_TARGET_DIR': str(target)}, capture_output=True, text=True, encoding='utf-8', errors='replace')
     if r.returncode:
         sys.exit(f'build failed in {crate}:\n' + '\n'.join(r.stderr.splitlines()[-30:]))
-    bins = [Path(msg['executable']) for line in r.stdout.splitlines()
+    bins = [Path(msg['executable']) for line in r.stdout.splitlines() if line.startswith('{')
             if (msg := json.loads(line)).get('reason') == 'compiler-artifact'
             and msg.get('executable') and 'bin' in msg['target']['kind']]
     if len(bins) != 1:

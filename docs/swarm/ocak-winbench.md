@@ -1,11 +1,11 @@
-﻿# Windows GPU benchmark
+# Windows GPU benchmark
 
 Ocak measures Solari passes on Vulkan and raster passes on DX12 on the RTX 4080.
 
 From the checkout root in PowerShell:
 
 ```powershell
-$env:CARGO_BUILD_JOBS = '8'
+$env:CARGO_BUILD_JOBS = '6'
 $env:RUSTC_WRAPPER = 'sccache'
 python -m pip install Pillow numpy
 python ocak/ab.py ocak/bench --a stock --b stock --env WGPU_BACKEND=vulkan
