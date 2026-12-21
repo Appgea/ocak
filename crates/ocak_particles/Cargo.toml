@@ -1,0 +1,14 @@
+[package]
+name = "ocak_particles"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan", "dx12"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
