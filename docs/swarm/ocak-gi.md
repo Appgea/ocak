@@ -25,7 +25,7 @@ Decided: keep Bevy's three filtered texture samples per shaded pixel. Update one
 
 Bevy already has irradiance volumes for baked directional diffuse light, local reflection probes and environment maps for image-based lighting, screen-space ambient occlusion for contact darkening, and screen-space reflections for visible glossy detail. The missing piece for this approach was an in-engine source of changing irradiance.
 
-Lumen combines screen traces with a world-space representation and a cache of surface material. Godot SDFGI traces a distance field. VoxelGI and Brixelizer also invest in scene representation. DDGI stores visibility as well as irradiance at probes. This implementation traces boxes and ellipsoids directly, keeps a temporal average, and reuses the existing six-direction ambient-cube atlas. It omits distance moments, probe relocation, SDF construction and screen-space GI. [Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) · [Godot SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) · [DDGI](https://jcgt.org/published/0008/02/01/) · [Brixelizer](https://gpuopen.com/fidelityfx-brixelizer/).
+Lumen combines screen traces with a world-space representation and a cache of surface material. Godot SDFGI traces a distance field. VoxelGI and Brixelizer also invest in scene representation. DDGI stores visibility as well as irradiance at probes. This implementation traces boxes and ellipsoids directly, keeps a temporal average, and reuses the existing six-direction ambient-cube atlas. It omits distance moments, probe relocation, SDF construction and screen-space GI. [Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) Â· [Godot SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) Â· [DDGI](https://jcgt.org/published/0008/02/01/) Â· [Brixelizer](https://gpuopen.com/fidelityfx-brixelizer/).
 
 ## Reproduce
 
@@ -40,7 +40,7 @@ python ocak/gi_compare.py $exe target/gi-vulkan
 python ocak/gi_compare.py $exe target/gi-dx12 --backend dx12
 ```
 
-Each raster run disables the ray-query device feature and checks the resulting device. The switch `--solari` selects the stock realtime ray tracer. The switch `--reference` runs the hardware path tracer. The comparison script uses the reference harness's converged 320 × 192 PNGs from commit `f3a1d6c7d`. All captures use the same procedural room, camera, projection, exposure and display transform. The sun uses raster shadow maps in the two raster runs. No downloaded scene assets are needed.
+Each raster run disables the ray-query device feature and checks the resulting device. The switch `--solari` selects the stock realtime ray tracer. The switch `--reference` runs the hardware path tracer. The comparison script uses the reference harness's converged 320 Ã— 192 PNGs from commit `f3a1d6c7d`. All captures use the same procedural room, camera, projection, exposure and display transform. The sun uses raster shadow maps in the two raster runs. No downloaded scene assets are needed.
 
 ```powershell
 cargo build --example ocak_realism --no-default-features --features ocak,png
@@ -49,5 +49,5 @@ target/debug/examples/ocak_realism.exe --probes --bench --shoot target/daylight-
 
 ## Limits
 
-The default 12 × 6 × 12 grid updates over 12 frames. Each probe integrates 256 directions per refresh and keeps up to 12 sweeps of effective history. Fast lighting changes lag. Trilinear interpolation can leak across walls, and probes inside solid meshes can darken nearby surfaces. Each ray tests all tagged proxies. Large scenes need a spatial index, tighter update budgets, and visibility-aware interpolation. Metal receives no diffuse bounce from this method. Its reflections need a separate specular solution.
+The default 12 Ã— 6 Ã— 12 grid updates over 12 frames. Each probe integrates 256 directions per refresh and keeps up to 12 sweeps of effective history. Fast lighting changes lag. Trilinear interpolation can leak across walls, and probes inside solid meshes can darken nearby surfaces. Each ray tests all tagged proxies. Large scenes need a spatial index, tighter update budgets, and visibility-aware interpolation. Metal receives no diffuse bounce from this method. Its reflections need a separate specular solution.
 
