@@ -4,7 +4,6 @@
 //! Read [`Position`] and [`Rotation`] when comparing simulation states.
 
 use crate::prelude::{App, Fixed, Plugin, PluginGroup, Time};
-use avian3d::interpolation::PhysicsInterpolationPlugin;
 pub use avian3d::prelude::*;
 
 /// The playground uses this seed for repeatable starting positions.

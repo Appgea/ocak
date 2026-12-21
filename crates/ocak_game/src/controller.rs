@@ -505,21 +505,31 @@ pub fn drive_characters(
                 state.feet += velocity.0 * dt;
             }
             let delta = state.feet - previous.feet;
-            if let Ok(direction) = Dir3::new(delta)
-                && let Some(hit) = spatial.cast_shape(
-                    &shape, previous.feet + center, Quat::IDENTITY, direction,
-                    &ShapeCastConfig::from_max_distance(delta.length()), &filter,
-                )
-            {
-                let allowed = (hit.distance - SKIN).max(0.0);
-                state.feet = previous.feet + direction * allowed;
+            let mut remaining = delta;
+            let mut feet = previous.feet;
+            for _ in 0..3 {
+                let Ok(direction) = Dir3::new(remaining) else { break };
+                let Some(hit) = spatial.cast_shape(
+                    &shape, feet + center, Quat::IDENTITY, direction,
+                    &ShapeCastConfig::from_max_distance(remaining.length()), &filter,
+                ) else {
+                    feet += remaining;
+                    break;
+                };
+                let travel = direction * (hit.distance - SKIN).max(0.0);
+                feet += travel;
+                remaining -= travel;
+                let inward = remaining.dot(hit.normal1).min(0.0);
                 if let Ok((body, mut velocity)) = bodies.get_mut(hit.entity)
                     && *body == RigidBody::Dynamic && dt > 0.0
                 {
-                    let speed = (delta / dt - velocity.0).dot(*direction).max(0.0);
-                    velocity.0 += *direction * speed;
+                    let closing = (delta / dt - velocity.0).dot(-hit.normal1).max(0.0);
+                    velocity.0 -= hit.normal1 * closing;
                 }
+                if inward >= -f32::EPSILON { break; }
+                remaining -= hit.normal1 * inward;
             }
+            state.feet = feet;
             if state.velocity.y <= 0.0 && let Some(hit) = ground(state.feet, 0.04) {
                 state.feet.y -= hit.distance - 2.0 * SKIN;
                 state.just_landed = !previous.grounded;
