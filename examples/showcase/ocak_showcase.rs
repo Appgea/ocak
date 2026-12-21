@@ -787,10 +787,12 @@ fn setup_scene(
         s.tree(Vec3::new(x, 0.0, z), sz, &m.dark_wood, &m.leaf, seed);
     }
     // Far trees toward the sun: silhouettes in view 06. Far enough that their shadows miss the house.
-    s.cypress(Vec3::new(72.0, 0.0, 34.0), 13.0, &m.cypress);
-    s.cypress(Vec3::new(60.0, 0.0, 54.0), 11.0, &m.cypress);
-    s.tree(Vec3::new(66.0, 0.0, 44.0), 2.6, &m.dark_wood, &m.leaf, 1.0);
-    s.tree(Vec3::new(85.0, 0.0, 70.0), 3.0, &m.dark_wood, &m.leaf, 3.0);
+    // The sun sits at azimuth 33 degrees from +x. Keep them 9+ degrees off that line, or they
+    // block the sun for the whole yard.
+    s.cypress(Vec3::new(74.0, 0.0, 28.0), 13.0, &m.cypress);
+    s.cypress(Vec3::new(62.0, 0.0, 22.0), 11.0, &m.cypress);
+    s.tree(Vec3::new(56.0, 0.0, 52.0), 2.4, &m.dark_wood, &m.leaf, 1.0);
+    s.tree(Vec3::new(84.0, 0.0, 84.0), 3.0, &m.dark_wood, &m.leaf, 3.0);
     // Hills on the horizon.
     for (x, z, sx, sy, sz) in [
         (-420.0, -520.0, 420.0, 70.0, 160.0),
