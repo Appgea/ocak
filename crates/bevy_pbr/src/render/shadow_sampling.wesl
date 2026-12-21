@@ -289,6 +289,7 @@ fn sample_shadow_map_pcss(
     frag_coord_xy: vec2<f32>,
     texel_size: f32,
     light_size: f32,
+    directional: bool,
 ) -> f32 {
     // Determine the average Z value of the closest blocker.
     let z_blocker = search_for_blockers_in_shadow_map(
@@ -301,6 +302,10 @@ fn sample_shadow_map_pcss(
     return sample_shadow_map_jimenez_fourteen(
         light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, true);
     @else {
+        if !directional {
+            return sample_shadow_map_jimenez_fourteen(
+                light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, false);
+        }
         // Keep the variable-radius kernel fixed in light space when there is no
         // temporal accumulation to resolve a screen-space rotation.
         let scale = calculate_uv_offset_scale_jimenez_fourteen(texel_size, blur_size);
