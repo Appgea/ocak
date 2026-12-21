@@ -125,8 +125,8 @@ fn scenes() -> Vec<Scene> {
             camera: Vec3::new(0.0, 10.0, 0.0),
             yaw: 70.0,
             pitch: -9.0,
-            foam_threshold: 1.0,
-            foam_strength: 1.6,
+            foam_threshold: 0.88,
+            foam_strength: 1.15,
             deep: Vec3::new(0.012, 0.03, 0.035),
             ..base.clone()
         },
@@ -542,7 +542,7 @@ fn drive(
     mut settings: ResMut<OceanSettings>,
     mut sun: Single<(&mut Transform, &mut DirectionalLight), (With<Sun>, Without<MainCamera>)>,
     mut cam: Single<(&mut Transform, &mut Exposure), With<MainCamera>>,
-    mut atmo: Single<&mut Atmosphere>,
+    mut atmo: Single<(&mut Atmosphere, &mut GlobalTransform)>,
     mut media: ResMut<Assets<ScatteringMedium>>,
     mut island: Single<&mut Visibility, (With<IslandRoot>, Without<BoatSlot>, Without<UnderBox>)>,
     mut under: Single<&mut Visibility, (With<UnderBox>, Without<IslandRoot>, Without<BoatSlot>)>,
@@ -571,8 +571,11 @@ fn drive(
             &mut sun_light,
             (&mut cam_tf, &mut cam_exp),
             &mut media,
-            &mut atmo,
+            &mut atmo.0,
         );
+        // Keep the camera outside the planet when it dives.
+        let drop = if s.underwater { 60.0 } else { 0.0 };
+        *atmo.1 = GlobalTransform::from_translation(-Vec3::Y * (atmo.0.inner_radius + drop));
         *island.as_mut() = if s.island { Visibility::Visible } else { Visibility::Hidden };
         *under.as_mut() = if s.underwater { Visibility::Visible } else { Visibility::Hidden };
         *boat.0 = if s.boat { Visibility::Visible } else { Visibility::Hidden };
