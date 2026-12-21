@@ -86,11 +86,13 @@ fn setup_scene(world: &mut World, raster: bool) -> Handle<Image> {
         Camera3d::default(),
         RenderTarget::from(target.clone()),
         Msaa::Off,
-        CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
         Transform::from_xyz(4., 3., 5.).looking_at(Vec3::new(0., 0.6, 0.), Vec3::Y),
     ));
     if !raster {
-        camera.insert(SolariLighting::default());
+        camera.insert((
+            SolariLighting::default(),
+            CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
+        ));
     }
     for (size, pos, color) in [
         (
