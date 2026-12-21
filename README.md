@@ -40,6 +40,32 @@ Owner, 2026-12-18: work in code and measure. Never tune by trying one look at a 
   a 4-frame `QuerySet` pool and TBDR overlap clamping (`render/gpu_frame/elapsed_gpu`). Loop time drifts up to 45%
   under shared GPU load; GPU timestamps stay steady within ~5%.
 
+### Windows benchmark
+
+From the checkout root in PowerShell, install the image comparison libraries and run a same-engine control:
+
+```powershell
+$env:CARGO_BUILD_JOBS = '6'
+$env:RUSTC_WRAPPER = 'sccache'
+$env:OCAK_AB_CACHE = "$PWD/target/ab-cache"
+python -m pip install Pillow numpy
+python ocak/ab.py ocak/bench --a stock --b stock --env WGPU_BACKEND=vulkan
+```
+
+The included product renders a fixed 384 × 240 scene to an image. It warms up for 96 frames,
+then measures 96 frames. Each update waits for the GPU. Screenshot readback runs after measurement.
+The product prints the adapter, backend, and median hardware time for each pass. The GPU frame
+spans the earliest and latest recorded timestamps. Nested or overlapping pass times can sum to more.
+
+For DX12 raster timing, put the x64 Windows SDK folder containing dxcompiler.dll and dxil.dll on PATH, set `$env:WGPU_DX12_COMPILER = 'dxc'`, and use `--env WGPU_BACKEND=dx12 -- --raster`. On this RTX 4080 the DX12 backend does not expose the buffer binding arrays Solari requires. For an engine comparison,
+replace the second `stock` with a pushed Ocak commit. Here `stock` means the product's unchanged
+manifest, which points at this checkout for the included scene. Cargo build times include cache reuse.
+
+`image_pairs` holds the comparisons for each A/B pair. `images` holds the last pair for existing
+readers. RMSE uses normalized 8-bit RGB. `changed_pixels` counts pixels whose RGB root mean square
+difference exceeds 6%. `changed_px` is that count divided by the number of pixels. Missing views,
+size mismatches, and blank shots invalidate a run.
+
 ## Who uses it
 
 - Constantinople's Mese slice: `sevres/tools/engine/city/bevy`, run with `--bench` and `--shoot DIR`.

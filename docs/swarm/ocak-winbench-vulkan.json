@@ -1,0 +1,114 @@
+{
+  "product": "D:\\projects\\swarm\\ocak-winbench\\ocak\\bench",
+  "order": [
+    "A",
+    "B",
+    "B",
+    "A"
+  ],
+  "A": {
+    "engine": "stock",
+    "exe": "D:\\projects\\swarm\\ocak-winbench\\target\\ab-cache\\bench-36754b5d0d\\target-08c4242b5f58\\release\\ocak-bench.exe",
+    "build_s": 2.2,
+    "bytes": 80442880,
+    "adapter": "NVIDIA GeForce RTX 4080 (Vulkan)",
+    "frame_ms": [
+      46.1355,
+      94.2911
+    ],
+    "frame_ms_median": 70.21,
+    "gpu_ms": [
+      1.98554,
+      1.97683
+    ],
+    "gpu_ms_median": 1.98118,
+    "gpu_passes_median": {
+      "auxiliary_views": 0.00205,
+      "bin_unpacking": 0.0297,
+      "blas_build": 0.1065,
+      "clustering": 0.27213,
+      "copy_deferred_lighting_id": 0.0215,
+      "early deferred prepass": 0.04967,
+      "early prepass": 0.01741,
+      "early_mesh_preprocessing": 0.03891,
+      "main_opaque_pass_3d": 0.0041,
+      "per_view_shadow_pass": 0.00205,
+      "setup_tlas_instances": 0.01946,
+      "solari_lighting/lighting": 0.18381,
+      "solari_lighting/presample_light_tiles": 0.14489,
+      "solari_lighting/world_cache": 0.50355,
+      "tlas_build": 0.24678,
+      "tonemapping": 0.02662,
+      "uniform_allocation": 0.03686,
+      "upscaling": 0.01843
+    }
+  },
+  "B": {
+    "engine": "stock",
+    "exe": "D:\\projects\\swarm\\ocak-winbench\\target\\ab-cache\\bench-36754b5d0d\\target-08c4242b5f58\\release\\ocak-bench.exe",
+    "build_s": 2.4,
+    "bytes": 80442880,
+    "adapter": "NVIDIA GeForce RTX 4080 (Vulkan)",
+    "frame_ms": [
+      108.026,
+      72.4035
+    ],
+    "frame_ms_median": 90.21,
+    "gpu_ms": [
+      1.97888,
+      1.95738
+    ],
+    "gpu_ms_median": 1.96813,
+    "gpu_passes_median": {
+      "auxiliary_views": 0.00205,
+      "bin_unpacking": 0.0297,
+      "blas_build": 0.10905,
+      "clustering": 0.2688,
+      "copy_deferred_lighting_id": 0.0215,
+      "early deferred prepass": 0.04915,
+      "early prepass": 0.01741,
+      "early_mesh_preprocessing": 0.03891,
+      "main_opaque_pass_3d": 0.00359,
+      "per_view_shadow_pass": 0.00205,
+      "setup_tlas_instances": 0.01895,
+      "solari_lighting/lighting": 0.18406,
+      "solari_lighting/presample_light_tiles": 0.14541,
+      "solari_lighting/world_cache": 0.50278,
+      "tlas_build": 0.24678,
+      "tonemapping": 0.02662,
+      "uniform_allocation": 0.03686,
+      "upscaling": 0.01843
+    }
+  },
+  "frame_change": 0.2849,
+  "images": {
+    "blocks.png": {
+      "rmse": 0.00186,
+      "changed_px": 0.000217,
+      "changed_pixels": 20,
+      "pixels": 92160,
+      "same": true
+    }
+  },
+  "image_pairs": [
+    {
+      "blocks.png": {
+        "rmse": 0.00274,
+        "changed_px": 0.000456,
+        "changed_pixels": 42,
+        "pixels": 92160,
+        "same": true
+      }
+    },
+    {
+      "blocks.png": {
+        "rmse": 0.00186,
+        "changed_px": 0.000217,
+        "changed_pixels": 20,
+        "pixels": 92160,
+        "same": true
+      }
+    }
+  ],
+  "gpu_change": -0.0066
+}
