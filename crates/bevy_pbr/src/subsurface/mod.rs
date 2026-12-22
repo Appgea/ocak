@@ -14,7 +14,7 @@
 //!    A depth test stops light from leaking across a depth gap.
 //! 3. The specular is added back untouched.
 //!
-//! Add [`SubsurfaceScattering`] to a camera and use [`SkinMaterial`] on the meshes. The camera
+//! Add [`SubsurfaceScatteringPlugin`] to the app, [`SubsurfaceScattering`] to a camera, and use [`SkinMaterial`] on the meshes. The camera
 //! must have [`Hdr`] (the alpha trick needs a float target), a depth prepass, and `Msaa::Off`.
 //! Both of the first two are added for you when you add the component.
 //!
@@ -72,7 +72,10 @@ use crate::MaterialPlugin;
 pub use kernel::KERNEL_TAPS;
 pub use skin_material::{skin_base_material, SkinExtension, SkinMaterial};
 
-/// Adds screen-space subsurface scattering. [`PbrPlugin`](crate::PbrPlugin) adds it for you.
+/// Adds screen-space subsurface scattering and [`SkinMaterial`].
+///
+/// Add it yourself, after `DefaultPlugins`. It brings a whole material's systems, and a game with no
+/// skin should not run them every frame.
 pub struct SubsurfaceScatteringPlugin;
 
 impl Plugin for SubsurfaceScatteringPlugin {

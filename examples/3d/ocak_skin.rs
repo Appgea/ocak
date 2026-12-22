@@ -27,7 +27,7 @@ use bevy::{
     diagnostic::{DiagnosticPath, DiagnosticsStore},
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, TransmittedShadowReceiver},
     mesh::VertexAttributeValues,
-    pbr::{SkinExtension, SkinMaterial, SubsurfaceScattering},
+    pbr::{SkinExtension, SkinMaterial, SubsurfaceScattering, SubsurfaceScatteringPlugin},
     core_pipeline::tonemapping::Tonemapping,
     prelude::*,
     render::{
@@ -189,7 +189,7 @@ fn main() {
                 .disable::<WinitPlugin>(),
         );
     }
-    app.add_plugins(RenderDiagnosticsPlugin)
+    app.add_plugins((RenderDiagnosticsPlugin, SubsurfaceScatteringPlugin))
         .add_systems(Startup, load_assets)
         .add_systems(
             Update,

@@ -247,7 +247,6 @@ impl Plugin for PbrPlugin {
                 ScatteringMediumPlugin,
                 AtmospherePlugin,
                 GpuClusteringPlugin,
-                SubsurfaceScatteringPlugin,
             ));
 
         #[cfg(feature = "bevy_gltf")]

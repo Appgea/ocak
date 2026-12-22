@@ -4,7 +4,7 @@ Outcome: Ocak now has separable subsurface scattering, a skin material with dual
 
 ## What a stranger can now do
 
-- Add `SubsurfaceScattering` to a camera and use `SkinMaterial` on a mesh. The diffuse light gets a depth-aware blur with a Burley diffusion profile. The specular is left sharp.
+- Add `SubsurfaceScatteringPlugin` to the app, `SubsurfaceScattering` to a camera, and use `SkinMaterial` on a mesh. The diffuse light gets a depth-aware blur with a Burley diffusion profile. The specular is left sharp.
 - Get two specular lobes (tight and wide) on skin, and red light through thin parts (ears, nostrils, eyelids), shadowed correctly.
 - Run `examples/3d/ocak_skin.rs`: two heads side by side, left blur off, right blur on. Four views: key light, back light (ears glow), overcast, close-up.
 
