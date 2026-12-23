@@ -99,7 +99,7 @@ $env:CARGO_BUILD_JOBS = '6'
 $env:RUSTC_WRAPPER = 'sccache'
 $env:OCAK_AB_CACHE = "$PWD/target/ab-cache"
 python -m pip install Pillow numpy
-python ocak/ab.py ocak/bench --a stock --b stock --env WGPU_BACKEND=vulkan
+python ocak/ab.py ocak/bench --a stock --b stock --require-view blocks.png --env WGPU_BACKEND=vulkan
 ```
 
 The included product renders a fixed 384 × 240 scene to an image. It warms up for 96 frames,
@@ -111,10 +111,16 @@ For DX12 raster timing, put the x64 Windows SDK folder containing dxcompiler.dll
 replace the second `stock` with a pushed Ocak commit. Here `stock` means the product's unchanged
 manifest, which points at this checkout for the included scene. Cargo build times include cache reuse.
 
-`image_pairs` holds the comparisons for each A/B pair. `images` holds the last pair for existing
+Repeat `--require-view NAME.png` for each expected camera so a view missing from both builds fails the run.
+The comparison still includes extra views. Mismatched names or dimensions and blank shots invalidate a run.
+
+`changed_views` lists the pair numbers (starting at 1) where each view changed. An empty object means
+all pairs matched. `image_pairs` holds the full comparisons and `images` keeps the last pair for existing
 readers. RMSE uses normalized 8-bit RGB. `changed_pixels` counts pixels whose RGB root mean square
-difference exceeds 6%. `changed_px` is that count divided by the number of pixels. Missing views,
-size mismatches, and blank shots invalidate a run.
+difference exceeds 6%. `changed_px` is that count divided by the number of pixels.
+
+Each engine reports a median for GPU passes measured in every run. When a pass appears only sometimes,
+`gpu_passes_missing` lists its missing run numbers (starting at 1) on that engine.
 
 ## Game kit
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare a product on two engines by numbers, never by eye.
 
-  python3 ocak/ab.py PRODUCT_DIR --a stock --b REV [--runs 2] [--env K=V ...] [-- ARGS]
+  python3 ocak/ab.py PRODUCT_DIR --a stock --b REV [--runs 2] [--env K=V ...] [--require-view NAME.png ...] [-- ARGS]
 
 PRODUCT_DIR is a Cargo binary crate that obeys the bench contract in README.md.
 An engine is `stock` (the product's own Cargo.toml) or an Ocak commit.
@@ -127,6 +127,8 @@ def main() -> None:
     ap.add_argument('--b', required=True)
     ap.add_argument('--runs', type=int, default=2)
     ap.add_argument('--env', action='append', default=[])
+    ap.add_argument('--require-view', action='append', default=[], metavar='NAME.png',
+                    help='require this shot in every run of both engines (repeatable)')
     argv = sys.argv[1:]
     cut = argv.index('--') if '--' in argv else len(argv)
     o = ap.parse_args(argv[:cut])
@@ -137,6 +139,8 @@ def main() -> None:
     env = dict(kv.split('=', 1) for kv in o.env)
     if o.runs < 1:
         ap.error('--runs must be positive')
+    if any(Path(name).name != name or Path(name).suffix != '.png' for name in o.require_view):
+        ap.error('--require-view needs a PNG filename such as blocks.png')
     cache = CACHE / (product.name + '-' + hashlib.sha256(os.fsencode(product)).hexdigest()[:10])
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
@@ -158,6 +162,9 @@ def compare(product, cache, work, o, env, rest):
     for side in order:
         shots = work / f'shots-{side}-{len(samples[side])}'
         samples[side].append(run(sides[side]['exe'], product, shots, env, rest))
+        missing = sorted(name for name in set(o.require_view) if not (shots / name).is_file())
+        if missing:
+            sys.exit(f'{side} run {len(samples[side])} missing required views: {missing}')
     for side in sides:
         adapters = {s['adapter'] for s in samples[side]}
         if len(adapters) > 1:
@@ -174,18 +181,27 @@ def compare(product, cache, work, o, env, rest):
             sides[side]['gpu_ms_median'] = round(statistics.median(gms), 5)
         pkeys = sorted({k for s in samples[side] for k in s['passes']})
         if pkeys:
+            gaps = {k: [i for i, s in enumerate(samples[side], 1) if k not in s['passes']] for k in pkeys}
             sides[side]['gpu_passes_median'] = {
-                k: round(statistics.median(s['passes'][k] for s in samples[side] if k in s['passes']), 5)
-                for k in pkeys
+                k: round(statistics.median(s['passes'][k] for s in samples[side]), 5)
+                for k in pkeys if not gaps[k]
             }
+            if any(gaps.values()):
+                sides[side]['gpu_passes_missing'] = {k: runs for k, runs in gaps.items() if runs}
     a, b = sides['A']['frame_ms_median'], sides['B']['frame_ms_median']
     if sides['A']['adapter'] != sides['B']['adapter'] and all(s['adapter'] for s in sides.values()):
         sys.exit('A and B used different GPU adapters or backends')
     pairs = [diff(work / f'shots-A-{i}', work / f'shots-B-{i}') for i in range(o.runs)]
     if any(pair.keys() != pairs[0].keys() for pair in pairs):
         sys.exit('view names changed between runs')
+    changed = {}
+    for i, pair in enumerate(pairs, 1):
+        for view, metrics in pair.items():
+            if not metrics['same']:
+                changed.setdefault(view, []).append(i)
     out = {'product': str(product), 'order': order, 'A': sides['A'], 'B': sides['B'],
-           'frame_change': round((b - a) / a, 4), 'images': pairs[-1], 'image_pairs': pairs}
+           'frame_change': round((b - a) / a, 4), 'images': pairs[-1], 'image_pairs': pairs,
+           'changed_views': changed}
     if 'gpu_ms_median' in sides['A'] and 'gpu_ms_median' in sides['B']:
         ga, gb = sides['A']['gpu_ms_median'], sides['B']['gpu_ms_median']
         out['gpu_change'] = round((gb - ga) / ga, 4)
