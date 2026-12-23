@@ -1,0 +1,4 @@
+provides render.compare
+about Check a renderer speedup against matching screenshots from every camera. Catch a view missing on both sides, a change in an earlier run, or incomplete GPU timings. Read changed_views and gpu_passes_missing. Use the same product, arguments, adapter and expected PNG names.
+run cd ~/Desktop/projects/appgea-apps/ocak && python3 ocak/ab.py PRODUCT_DIR --a stock --b REV --require-view VIEW.png
+proof ab.py test_ab.py bench/src/main.rs
