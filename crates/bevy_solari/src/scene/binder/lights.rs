@@ -188,6 +188,18 @@ pub struct LightState {
 }
 
 impl LightState {
+    /// True when both light-tile consumers take their single-directional fast path.
+    ///
+    /// `initial_path.wesl` and `world_cache_update.wesl` skip the tile buffers when
+    /// `arrayLength(&light_sources) == 1` and that source is directional. The bind group sizes
+    /// the `light_sources` binding to `index.len()` elements, and `sources` mirrors `index`
+    /// element-for-element through `add_light`/`remove_light`, so the shader guard is exactly
+    /// this predicate. When it holds, `presample_light_tiles` would write buffers no shader
+    /// reads, and the next dispatch fully rewrites them anyway.
+    pub fn is_single_directional(&self) -> bool {
+        self.index.len() == 1 && matches!(self.index.ids[0], LightSourceId::Directional(_))
+    }
+
     pub fn new() -> Self {
         Self {
             sources: AtomicSparseBufferVec::new(
@@ -325,7 +337,7 @@ impl LightState {
 
 #[cfg(test)]
 mod tests {
-    use super::{LightIndex, LightSourceId};
+    use super::{GpuLightSource, LightIndex, LightSourceId, LightState};
     use bevy_ecs::entity::Entity;
 
     #[test]
@@ -347,5 +359,42 @@ mod tests {
 
         assert_eq!(lights.remove(directional), Some((0, 0)));
         assert!(lights.is_empty());
+    }
+
+    #[test]
+    fn light_state_is_single_directional_tracks_the_shader_tile_guard() {
+        let mut lights = LightState::new();
+        assert!(!lights.is_single_directional(), "no lights");
+
+        let sun = Entity::PLACEHOLDER;
+        lights.add_light(
+            LightSourceId::Directional(sun),
+            GpuLightSource::new_directional_light(0),
+        );
+        assert!(lights.is_single_directional(), "one directional light");
+
+        // Two directionals fall back to tiles; removing one restores the fast path.
+        let second_sun = Entity::from_raw_u32(1).unwrap();
+        lights.add_light(
+            LightSourceId::Directional(second_sun),
+            GpuLightSource::new_directional_light(1),
+        );
+        assert!(!lights.is_single_directional(), "two directional lights");
+        lights.remove_light(LightSourceId::Directional(sun));
+        assert!(lights.is_single_directional(), "one directional after removal");
+
+        // An emissive mesh disables the fast path, including after slot reuse.
+        let mesh = Entity::from_raw_u32(2).unwrap();
+        lights.add_light(
+            LightSourceId::EmissiveMesh(mesh),
+            GpuLightSource::new_emissive_mesh_light(0, 1),
+        );
+        assert!(!lights.is_single_directional(), "directional plus emissive");
+        lights.remove_light(LightSourceId::Directional(second_sun));
+        // A lone emissive source still counts as one light in the array, but it is not
+        // directional, so the shader fast path does not apply and tiles must be produced.
+        assert!(!lights.is_single_directional(), "lone emissive");
+        lights.remove_light(LightSourceId::EmissiveMesh(mesh));
+        assert!(!lights.is_single_directional(), "no lights again");
     }
 }

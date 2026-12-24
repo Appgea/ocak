@@ -68,6 +68,12 @@ impl RaytracingSceneBindings {
     pub fn note_light_translations_consumed(&self) {
         self.lights.note_translations_consumed();
     }
+
+    /// True when both light-tile consumers take their single-directional fast path, making
+    /// `presample_light_tiles` dead work that can be conditionally eliminated.
+    pub fn is_single_directional_light(&self) -> bool {
+        self.lights.is_single_directional()
+    }
 }
 
 impl FromWorld for RaytracingSceneBindings {

@@ -308,6 +308,11 @@ pub fn solari_lighting(
         previous_view_uniform_offset.offset,
     ];
 
+    // Both tile consumers (`initial_path.wesl` and `world_cache_update.wesl`) take their
+    // single-directional fast path here, so producing the tiles would be dead work; the next
+    // dispatches fully rewrite them. Conditional pass elimination, as in the render graph.
+    let skip_presample_light_tiles = scene_bindings.is_single_directional_light();
+
     if let Some(rec) = diagnostics.filter(|d| !d.supports_timestamps_inside_passes()) {
         let mut timed =
             |label: &'static str,
@@ -336,14 +341,16 @@ pub fn solari_lighting(
             );
         }
 
-        timed(
-            "solari_lighting/presample_light_tiles",
-            &bind_group,
-            &mut |pass| {
-                pass.set_pipeline(presample_light_tiles_pipeline);
-                pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
-            },
-        );
+        if !skip_presample_light_tiles {
+            timed(
+                "solari_lighting/presample_light_tiles",
+                &bind_group,
+                &mut |pass| {
+                    pass.set_pipeline(presample_light_tiles_pipeline);
+                    pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
+                },
+            );
+        }
 
         timed(
             "solari_lighting/world_cache_compact",
@@ -432,10 +439,12 @@ pub fn solari_lighting(
             pass.dispatch_workgroups(dx, dy, 1);
         }
 
-        let d = diagnostics.time_span(&mut pass, "solari_lighting/presample_light_tiles");
-        pass.set_pipeline(presample_light_tiles_pipeline);
-        pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
-        d.end(&mut pass);
+        if !skip_presample_light_tiles {
+            let d = diagnostics.time_span(&mut pass, "solari_lighting/presample_light_tiles");
+            pass.set_pipeline(presample_light_tiles_pipeline);
+            pass.dispatch_workgroups(LIGHT_TILE_BLOCKS as u32, 1, 1);
+            d.end(&mut pass);
+        }
 
         let d = diagnostics.time_span(&mut pass, "solari_lighting/world_cache");
 
