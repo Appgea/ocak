@@ -161,6 +161,9 @@ pub struct GlobalClusterableObjectMeta {
 pub struct GpuClusteredLights {
     data: RawBufferVec<GpuClusteredLight>,
     is_storage_buffer: bool,
+    /// The number of real lights accepted by `add`. This excludes any dummy
+    /// padding lights that `write_buffer` adds for the GPU binding.
+    accepted_count: usize,
 }
 
 #[derive(Component)]
@@ -285,6 +288,7 @@ impl GpuClusteredLights {
         GpuClusteredLights {
             data: RawBufferVec::new(BufferUsages::UNIFORM),
             is_storage_buffer: false,
+            accepted_count: 0,
         }
     }
 
@@ -292,15 +296,21 @@ impl GpuClusteredLights {
         GpuClusteredLights {
             data: RawBufferVec::new(BufferUsages::STORAGE),
             is_storage_buffer: true,
+            accepted_count: 0,
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.data.clear();
+        self.accepted_count = 0;
     }
 
     pub(crate) fn len(&self) -> usize {
         self.data.len()
+    }
+
+    pub(crate) fn accepted_count(&self) -> usize {
+        self.accepted_count
     }
 
     pub(crate) fn is_storage_buffer(&self) -> bool {
@@ -310,6 +320,7 @@ impl GpuClusteredLights {
     pub(crate) fn add(&mut self, light: GpuClusteredLight) {
         if self.is_storage_buffer || self.data.len() < MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS {
             self.data.push(light);
+            self.accepted_count += 1;
         }
     }
 

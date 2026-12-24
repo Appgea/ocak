@@ -259,6 +259,16 @@ pub struct ClusterMetadata {
     farthest_z: u32,
 }
 
+impl ClusterMetadata {
+    /// The total number of clusterable objects in this view.
+    fn clusterable_object_count(&self) -> u32 {
+        self.clustered_light_count
+            + self.reflection_probe_count
+            + self.irradiance_volume_count
+            + self.decal_count
+    }
+}
+
 /// Indirect draw parameters for the raster dispatch phase, built partially by
 /// the CPU and partially by the GPU.
 ///
@@ -349,6 +359,10 @@ struct ViewClusteringReadbackData {
     metadata_staging_free_buffers: Vec<Buffer>,
     /// Statistics about GPU clustering that the GPU calculated last frame.
     last_frame_statistics: Option<ViewClusteringLastFrameStatistics>,
+    /// Generation of the readback data. Bumped whenever statistics are
+    /// published directly from the CPU (e.g. on empty frames) so that
+    /// asynchronous GPU readbacks from earlier frames are discarded.
+    readback_generation: u64,
 }
 
 /// Statistics about GPU clustering that the GPU calculated last frame.
@@ -376,6 +390,7 @@ impl ViewClusteringReadbackData {
             metadata_staging_pending_buffers: vec![],
             metadata_staging_free_buffers: vec![],
             last_frame_statistics: None,
+            readback_generation: 0,
         }
     }
 
@@ -435,6 +450,21 @@ impl ViewClusteringReadbackData {
             farthest_z: f32::from_bits(sortable_u32_to_f32_bits(
                 gpu_clustering_metadata.farthest_z,
             )),
+        });
+    }
+
+    /// Publishes the statistics for a frame with no clusterable objects
+    /// directly from the CPU.
+    ///
+    /// This matches the CPU clustering path's empty result (`farthest_z` of
+    /// `0.0` and an index list size of 0). It bypasses
+    /// [`Self::update_from_metadata`] because `ClusterMetadata::farthest_z` is
+    /// a sortable-encoded `u32`, and the CPU-initialized value of 0 decodes to
+    /// NaN rather than `0.0`.
+    fn update_from_empty_frame(&mut self) {
+        self.last_frame_statistics = Some(ViewClusteringLastFrameStatistics {
+            index_list_size: 0,
+            farthest_z: 0.0,
         });
     }
 }
@@ -872,10 +902,39 @@ fn cluster_on_gpu(
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(render_context.command_encoder(), "clustering");
 
+    // If there are no real clusterable objects, skip the clustering passes
+    // entirely. The GPU light binding may still contain dummy padding lights;
+    // those aren't counted as real.
+    if view_gpu_clustering_buffers
+        .cluster_metadata_buffer
+        .get()
+        .clusterable_object_count()
+        == 0
+    {
+        match view_clustering_readback_data.lock() {
+            Ok(mut view_clustering_readback_data) => {
+                // Invalidate any in-flight GPU readbacks from earlier frames so
+                // they can't overwrite these empty statistics when they finish.
+                view_clustering_readback_data.readback_generation = view_clustering_readback_data
+                    .readback_generation
+                    .wrapping_add(1);
+                view_clustering_readback_data.update_from_empty_frame();
+            }
+            Err(_) => error!("Failed to lock clustering readback data; not clustering."),
+        }
+        time_span.end(render_context.command_encoder());
+        return;
+    }
+
     // Fetch a staging buffer for us to perform readback with.
-    let Ok(staging_buffer) = view_clustering_readback_data
-        .lock()
-        .map(|mut data| data.get_or_create_staging_buffer(render_context.render_device()))
+    let Ok((staging_buffer, readback_generation)) =
+        view_clustering_readback_data.lock().map(|mut data| {
+            let readback_generation = data.readback_generation;
+            (
+                data.get_or_create_staging_buffer(render_context.render_device()),
+                readback_generation,
+            )
+        })
     else {
         error!("Failed to fetch staging buffer; not clustering.");
         return;
@@ -955,6 +1014,7 @@ fn cluster_on_gpu(
         command_encoder,
         view_clustering_readback_data.clone(),
         &staging_buffer,
+        readback_generation,
     );
 
     command_encoder.pop_debug_group();
@@ -986,10 +1046,7 @@ fn cluster_on_gpu(
         );
 
         let clustering_cluster_metadata = clustering_cluster_metadata_buffer.get();
-        let clusterable_object_count = clustering_cluster_metadata.clustered_light_count
-            + clustering_cluster_metadata.reflection_probe_count
-            + clustering_cluster_metadata.irradiance_volume_count
-            + clustering_cluster_metadata.decal_count;
+        let clusterable_object_count = clustering_cluster_metadata.clusterable_object_count();
 
         let workgroup_count = clusterable_object_count.div_ceil(Z_SLICING_WORKGROUP_SIZE);
         compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
@@ -1147,6 +1204,7 @@ fn cluster_on_gpu(
         command_encoder: &mut CommandEncoder,
         view_clustering_readback_data: Arc<Mutex<ViewClusteringReadbackData>>,
         staging_buffer: &Buffer,
+        readback_generation: u64,
     ) {
         let captured_staging_buffer = staging_buffer.clone();
         command_encoder.map_buffer_on_submit(staging_buffer, MapMode::Read, .., move |result| {
@@ -1169,8 +1227,11 @@ fn cluster_on_gpu(
                 };
                 let gpu_clustering_metadata = ClusterMetadata::create_from(&mut buffer_reader);
 
-                // Update readback data.
-                view_clustering_readback_data.update_from_metadata(&gpu_clustering_metadata);
+                // Ignore stale readbacks from before a CPU-published update
+                // (such as an empty frame) so they can't overwrite newer data.
+                if view_clustering_readback_data.readback_generation == readback_generation {
+                    view_clustering_readback_data.update_from_metadata(&gpu_clustering_metadata);
+                }
             }
 
             // `wgpu` will error if we didn't drop the buffer view at this
@@ -1666,6 +1727,7 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
 
         // Count the number of each type of clusterable object that we have.
         let clustered_light_count = gpu_clustered_lights_storage.data.len() as u32;
+        let real_clustered_light_count = gpu_clustered_lights_storage.accepted_count() as u32;
         let reflection_probe_count = match maybe_environment_maps {
             Some(view_reflection_probes) => view_reflection_probes.len() as u32,
             None => 0,
@@ -1677,10 +1739,16 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         // Light textures share the decal buffer but aren't clusterable objects.
         let decal_count = render_clustered_decals.clusterable_decal_count() as u32;
 
+        // The GPU light buffer may contain dummy padding lights even when no
+        // real clusterable objects exist. Only treat the view as empty when
+        // every real clusterable object count is zero.
+        let all_real_clusterable_object_counts_zero = real_clustered_light_count == 0
+            && reflection_probe_count == 0
+            && irradiance_volume_count == 0
+            && decal_count == 0;
+
         // Initialize the metadata.
-        *view_gpu_clustering_buffers
-            .cluster_metadata_buffer
-            .get_mut() = ClusterMetadata {
+        let mut cluster_metadata = ClusterMetadata {
             indirect_draw_params: ClusterRasterIndirectDrawParams {
                 index_count: 6,
                 // This will be filled in by the GPU.
@@ -1697,6 +1765,16 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             z_slice_list_capacity: view_clustering_buffer_size_data.z_slice_list_capacity as u32,
             farthest_z: 0,
         };
+        if all_real_clusterable_object_counts_zero {
+            // The GPU clustering passes are skipped for an empty clusterable
+            // object set, so the global allocation pass won't overwrite the
+            // index list size with the computed value. The index list is empty.
+            cluster_metadata.clustered_light_count = 0;
+            cluster_metadata.index_list_capacity = 0;
+        }
+        *view_gpu_clustering_buffers
+            .cluster_metadata_buffer
+            .get_mut() = cluster_metadata;
 
         // Allocate Z slices.
         if view_gpu_clustering_buffers.z_slices_buffer.len()
