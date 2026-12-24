@@ -1,13 +1,12 @@
 //! General UI benchmark that stress tests layouting, text, interaction and rendering
 
 use argh::FromArgs;
+#[cfg(all(feature = "bevy_picking", feature = "bevy_ui_widgets"))]
+use bevy::{color::palettes::css::ORANGE_RED, picking::hover::Hovered, ui_widgets::Button};
 use bevy::{
-    color::palettes::css::ORANGE_RED,
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
-    picking::hover::Hovered,
     prelude::*,
     text::TextColor,
-    ui_widgets::Button,
     window::{PresentMode, WindowResolution},
     winit::WinitSettings,
 };
@@ -101,7 +100,11 @@ fn main() {
     ))
     .insert_resource(WinitSettings::continuous())
     .add_systems(Startup, || warn!(include_str!("warning_string.txt")))
-    .add_systems(Update, (button_system, set_text_colors_changed));
+    .add_systems(Update, set_text_colors_changed);
+
+    // Hover needs picking. The `ocak` feature alone leaves it out, and the menu still draws.
+    #[cfg(all(feature = "bevy_picking", feature = "bevy_ui_widgets"))]
+    app.add_systems(Update, button_system);
 
     if !args.no_camera {
         app.add_systems(Startup, |mut commands: Commands| {
@@ -175,8 +178,13 @@ fn set_text_colors_changed(mut colors: Query<&mut TextColor>) {
 }
 
 #[derive(Component)]
+#[cfg_attr(
+    not(all(feature = "bevy_picking", feature = "bevy_ui_widgets")),
+    expect(dead_code, reason = "Only the hover system reads the colour")
+)]
 struct IdleColor(Color);
 
+#[cfg(all(feature = "bevy_picking", feature = "bevy_ui_widgets"))]
 fn button_system(
     mut hovered_query: Query<(&Hovered, &mut BackgroundColor, &IdleColor), Changed<Hovered>>,
 ) {
@@ -318,8 +326,6 @@ fn spawn_button(
     let height = vh(90.0 / buttons);
     let margin = UiRect::axes(width * 0.05, height * 0.05);
     let mut builder = commands.spawn((
-        Button,
-        Hovered(false),
         Node {
             width,
             height,
@@ -338,6 +344,8 @@ fn spawn_button(
         border_color,
         IdleColor(background_color),
     ));
+    #[cfg(all(feature = "bevy_picking", feature = "bevy_ui_widgets"))]
+    builder.insert((Button, Hovered(false)));
 
     if let Some(image) = image {
         builder.insert(ImageNode::new(image));

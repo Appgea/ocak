@@ -51,18 +51,20 @@ Two runs each on 24 December 2026, engine at 3fb37c850, RTX 4080 with driver 610
 
 | Scene | Frame | Main | Extract | Render | GPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 12,100 buttons, an icon on every fourth | 51.97 / 35.28 | 14.47 / 9.43 | 8.37 / 5.77 | 43.47 / 29.41 | 0.081 / 0.085 |
-| The same with text | 108.38 / 104.50 | 40.33 / 38.05 | 41.12 / 38.75 | 67.13 / 65.53 | 0.223 / 0.221 |
-| With text and an icon on every button | 107.94 / 116.96 | 38.59 / 41.79 | 41.23 / 45.38 | 66.66 / 71.34 | 0.230 / 0.227 |
-| Glyphs, UI and 2D text | 19.46 / 18.59 | 3.64 / 4.58 | 1.70 / 1.64 | 17.58 / 16.85 | 0.290 / 0.287 |
-| 1,000 animated foxes | 7.14 / 8.60 | 5.33 / 5.95 | 0.97 / 1.37 | 6.07 / 7.14 | 0.666 / 0.709 |
+| 12,100 buttons, an icon on every fourth | 36.45 / 29.57 | 9.26 / 6.72 | 6.17 / 4.91 | 30.15 / 24.61 | 0.191 / 0.217 |
+| The same with text | 81.31 / 76.96 | 27.38 / 27.22 | 26.85 / 27.05 | 54.46 / 49.83 | 0.982 / 0.217 |
+| With text and an icon on every button | 87.49 / 74.84 | 32.64 / 24.11 | 31.05 / 23.70 | 56.32 / 50.97 | 0.212 / 1.079 |
+| Glyphs, UI and 2D text | 9.60 / 16.15 | 1.89 / 3.19 | 0.79 / 1.37 | 8.79 / 14.71 | 0.187 / 0.191 |
+| 1,000 animated foxes | 5.23 / 4.17 | 3.82 / 3.20 | 0.60 / 0.42 | 4.57 / 3.71 | 0.642 / 0.634 |
 
 Frame, main, extract and render are wall times, so a wait inside a stage counts towards it. Main and render overlap, so they do not add up to the frame. Other builds ran on this PC: compare two versions in A B B A order, never against this table. GPU is the median span of the timed passes.
 
 Both runs of a scene write the same `view.png`. The menu costs the processor far more than the graphics card.
 
+The `ocak` feature alone has no hover on the buttons. Add `bevy_ui_widgets,bevy_picking` to measure with hover: same pictures, but every button carries two more components.
+
 ```powershell
-cargo build --release --example many_buttons --example many_glyphs --example many_foxes --no-default-features --features ocak,bevy_ui_widgets,bevy_picking
+cargo build --release --example many_buttons --example many_glyphs --example many_foxes --no-default-features --features ocak
 .\target\release\examples\many_buttons.exe --bench --shoot target\shots\buttons
 .\target\release\examples\many_buttons.exe --text --bench --shoot target\shots\buttons-text
 .\target\release\examples\many_buttons.exe --text --image-freq 1 --bench --shoot target\shots\buttons-text-icons
