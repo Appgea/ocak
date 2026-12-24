@@ -4,9 +4,15 @@ use argh::FromArgs;
 #[cfg(all(feature = "bevy_picking", feature = "bevy_ui_widgets"))]
 use bevy::{color::palettes::css::ORANGE_RED, picking::hover::Hovered, ui_widgets::Button};
 use bevy::{
+    asset::RenderAssetUsages,
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
     prelude::*,
+    render::{
+        render_resource::{Extent3d, TextureDimension, TextureFormat},
+        Render, RenderApp, RenderSystems,
+    },
     text::TextColor,
+    ui_render::{clear_batches, UiBatch},
     window::{PresentMode, WindowResolution},
     winit::WinitSettings,
 };
@@ -42,6 +48,10 @@ struct Args {
     /// change the button icon every nth button, if `0` no icons are added.
     #[argh(option, default = "4")]
     image_freq: usize,
+
+    /// how many different icons the buttons show. `0` alternates between two large images.
+    #[argh(option, default = "0")]
+    icons: u32,
 
     /// use the grid layout model
     #[argh(switch)]
@@ -138,6 +148,12 @@ fn main() {
     if args.bench || args.shoot.is_some() {
         offscreen_bench::install(&mut app, args.shoot.clone());
         app.add_systems(PostStartup, draw_ui_offscreen);
+        app.sub_app_mut(RenderApp).add_systems(
+            Render,
+            print_ui_draw_calls
+                .in_set(RenderSystems::Cleanup)
+                .before(clear_batches),
+        );
         if args.image_freq > 0 {
             app.insert_resource(offscreen_bench::WaitForScene)
                 .add_systems(
@@ -172,6 +188,15 @@ fn start_bench_when_icons_are_loaded(
     }
 }
 
+/// Every batch is one draw call.
+fn print_ui_draw_calls(batches: Query<&UiBatch>, mut last: Local<usize>) {
+    let count = batches.iter().count();
+    if count != *last {
+        println!("ui draw calls: {count}");
+        *last = count;
+    }
+}
+
 fn set_text_colors_changed(mut colors: Query<&mut TextColor>) {
     for mut text_color in colors.iter_mut() {
         text_color.set_changed();
@@ -198,15 +223,63 @@ fn button_system(
     }
 }
 
-fn setup_flex(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<Args>) {
-    let images = if 0 < args.image_freq {
+/// The images that the buttons take in turn, none if they show no image.
+fn button_images(args: &Args, asset_server: &AssetServer) -> Option<Vec<Handle<Image>>> {
+    if args.image_freq == 0 {
+        None
+    } else if args.icons > 0 {
+        Some(
+            (0..args.icons)
+                .map(|index| asset_server.add(icon(index, args.icons)))
+                .collect(),
+        )
+    } else {
         Some(vec![
             asset_server.load("branding/icon.png"),
             asset_server.load("textures/Game Icons/wrench.png"),
         ])
+    }
+}
+
+/// A 64x64 disc with its own color and size.
+fn icon(index: u32, count: u32) -> Image {
+    const SIZE: u32 = 64;
+    let color = Color::hsl(index as f32 / count as f32 * 360.0, 0.8, 0.4).to_srgba();
+    let radius = 14.0 + (index % 17) as f32;
+    let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let distance = (UVec2::new(x, y).as_vec2() + 0.5 - SIZE as f32 / 2.0).length();
+            let alpha = (radius - distance).clamp(0.0, 1.0);
+            data.extend(color.with_alpha(alpha).to_u8_array());
+        }
+    }
+    Image::new(
+        Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
+}
+
+/// Which of `count` images a button shows.
+fn image_index(args: &Args, column: usize, row: usize, count: usize) -> usize {
+    let button = if args.icons > 0 {
+        // Count along the rows, or a small grid would never reach the last icon.
+        column * args.buttons + row
     } else {
-        None
+        column + row
     };
+    (button / args.image_freq) % count
+}
+
+fn setup_flex(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<Args>) {
+    let images = button_images(&args, &asset_server);
 
     let buttons_f = args.buttons as f32;
     let border = if args.no_borders {
@@ -246,7 +319,7 @@ fn setup_flex(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<
                             border,
                             border_color,
                             images.as_ref().map(|images| {
-                                images[((column + row) / args.image_freq) % images.len()].clone()
+                                images[image_index(&args, column, row, images.len())].clone()
                             }),
                             args.overflow_clip,
                         );
@@ -257,14 +330,7 @@ fn setup_flex(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<
 }
 
 fn setup_grid(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<Args>) {
-    let images = if 0 < args.image_freq {
-        Some(vec![
-            asset_server.load("branding/icon.png"),
-            asset_server.load("textures/Game Icons/wrench.png"),
-        ])
-    } else {
-        None
-    };
+    let images = button_images(&args, &asset_server);
 
     let buttons_f = args.buttons as f32;
     let border = if args.no_borders {
@@ -302,7 +368,7 @@ fn setup_grid(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<
                         border,
                         border_color,
                         images.as_ref().map(|images| {
-                            images[((column + row) / args.image_freq) % images.len()].clone()
+                            images[image_index(&args, column, row, images.len())].clone()
                         }),
                         args.overflow_clip,
                     );
@@ -381,14 +447,7 @@ fn despawn_ui(mut commands: Commands, root_node: Single<Entity, (With<Node>, Wit
 }
 
 fn setup_many_cameras(mut commands: Commands, asset_server: Res<AssetServer>, args: Res<Args>) {
-    let images = if 0 < args.image_freq {
-        Some(vec![
-            asset_server.load("branding/icon.png"),
-            asset_server.load("textures/Game Icons/wrench.png"),
-        ])
-    } else {
-        None
-    };
+    let images = button_images(&args, &asset_server);
 
     let buttons_f = args.buttons as f32;
     let border = if args.no_borders {
@@ -448,7 +507,7 @@ fn setup_many_cameras(mut commands: Commands, asset_server: Res<AssetServer>, ar
                                 border,
                                 border_color,
                                 images.as_ref().map(|images| {
-                                    images[((column + row) / args.image_freq) % images.len()]
+                                    images[image_index(&args, column, row, images.len())]
                                         .clone()
                                 }),
                                 args.overflow_clip,
