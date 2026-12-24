@@ -407,4 +407,39 @@ mod tests {
         let hit = world.ray_cast(Vec3::ZERO, -Vec3::Z, 50.0, 0.0).unwrap();
         assert!((hit - 3.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn capsule_that_only_touches_the_floor_has_no_contact() {
+        // The floor top is at y = 0 and the bottom sphere centre sits exactly one radius above
+        // it, so the overlap is exactly zero: touching is not overlapping.
+        let capsule = Capsule {
+            bottom: Vec3::new(0.0, 0.35, 0.0),
+            top: Vec3::new(0.0, 1.5, 0.0),
+            radius: 0.35,
+        };
+        let contact = capsule_vs_box(&capsule, &floor(), 0.7);
+        // A float rounding of the depth to a hair above zero is still a touch, not an overlap.
+        assert!(contact.map_or(true, |c| c.depth < 1e-4), "{:?}", contact);
+        assert!(!CollisionWorld::new(vec![floor()]).overlaps(&capsule, 1e-4));
+    }
+
+    #[test]
+    fn zero_size_box_collides_like_a_solid_point() {
+        // A box with zero extent has q = p - half = p, so its signed distance is the plain
+        // distance to its centre: a capsule whose bottom sphere is 0.3 m away with radius 0.4 m
+        // overlaps by 0.4 - 0.3 = 0.1 m and the surface point is the box centre itself.
+        let zero = SolidBox::aligned(Vec3::ZERO, Vec3::ZERO);
+        let capsule = Capsule {
+            bottom: Vec3::new(0.0, 0.3, 0.0),
+            top: Vec3::new(0.0, 1.5, 0.0),
+            radius: 0.4,
+        };
+        let contact = capsule_vs_box(&capsule, &zero, 0.7).expect("point body contact");
+        assert!((contact.depth - 0.1).abs() < 1e-3, "{}", contact.depth);
+        assert!(contact.normal.distance(Vec3::Y) < 1e-3, "{:?}", contact.normal);
+        assert!(contact.surface.distance(Vec3::ZERO) < 1e-3, "{:?}", contact.surface);
+        // Past the radius there is nothing left to hit.
+        let far = Capsule { bottom: Vec3::new(0.0, 0.5, 0.0), top: Vec3::new(0.0, 1.5, 0.0), radius: 0.4 };
+        assert!(capsule_vs_box(&far, &zero, 0.7).is_none());
+    }
 }

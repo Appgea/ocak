@@ -442,3 +442,27 @@ pub fn update_hud(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_show_sets_the_text_and_the_two_second_clock() {
+        let mut toast = Toast::default();
+        toast.show("Game saved");
+        assert_eq!(toast.text, "Game saved");
+        assert!((toast.remaining - 2.0).abs() < 1e-6, "{}", toast.remaining);
+    }
+
+    #[test]
+    fn toast_show_replaces_a_counting_down_message_and_resets_its_clock() {
+        let mut toast = Toast::default();
+        toast.show("Saved");
+        // The old message is nearly gone when a new one arrives.
+        toast.remaining = 0.3;
+        toast.show("Screenshot taken");
+        assert_eq!(toast.text, "Screenshot taken");
+        assert!((toast.remaining - 2.0).abs() < 1e-6, "{}", toast.remaining);
+    }
+}

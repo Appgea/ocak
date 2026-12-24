@@ -618,3 +618,107 @@ fn apply_cine_camera(
         grain.seed = (*frame % 100_000) as f32 + 1.0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// f/16 at 1/125 s and ISO 100, the sunny-16 numbers.
+    fn sunny_camera() -> OcakCineCamera {
+        OcakCineCamera {
+            aperture: 16.0,
+            shutter_speed_s: 1.0 / 125.0,
+            iso: 100.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ev100_matches_the_photographic_formula() {
+        // EV100 = log2(N^2 / t * 100 / S) = log2(256 / (1/125) * 1) = log2(32000) = 14.966.
+        assert!((sunny_camera().ev100() - 14.966).abs() < 0.02, "{}", sunny_camera().ev100());
+        // The default camera: f/2.8 at 1/48 s and ISO 100: log2(7.84 * 48) = log2(376.32) = 8.556.
+        let ev = OcakCineCamera::default().ev100();
+        assert!((ev - 8.556).abs() < 0.02, "{}", ev);
+    }
+
+    #[test]
+    fn exposure_ev100_subtracts_the_compensation() {
+        // Without compensation: 14.97, one stop brighter with +1.0: 15.97.
+        let mut c = sunny_camera();
+        assert!((c.exposure_ev100() - 14.966).abs() < 0.02, "{}", c.exposure_ev100());
+        c.ev_compensation = 1.0;
+        assert!((c.exposure_ev100() - 13.966).abs() < 0.02, "{}", c.exposure_ev100());
+    }
+
+    #[test]
+    fn effective_sensor_width_scales_with_the_squeeze() {
+        // A 2x anamorphic lens on a 36 mm sensor sees 72 mm.
+        let mut c = OcakCineCamera::default();
+        c.lens.anamorphic_squeeze = 2.0;
+        assert!((c.effective_sensor_width_mm() - 72.0).abs() < 1e-4);
+        // The squeeze is clamped to 0.1, so it never turns the sensor around.
+        c.lens.anamorphic_squeeze = 0.0;
+        assert!((c.effective_sensor_width_mm() - 3.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn horizontal_fov_shrinks_with_a_longer_lens() {
+        // 36 mm sensor: 2 * atan(18 / 35) = 0.9500 rad, 2 * atan(18 / 70) = 0.5034 rad.
+        let c = OcakCineCamera::default();
+        assert!((c.horizontal_fov() - 0.9500).abs() < 0.005, "{}", c.horizontal_fov());
+        let c70 = OcakCineCamera { focal_length_mm: 70.0, ..Default::default() };
+        let wide = c.horizontal_fov();
+        let tele = c70.horizontal_fov();
+        assert!((tele - 0.5034).abs() < 0.005, "{}", tele);
+        assert!(tele < wide);
+    }
+
+    #[test]
+    fn vertical_fov_widens_on_tall_screens() {
+        // 16:9: sensor height 36 * 9/16 = 20.25 mm, 2 * atan(10.125 / 35) = 0.5632 rad.
+        let c = OcakCineCamera::default();
+        let wide = c.vertical_fov(16.0 / 9.0);
+        assert!((wide - 0.5632).abs() < 0.005, "{}", wide);
+        // 9:16 portrait: sensor height 36 / 0.5625 = 64 mm, 2 * atan(32 / 35) = 1.4814 rad.
+        let tall = c.vertical_fov(9.0 / 16.0);
+        assert!((tall - 1.4814).abs() < 0.005, "{}", tall);
+        assert!(tall > wide);
+    }
+
+    #[test]
+    fn depth_of_field_near_sits_before_far() {
+        // f = 35 mm, f/2.8, CoC 0.024 mm: hyperfocal (35^2 / (2.8 * 0.024) + 35) = 18.264 m.
+        // Focused at 5 m: near = 5 * 18.229 / (18.264 + 5 - 0.07) = 3.930 m,
+        // far = 5 * 18.229 / (18.264 - 5) = 6.869 m.
+        let c = OcakCineCamera::default();
+        let (near, far) = c.depth_of_field_limits_m();
+        assert!((near - 3.930).abs() < 0.02, "{}", near);
+        assert!((far - 6.869).abs() < 0.02, "{}", far);
+        assert!(near < 5.0 && 5.0 < far);
+    }
+
+    #[test]
+    fn depth_of_field_far_is_endless_at_the_hyperfocal_distance() {
+        // Focused past the 18.264 m hyperfocal distance, the far limit is infinity.
+        let c = OcakCineCamera { focus_distance_m: 18.5, ..Default::default() };
+        let (near, far) = c.depth_of_field_limits_m();
+        assert!(far.is_infinite(), "{}", far);
+        assert!(near > 0.0 && near < 18.5);
+    }
+
+    #[test]
+    fn make_mask_is_the_right_size_and_brightest_at_the_centre() {
+        let image = make_mask(|d| (1.0 - d).max(0.0));
+        assert_eq!(image.width(), METERING_MASK_SIZE.0);
+        assert_eq!(image.height(), METERING_MASK_SIZE.1);
+        let data = image.data.as_ref().expect("mask data");
+        assert_eq!(data.len(), (METERING_MASK_SIZE.0 * METERING_MASK_SIZE.1) as usize);
+        // The pixel nearest the centre sits at d = sqrt(2) * 0.0278 / (64/36) = 0.0221,
+        // so its weight is 0.9779 and its byte is round(0.9779 * 255) = 249.
+        let centre = data[17 * METERING_MASK_SIZE.0 as usize + 31];
+        assert!((centre as i32 - 249).abs() <= 1, "{}", centre);
+        // A frame corner is at d = 1.13, outside the 1.0 falloff, so its byte is 0.
+        assert_eq!(data[0], 0);
+    }
+}
