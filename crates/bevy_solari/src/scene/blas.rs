@@ -25,7 +25,7 @@ const MAX_COMPACTION_VERTICES_PER_FRAME: u32 = 400_000;
 /// Under the `wgpu_hal` build path, we need to manage BLAS lifetimes ourselves.
 /// Since solari keeps both current and previous frame TLAS's around, only after
 /// two TLAS builds since we marked it for deletion is it safe to delete a BLAS.
-const TLAS_BUILDS_BEFORE_DELETION_ALLOWED: usize = 2;
+pub(crate) const TLAS_BUILDS_BEFORE_DELETION_ALLOWED: usize = 2;
 
 #[derive(Resource, Default)]
 pub struct BlasManager {
@@ -35,7 +35,13 @@ pub struct BlasManager {
     /// BLAS that are pending deletion, one batch per TLAS build. The back batch collects
     /// retirements since the last build, and every batch ahead of it has one more build to wait
     /// out.
-    pending_deletions: VecDeque<Vec<Blas>>,
+    pending_deletions: VecDeque<PendingDeletion>,
+}
+
+/// A batch of retired BLAS, plus how many TLAS builds have happened since it was sealed.
+struct PendingDeletion {
+    blas: Vec<Blas>,
+    builds: u32,
 }
 
 impl BlasManager {
@@ -53,8 +59,26 @@ impl BlasManager {
 
     pub fn note_tlas_build(&mut self) {
         if !self.pending_deletions.is_empty() {
-            self.pending_deletions.push_back(Vec::new());
+            for batch in &mut self.pending_deletions {
+                batch.builds += 1;
+            }
+            self.pending_deletions.push_back(PendingDeletion {
+                blas: Vec::new(),
+                builds: 0,
+            });
         }
+    }
+
+    /// Whether some retired BLAS still needs more TLAS builds before deletion is safe.
+    ///
+    /// TLAS reuse skips builds on static scenes, so these outstanding retirements force builds
+    /// instead of waiting for the next scene change, which could be arbitrarily far away.
+    pub fn retirements_outstanding(&self) -> bool {
+        retirements_outstanding(
+            self.pending_deletions
+                .iter()
+                .map(|batch| (batch.blas.len(), batch.builds)),
+        )
     }
 
     fn insert(&mut self, mesh: (AssetId<Mesh>, bool), blas: Blas) {
@@ -77,11 +101,27 @@ impl BlasManager {
     }
 
     fn retire(&mut self, blas: Blas) {
-        match self.pending_deletions.back_mut() {
-            Some(batch) => batch.push(blas),
-            None => self.pending_deletions.push_back(vec![blas]),
-        }
+        let batch = match self.pending_deletions.back_mut() {
+            Some(batch) => batch,
+            None => {
+                self.pending_deletions.push_back(PendingDeletion {
+                    blas: Vec::new(),
+                    builds: 0,
+                });
+                self.pending_deletions.back_mut().unwrap()
+            }
+        };
+        batch.blas.push(blas);
     }
+}
+
+/// Whether any batch holds retired BLAS with fewer than [`TLAS_BUILDS_BEFORE_DELETION_ALLOWED`]
+/// builds since it was sealed. Empty batches never hold resources, so their build count is
+/// irrelevant.
+pub(crate) fn retirements_outstanding(mut batches: impl Iterator<Item = (usize, u32)>) -> bool {
+    batches.any(|(blas_count, builds)| {
+        blas_count > 0 && builds < TLAS_BUILDS_BEFORE_DELETION_ALLOWED as u32
+    })
 }
 
 pub fn prepare_raytracing_blas(
@@ -229,7 +269,8 @@ pub fn delete_raytracing_blas(
     if let Some(deletable) = blas_manager
         .pending_deletions
         .pop_front()
-        .filter(|b| !b.is_empty())
+        .filter(|batch| !batch.blas.is_empty())
+        .map(|batch| batch.blas)
     {
         render_queue.on_submitted_work_done(move || drop(deletable));
     }

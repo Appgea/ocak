@@ -200,6 +200,7 @@ pub fn prepare_raytracing_scene_resources(
         &render_device,
         build_ready,
         needs_previous_frame_data,
+        blas_manager.retirements_outstanding(),
     );
 }
 

@@ -47,6 +47,8 @@ const TLAS_BUILD_FLAGS: wgpu::AccelerationStructureFlags =
 
 /// The `wgpu_hal` operations a raw TLAS build needs, bound to one backend by [`resolve`].
 pub trait RawTlasBackend: Send + Sync {
+    fn supports_reuse(&self) -> bool;
+
     /// Scratch space a TLAS build over `instance_count` instances of `instances` needs.
     fn scratch_size(
         &self,
@@ -202,6 +204,10 @@ impl<A: hal::Api> Hal<A> {
 }
 
 impl<A: hal::Api> RawTlasBackend for Hal<A> {
+    fn supports_reuse(&self) -> bool {
+        A::VARIANT == wgpu::Backend::Vulkan
+    }
+
     fn scratch_size(
         &self,
         render_device: &RenderDevice,

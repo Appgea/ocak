@@ -114,6 +114,55 @@ pub struct TlasState {
     scratch_sized_for: u32,
     pub instance_setup_bind_group: Option<BindGroup>,
     instance_setup_buffer_ids: Option<[BufferId; 3]>,
+    /// Set by the last [`Self::advance`] when the current build can be kept, making
+    /// [`build_raytracing_tlas`] a no-op for exactly that frame.
+    skip_build: bool,
+    /// Whether a TLAS build input changed since the last successful build, so the descriptors
+    /// cannot be reused as they are.
+    dirty: bool,
+    /// What the last successful raw-path build consumed. `None` until the first build.
+    last_build: Option<RawBuildRecord<BufferId>>,
+}
+
+/// Everything a raw-path TLAS build consumed, kept to recognize an identical next frame.
+#[derive(Clone, Copy)]
+struct RawBuildRecord<I> {
+    instance_count: u32,
+    /// Which of [`TlasState::structures`] the build went into.
+    built_index: usize,
+    /// Ids of the transforms, BLAS address, instance descriptor and scratch buffers.
+    buffer_ids: [I; 4],
+}
+
+/// Whether last frame's build still covers this frame's TLAS inputs exactly.
+///
+/// Only builds recorded on the raw path are stable enough to hold the GPU's structure for another
+/// frame; `wgpu-core` owns its builds' lifetimes and is always rebuilt. Reuse is single-buffered
+/// only: while double buffered the build target alternates each frame, so keeping a build would
+/// leave this frame's structure stale behind a previous-frame one. `built` means the build target
+/// still exists, is marked built, and still has capacity for `instance_count`. A skipped build also
+/// stops [`BlasManager::note_tlas_build`] from draining, so outstanding retirements force a build.
+fn raw_build_reusable<I: Copy + PartialEq>(
+    raw_path: bool,
+    single_buffered: bool,
+    built: bool,
+    dirty: bool,
+    retirements_outstanding: bool,
+    record: Option<RawBuildRecord<I>>,
+    current_index: usize,
+    instance_count: u32,
+    buffer_ids: [I; 4],
+) -> bool {
+    raw_path
+        && single_buffered
+        && built
+        && !dirty
+        && !retirements_outstanding
+        && record.is_some_and(|r| {
+            r.built_index == current_index
+                && r.instance_count == instance_count
+                && r.buffer_ids == buffer_ids
+        })
 }
 
 impl TlasState {
@@ -132,6 +181,9 @@ impl TlasState {
             scratch_sized_for: 0,
             instance_setup_bind_group: None,
             instance_setup_buffer_ids: None,
+            skip_build: false,
+            dirty: true,
+            last_build: None,
         }
     }
 
@@ -148,7 +200,10 @@ impl TlasState {
     /// it and nothing reads last frame's contents.
     ///
     /// `build_ready` reports whether this frame will be able to record a build. When false nothing
-    /// is allocated or swapped, though an unused structure is still released.
+    /// is allocated or swapped, though an unused structure is still released. When
+    /// `retirements_outstanding`, a build must happen even if nothing changed, so retired BLAS
+    /// keep draining over long static stretches. Builds are never reused while double buffered;
+    /// the swap below would otherwise leave this frame's structure stale behind last frame's.
     pub fn advance(
         &mut self,
         instances: &InstanceState,
@@ -156,8 +211,12 @@ impl TlasState {
         render_device: &RenderDevice,
         build_ready: bool,
         double_buffered: bool,
+        retirements_outstanding: bool,
     ) {
         let _span = info_span!("advance_tlas").entered();
+        self.skip_build = false;
+        // Snapshot and clear, so writes racing this frame still mark the next one.
+        self.dirty |= instances.take_tlas_dirty();
 
         // Free the retained structure as soon as nothing wants it
         self.set_double_buffered(double_buffered, bind_groups);
@@ -174,9 +233,49 @@ impl TlasState {
             instances.slots.high_water_mark()
         );
 
+        let instance_count = instances.slots.high_water_mark();
+
+        // Hold last frame's build when every input it consumed is byte-identical. Only the raw
+        // path's builds are proven stable enough to be kept, and only while single buffered, since
+        // double buffering alternates the build target every frame; see `raw_build_reusable`.
+        let target_holds_build = self.structures[self.current_index].is_some()
+            && self.capacity[self.current_index] >= instance_count
+            && self.built[self.current_index];
+        let reusable = self.raw.is_some_and(|backend| backend.supports_reuse())
+            && match (
+                instances.transforms.buffer(),
+                instances.blas_refs.buffer(),
+                self.instance_descriptors.as_ref(),
+                self.scratch.as_ref(),
+            ) {
+                (Some(transforms), Some(blas_refs), Some(descriptors), Some(scratch)) => {
+                    raw_build_reusable(
+                        true,
+                        !self.double_buffered,
+                        target_holds_build,
+                        self.dirty,
+                        retirements_outstanding,
+                        self.last_build,
+                        self.current_index,
+                        instance_count,
+                        [
+                            transforms.id(),
+                            blas_refs.id(),
+                            descriptors.id(),
+                            scratch.id(),
+                        ],
+                    )
+                }
+                _ => false,
+            };
+        if reusable {
+            self.skip_build = true;
+            return;
+        }
+        self.dirty = true;
+
         // Secure every build input before committing the swap. Neither buffer exists on the
         // wgpu-core path, which builds from instances written into the TLAS itself.
-        let instance_count = instances.slots.high_water_mark();
         if self.raw.is_some() {
             self.reserve_instance_descriptors(instance_count, render_device);
             self.reserve_tlas_scratch(render_device);
@@ -201,6 +300,8 @@ impl TlasState {
     ) {
         if self.double_buffered != double_buffered {
             self.double_buffered = double_buffered;
+            // The structures' roles changed, so last frame's build no longer describes them.
+            self.dirty = true;
             bind_groups.invalid = true;
         }
         if double_buffered {
@@ -213,6 +314,7 @@ impl TlasState {
         if self.structures[previous_index].take().is_some() {
             self.capacity[previous_index] = 0;
             self.built[previous_index] = false;
+            self.dirty = true;
             bind_groups.invalid = true;
         }
     }
@@ -326,6 +428,16 @@ impl TlasState {
         self.built[current_index] = false;
         bind_groups.invalid = true;
     }
+
+    /// Records a successful raw-path build, unlocking descriptor reuse until something changes.
+    fn record_raw_build(&mut self, instance_count: u32, buffer_ids: [BufferId; 4]) {
+        self.last_build = Some(RawBuildRecord {
+            instance_count,
+            built_index: self.current_index,
+            buffer_ids,
+        });
+        self.dirty = false;
+    }
 }
 
 /// Records this frame's TLAS build into the render graph's command encoder.
@@ -337,6 +449,11 @@ pub fn build_raytracing_tlas(
     mut render_context: RenderContext,
 ) {
     let bindings = &mut *bindings;
+    if bindings.tlas.skip_build {
+        // Nothing changed since the build now in the structure; keep it instead of rebuilding.
+        bindings.tlas.skip_build = false;
+        return;
+    }
     let current_index = bindings.tlas.current_index;
 
     let built = match bindings.tlas.raw {
@@ -352,6 +469,25 @@ pub fn build_raytracing_tlas(
         // This structure no longer points at whatever was retired before it, which is what lets the
         // oldest retirements go
         blas_manager.note_tlas_build();
+        // Remember exactly what this build consumed, so a later identical frame can keep it.
+        if bindings.tlas.raw.is_some()
+            && let (Some(transforms), Some(blas_refs), Some(descriptors), Some(scratch)) = (
+                bindings.instances.transforms.buffer(),
+                bindings.instances.blas_refs.buffer(),
+                bindings.tlas.instance_descriptors.as_ref(),
+                bindings.tlas.scratch.as_ref(),
+            )
+        {
+            bindings.tlas.record_raw_build(
+                bindings.instances.slots.high_water_mark(),
+                [
+                    transforms.id(),
+                    blas_refs.id(),
+                    descriptors.id(),
+                    scratch.id(),
+                ],
+            );
+        }
     }
 }
 
@@ -528,7 +664,8 @@ fn build_tlas_through_wgpu_core(
 
 #[cfg(test)]
 mod tests {
-    use super::{tlas_capacity_for, TLAS_MIN_CAPACITY};
+    use super::{raw_build_reusable, tlas_capacity_for, RawBuildRecord, TLAS_MIN_CAPACITY};
+    use crate::scene::blas::TLAS_BUILDS_BEFORE_DELETION_ALLOWED;
 
     #[test]
     fn tlas_capacity_grows_geometrically_at_boundaries() {
@@ -537,5 +674,268 @@ mod tests {
         assert_eq!(tlas_capacity_for(TLAS_MIN_CAPACITY + 1), 192);
         assert_eq!(tlas_capacity_for(192), 192);
         assert_eq!(tlas_capacity_for(193), 288);
+    }
+
+    /// A static frame on the raw path, single buffered: nothing changed, last frame's build covers
+    /// it exactly.
+    #[test]
+    fn static_scene_reuses_last_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        assert!(raw_build_reusable(
+            true,
+            true,
+            true,
+            false,
+            false,
+            Some(record),
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+    }
+
+    /// While double buffered the build target alternates every frame, so keeping a build would
+    /// leave this frame's structure stale behind last frame's: reuse is refused and the fallback is
+    /// a full build.
+    #[test]
+    fn double_buffered_falls_back_to_a_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        assert!(!raw_build_reusable(
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(record),
+            1,
+            7,
+            [1, 2, 3, 4]
+        ));
+        // ..even with the record matching the current target
+        assert!(!raw_build_reusable(
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(record),
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+    }
+
+    /// The build target is part of the record: a structure that holds the other slot's build cannot
+    /// cover this frame's build.
+    #[test]
+    fn built_target_mismatch_forces_a_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 1,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        assert!(!raw_build_reusable(
+            true,
+            true,
+            true,
+            false,
+            false,
+            Some(record),
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+    }
+
+    /// A moved or newly written transform: the descriptors would differ, so rebuild.
+    #[test]
+    fn dirty_inputs_force_a_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        assert!(!raw_build_reusable(
+            true,
+            true,
+            true,
+            true,
+            false,
+            Some(record),
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+    }
+
+    /// An instance added or removed: the built-over range changed, so rebuild.
+    #[test]
+    fn slot_count_change_forces_a_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        assert!(!raw_build_reusable(
+            true,
+            true,
+            true,
+            false,
+            false,
+            Some(record),
+            0,
+            8,
+            [1, 2, 3, 4]
+        ));
+        assert!(!raw_build_reusable(
+            true,
+            true,
+            true,
+            false,
+            false,
+            Some(record),
+            0,
+            6,
+            [1, 2, 3, 4]
+        ));
+    }
+
+    /// A realloc of any build input buffer, including TLAS capacity growth: rebuild.
+    #[test]
+    fn reallocated_inputs_force_a_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        for slot in 0..4 {
+            let mut ids = [1, 2, 3, 4];
+            ids[slot] = 99;
+            assert!(
+                !raw_build_reusable(
+                    true, true, true, false, false, Some(record), 0, 7, ids
+                ),
+                "realloc of buffer {slot} was not detected"
+            );
+        }
+    }
+
+    /// The build target must still hold the build: a dropped structure, or one whose capacity no
+    /// longer covers the instance count, forces a rebuild.
+    #[test]
+    fn lost_build_target_forces_a_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        assert!(!raw_build_reusable(
+            true,
+            true,
+            false,
+            false,
+            false,
+            Some(record),
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+    }
+
+    /// Retired BLAS still waiting out [`TLAS_BUILDS_BEFORE_DELETION_ALLOWED`] builds force builds,
+    /// so they drain even when nothing else changes for a long time.
+    #[test]
+    fn outstanding_retirements_force_a_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        for builds in 0..TLAS_BUILDS_BEFORE_DELETION_ALLOWED {
+            assert!(
+                !raw_build_reusable(
+                    true, true, true, false, true, Some(record), 0, 7, [1, 2, 3, 4]
+                ),
+                "{builds} builds outstanding should not allow reuse"
+            );
+        }
+    }
+
+    /// The wgpu-core path owns its builds' lifetimes, so it is never reused, and neither is an
+    /// unbuilt or never-built structure.
+    #[test]
+    fn other_paths_always_build() {
+        let record = RawBuildRecord {
+            instance_count: 7,
+            built_index: 0,
+            buffer_ids: [1, 2, 3, 4],
+        };
+        assert!(!raw_build_reusable(
+            false,
+            true,
+            true,
+            false,
+            false,
+            Some(record),
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+        assert!(!raw_build_reusable(
+            true,
+            true,
+            false,
+            false,
+            false,
+            Some(record),
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+        assert!(!raw_build_reusable(
+            true,
+            true,
+            true,
+            false,
+            false,
+            None,
+            0,
+            7,
+            [1, 2, 3, 4]
+        ));
+    }
+
+    /// A retirement is exactly covered by [`TLAS_BUILDS_BEFORE_DELETION_ALLOWED`] builds, and stops
+    /// forcing builds once those have happened. Empty batches between builds never hold resources,
+    /// so they must not keep forcing builds forever.
+    #[test]
+    fn retirements_drain_after_two_builds() {
+        use crate::scene::blas::retirements_outstanding;
+
+        assert!(!retirements_outstanding([].into_iter()));
+        // A retired BLAS with no build since
+        assert!(retirements_outstanding([(1, 0)].into_iter()));
+        // One build since, one to go
+        assert!(retirements_outstanding([(1, 1)].into_iter()));
+        // Both builds happened
+        assert!(!retirements_outstanding([(1, 2)].into_iter()));
+        // The steady state of an old scene: only empty batches remain from earlier retirements
+        assert!(!retirements_outstanding(
+            [(0, 0), (0, 1), (0, 7)].into_iter()
+        ));
+        // A fresh retirement among covered ones still forces builds
+        assert!(retirements_outstanding([(1, 3), (1, 0)].into_iter()));
+        // ..and those cover the fresh batch after two builds
+        assert!(!retirements_outstanding(
+            [(1, 3), (1, 2), (0, 0)].into_iter()
+        ));
     }
 }

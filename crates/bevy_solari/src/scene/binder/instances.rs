@@ -22,7 +22,11 @@ use bevy_render::{
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::once;
 use bytemuck::{Pod, Zeroable};
-use core::{hash::Hash, num::NonZeroU32};
+use core::{
+    hash::Hash,
+    num::NonZeroU32,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 use tracing::{info_span, warn};
 
 pub const MAX_MESH_SLAB_COUNT: NonZeroU32 = NonZeroU32::new(500).unwrap();
@@ -87,6 +91,12 @@ pub struct InstanceState {
     pub material_ids: AtomicSparseBufferVec<u32>,
     pub blas_refs: AtomicSparseBufferVec<GpuBlasRef>,
     pub slots: IndexAllocator,
+    /// Whether any TLAS build input has changed since the last time the TLAS state asked.
+    ///
+    /// Set by every write that lands in the TLAS's instance descriptors: a transform, a BLAS
+    /// address, or the slot set itself. Swap-and-clear keeps writes racing a frame's read from
+    /// being lost, as [`Self::take_tlas_dirty`] explains.
+    tlas_dirty: AtomicBool,
     records: EntityHashMap<Instance>,
     pub live_count: u32,
     pub requested_candidate_meshes: HashSet<AssetId<Mesh>>,
@@ -106,6 +116,7 @@ impl InstanceState {
             material_ids: storage_buffer("solari_material_ids"),
             blas_refs: storage_buffer("solari_blas_refs"),
             slots: IndexAllocator::new(),
+            tlas_dirty: AtomicBool::new(true),
             records: EntityHashMap::default(),
             live_count: 0,
             requested_candidate_meshes: HashSet::default(),
@@ -269,7 +280,11 @@ impl InstanceState {
 
         let slot = match previous {
             Some(previous) => previous.slot,
-            None => self.slots.allocate(),
+            None => {
+                // A new slot extends the TLAS's built-over range, so the descriptors change.
+                self.tlas_dirty.store(true, Relaxed);
+                self.slots.allocate()
+            }
         };
         self.reserve_slot(slot);
 
@@ -384,14 +399,25 @@ impl InstanceState {
         transform: &GlobalTransform,
         previous_frame_transform: &PreviousGlobalTransform,
     ) {
-        self.transforms.set_if_changed(
-            slot,
-            GpuTransform(Affine3::from(transform.affine()).to_transpose()),
-        );
+        let current = GpuTransform(Affine3::from(transform.affine()).to_transpose());
+        if self.transforms.get(slot) != current {
+            // The TLAS's instance descriptors read these transforms, so the next frame's build
+            // inputs differ.
+            self.tlas_dirty.store(true, Relaxed);
+            self.transforms.set_if_changed(slot, current);
+        }
         self.previous_frame_transforms.set_if_changed(
             slot,
             GpuTransform(Affine3::from(previous_frame_transform.0).to_transpose()),
         );
+    }
+
+    /// Takes and clears [`Self::tlas_dirty`], reporting whether a TLAS build input changed.
+    ///
+    /// Swap-and-clear instead of load-and-clear: an extraction thread may flip the flag between
+    /// the load and the clear, and losing that write would leave the TLAS stale.
+    pub fn take_tlas_dirty(&self) -> bool {
+        self.tlas_dirty.swap(false, Relaxed)
     }
 
     /// Points a slot at an acceleration structure, or at nothing, keeping `live_count` in step.
@@ -402,6 +428,7 @@ impl InstanceState {
             return;
         }
         self.blas_refs.set(slot, reference);
+        self.tlas_dirty.store(true, Relaxed);
 
         if previous == GpuBlasRef::NONE {
             self.live_count += 1;
@@ -435,6 +462,8 @@ impl InstanceState {
 
         self.deactivate_instance(lights, entity, &mut instance);
         self.slots.release(instance.slot);
+        // Releasing a slot can shrink the TLAS's built-over range, so the descriptors change.
+        self.tlas_dirty.store(true, Relaxed);
         self.pending_refresh.remove(&entity);
         unlink(&mut self.mesh_instances, &instance.mesh, entity);
         unlink(&mut self.material_instances, &instance.material, entity);
