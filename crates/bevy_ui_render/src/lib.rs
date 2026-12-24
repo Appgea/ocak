@@ -14,6 +14,7 @@ mod image;
 pub use image::ImageNodeAssetChangedSystems;
 mod pipeline;
 pub mod render_pass;
+mod reuse;
 mod text;
 pub mod ui_material;
 mod ui_material_pipeline;
@@ -54,8 +55,8 @@ use bevy_math::{proj, Affine2, FloatOrd, Rect, UVec4, Vec2};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
-        sort_phase_system, AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex,
-        ViewSortedRenderPhases,
+        AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex,
+        sort_phase_system, ViewSortedRenderPhases,
     },
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
@@ -2018,7 +2019,9 @@ pub(crate) const QUAD_VERTEX_POSITIONS: [Vec2; 4] = [
     Vec2::new(-0.5, 0.5),
 ];
 
-#[derive(Component, Debug)]
+/// A batch of UI vertices sharing one image; Clone lets the reuse path
+/// re-attach saved batches to the cleared node entities.
+#[derive(Component, Debug, Clone)]
 pub struct UiBatch {
     pub range: Range<u32>,
     pub image: AssetId<Image>,
@@ -2127,6 +2130,7 @@ pub fn prepare_uinodes(
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
     events: Res<SpriteAssetEvents>,
     mut previous_len: Local<usize>,
+    mut last_build: Local<Option<reuse::LastUiBuild>>,
 ) {
     // If an image has changed, the GpuImage has (probably) changed
     for event in &events.images {
@@ -2141,22 +2145,70 @@ pub fn prepare_uinodes(
         };
     }
 
-    if let Some(view_binding) = view_uniforms.uniforms.binding() {
-        let mut batches: Vec<(Entity, UiBatch)> = Vec::with_capacity(*previous_len);
+    // A signature of the sorted phase items of this frame, used to decide
+    // whether the previous vertex/index build still matches what is on screen.
+    let candidate: Vec<(RetainedViewEntity, Vec<(Entity, MainEntity, FloatOrd, bool)>)> = phases
+        .iter()
+        .map(|(view, phase)| {
+            (
+                *view,
+                phase
+                    .items
+                    .iter()
+                    .map(|(_, item)| (item.entity.0, item.entity.1, item.sort_key, item.indexed))
+                    .collect(),
+            )
+        })
+        .collect();
+    let reused = if reuse::should_reuse(
+        &extracted_uinodes,
+        &events.images,
+        last_build.as_ref(),
+        &candidate,
+    ) {
+        Some(last_build.as_ref().unwrap())
+    } else {
+        None
+    };
 
-        ui_meta.vertices.clear();
-        ui_meta.indices.clear();
+    if let Some(view_binding) = view_uniforms.uniforms.binding() {
         ui_meta.view_bind_group = Some(render_device.create_bind_group(
             "ui_view_bind_group",
             &pipeline_cache.get_bind_group_layout(&ui_pipeline.view_layout),
             &BindGroupEntries::single(view_binding),
         ));
 
+        if let Some(last) = reused {
+            // Nothing changed: keep the vertex and index buffers as they are
+            // and only re-attach the batch ranges and batch components, which
+            // were removed during cleanup.
+            for saved in &last.views {
+                if let Some(phase) = phases.get_mut(&saved.view) {
+                    for (item_index, range) in saved.ranges.iter().enumerate() {
+                        phase.items[item_index].batch_range = range.clone();
+                    }
+                }
+            }
+            commands.try_insert_batch(
+                last.views
+                    .iter()
+                    .flat_map(|view| view.batches.iter().cloned())
+                    .collect::<Vec<_>>(),
+            );
+        } else {
+        let mut had_missing_images = false;
+        let mut saved_views: Vec<reuse::ViewBuild> = Vec::new();
+        let mut batches: Vec<(Entity, UiBatch)> = Vec::with_capacity(*previous_len);
+
+        ui_meta.vertices.clear();
+        ui_meta.indices.clear();
+
         // Buffer indexes
         let mut vertices_index = 0;
         let mut indices_index = 0;
 
-        for ui_phase in phases.values_mut() {
+        for (view_key, ui_phase) in phases.iter_mut() {
+            let batches_before_view = batches.len();
             let mut batch_item_index = 0;
             let mut batch_image_handle = None;
 
@@ -2171,8 +2223,7 @@ pub fn prepare_uinodes(
                     continue;
                 };
 
-                // Initialize the batch range to be zero-length initially.
-                // We'll extend it as we accumulate items into this batch.
+                // Initialize the batch range to be zero-length initially. We'll extend it as we accumulate items into this batch.
                 item.batch_range = (item_index as u32)..(item_index as u32);
 
                 let mut existing_batch = batches.last_mut();
@@ -2210,6 +2261,7 @@ pub fn prepare_uinodes(
 
                         existing_batch = batches.last_mut();
                     } else {
+                        had_missing_images = true;
                         continue;
                     }
                 } else if batch_image_handle == Some(AssetId::default())
@@ -2236,6 +2288,7 @@ pub fn prepare_uinodes(
                                 )
                             });
                     } else {
+                        had_missing_images = true;
                         continue;
                     }
                 }
@@ -2418,19 +2471,42 @@ pub fn prepare_uinodes(
                 existing_batch.unwrap().1.range.end = vertices_index;
                 ui_phase.items[batch_item_index].batch_range_mut().end += 1;
             }
+
+            // Save this view's build state so a later frame with nothing
+            // changed can reuse it.
+            saved_views.push(reuse::ViewBuild {
+                view: *view_key,
+                items: candidate
+                    .iter()
+                    .find(|(view, _)| view == view_key)
+                    .map(|(_, items)| items.clone())
+                    .unwrap_or_default(),
+                ranges: ui_phase
+                    .items
+                    .iter()
+                    .map(|(_, item)| item.batch_range.clone())
+                    .collect(),
+                batches: batches[batches_before_view..].to_vec(),
+            });
         }
 
         ui_meta.vertices.write_buffer(&render_device, &render_queue);
         ui_meta.indices.write_buffer(&render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
+        *last_build = Some(reuse::LastUiBuild {
+            views: saved_views,
+            had_missing_images,
+        });
+        }
     }
 }
 
 /// A render-world system that removes all [`UiBatch`] components.
 ///
-/// They're currently rebuilt from scratch every frame, so we have to remove
-/// them.
+/// `prepare_uinodes` re-creates them each frame (or re-inserts the saved
+/// batches when it reuses the previous build), so they must be removed
+/// first.
 ///
 /// This is run during the render cleanup phase.
 pub fn clear_batches(mut commands: Commands, batches_query: Query<Entity, With<UiBatch>>) {
