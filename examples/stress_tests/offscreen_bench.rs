@@ -1,41 +1,110 @@
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use bevy::{
+    app::SubApp,
     camera::RenderTarget,
     diagnostic::DiagnosticsStore,
+    ecs::schedule::{ScheduleLabel, SingleThreadedExecutor},
     prelude::*,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
         render_resource::{TextureFormat, TextureUsages},
         view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
+        RenderApp,
     },
 };
 
 #[derive(Resource)]
 pub struct BenchmarkMode;
 
+/// Holds back the warm-up while it exists. A scene that loads files inserts this and removes it
+/// once everything is in place, so that the last frame shows the same picture on every run.
+#[derive(Resource)]
+#[allow(dead_code, reason = "only scenes that load files need it")]
+pub struct WaitForScene;
+
+/// Wall time of each stage, one entry per frame. Waits inside a stage count towards it.
+#[derive(Default)]
+struct StageTimes {
+    main: Vec<Duration>,
+    extract: Vec<Duration>,
+    render: Vec<Duration>,
+}
+
+type SharedTimes = Arc<Mutex<StageTimes>>;
+
+#[derive(ScheduleLabel, Debug, Hash, PartialEq, Eq, Clone)]
+struct TimedUpdate;
+
+/// Makes `app` run its update schedule inside a timed one.
+fn time_update(app: &mut SubApp, mut record: impl FnMut(Duration) + Send + Sync + 'static) {
+    let update = app.update_schedule.expect("the app has an update schedule");
+    let mut timed = Schedule::new(TimedUpdate);
+    timed.set_executor(SingleThreadedExecutor::new());
+    timed.add_systems(move |world: &mut World| {
+        let start = Instant::now();
+        world.run_schedule(update);
+        record(start.elapsed());
+    });
+    app.add_schedule(timed);
+    app.update_schedule = Some(TimedUpdate.intern());
+}
+
+fn time_stages(app: &mut App) -> SharedTimes {
+    let times = SharedTimes::default();
+    let main = times.clone();
+    time_update(app.main_mut(), move |time| {
+        main.lock().unwrap().main.push(time);
+    });
+    let render_app = app.sub_app_mut(RenderApp);
+    let render = times.clone();
+    time_update(render_app, move |time| {
+        render.lock().unwrap().render.push(time);
+    });
+    let mut extract = render_app
+        .take_extract()
+        .expect("the render app has an extract function");
+    let extracted = times.clone();
+    render_app.set_extract(move |main_world, render_world| {
+        let start = Instant::now();
+        extract(main_world, render_world);
+        extracted.lock().unwrap().extract.push(start.elapsed());
+    });
+    times
+}
+
+/// Times whichever single camera the scene spawned, 2D or 3D.
 pub fn install(app: &mut App, shots: Option<PathBuf>) {
     app.insert_resource(BenchmarkMode);
     if !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
         app.add_plugins(RenderDiagnosticsPlugin);
     }
+    let times = time_stages(app);
     app.add_systems(
         PostStartup,
         move |mut commands: Commands,
               mut images: ResMut<Assets<Image>>,
-              camera: Single<Entity, With<Camera3d>>| {
+              cameras: Query<Entity, With<Camera>>| {
+            let camera = cameras
+                .single()
+                .expect("the offscreen bench needs exactly one camera");
             let mut image =
                 Image::new_target_texture(960, 540, TextureFormat::Rgba8UnormSrgb, None);
             image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
             let target = images.add(image);
             commands
-                .entity(*camera)
+                .entity(camera)
                 .insert(RenderTarget::Image(target.clone().into()));
             commands.insert_resource(Bench {
                 target,
                 shots: shots.clone(),
                 frame: 0,
                 start: None,
+                times: times.clone(),
             });
         },
     );
@@ -48,22 +117,40 @@ struct Bench {
     shots: Option<PathBuf>,
     frame: usize,
     start: Option<Instant>,
+    times: SharedTimes,
 }
 
 fn measure(
     mut commands: Commands,
     mut bench: ResMut<Bench>,
     diagnostics: Res<DiagnosticsStore>,
+    wait: Option<Res<WaitForScene>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if wait.is_some() {
+        return;
+    }
     bench.frame += 1;
     match bench.frame {
-        90 => bench.start = Some(Instant::now()),
+        90 => {
+            *bench.times.lock().unwrap() = StageTimes::default();
+            bench.start = Some(Instant::now());
+        }
         210 => {
             println!(
                 "frame time average: {:.4} ms",
                 bench.start.unwrap().elapsed().as_secs_f64() * 1000.0 / 120.0
             );
+            let times = std::mem::take(&mut *bench.times.lock().unwrap());
+            for (stage, times) in [
+                ("main schedule", times.main),
+                ("extract", times.extract),
+                ("render schedule", times.render),
+            ] {
+                let average = times.iter().sum::<Duration>().as_secs_f64() * 1000.0
+                    / times.len().max(1) as f64;
+                println!("{stage} average: {average:.4} ms");
+            }
             for d in diagnostics.iter() {
                 let path = d.path().to_string();
                 if let Some(pass) = path.strip_suffix("/elapsed_gpu") {

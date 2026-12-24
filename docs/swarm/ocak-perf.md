@@ -45,6 +45,33 @@ On the RTX 4080 the light scene averaged 48.54 ms per frame. Its median GPU span
 
 ![Fixed camera looking out at the field of meshes](shots/ocak-perf-many_cubes.png)
 
+## Menus, text and characters
+
+Two runs each on 24 December 2026, engine at 3fb37c850, RTX 4080 with driver 610.88, Vulkan, 960 by 540. All values are milliseconds per frame, first run / second run.
+
+| Scene | Frame | Main | Extract | Render | GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 12,100 buttons, an icon on every fourth | 51.97 / 35.28 | 14.47 / 9.43 | 8.37 / 5.77 | 43.47 / 29.41 | 0.081 / 0.085 |
+| The same with text | 108.38 / 104.50 | 40.33 / 38.05 | 41.12 / 38.75 | 67.13 / 65.53 | 0.223 / 0.221 |
+| With text and an icon on every button | 107.94 / 116.96 | 38.59 / 41.79 | 41.23 / 45.38 | 66.66 / 71.34 | 0.230 / 0.227 |
+| Glyphs, UI and 2D text | 19.46 / 18.59 | 3.64 / 4.58 | 1.70 / 1.64 | 17.58 / 16.85 | 0.290 / 0.287 |
+| 1,000 animated foxes | 7.14 / 8.60 | 5.33 / 5.95 | 0.97 / 1.37 | 6.07 / 7.14 | 0.666 / 0.709 |
+
+Frame, main, extract and render are wall times, so a wait inside a stage counts towards it. Main and render overlap, so they do not add up to the frame. Other builds ran on this PC: compare two versions in A B B A order, never against this table. GPU is the median span of the timed passes.
+
+Both runs of a scene write the same `view.png`. The menu costs the processor far more than the graphics card.
+
+```powershell
+cargo build --release --example many_buttons --example many_glyphs --example many_foxes --no-default-features --features ocak,bevy_ui_widgets,bevy_picking
+.\target\release\examples\many_buttons.exe --bench --shoot target\shots\buttons
+.\target\release\examples\many_buttons.exe --text --bench --shoot target\shots\buttons-text
+.\target\release\examples\many_buttons.exe --text --image-freq 1 --bench --shoot target\shots\buttons-text-icons
+.\target\release\examples\many_glyphs.exe --bench --shoot target\shots\glyphs
+.\target\release\examples\many_foxes.exe --bench --shoot target\shots\foxes
+```
+
+Look at `view.png` before you trust a number. UI goes only to a camera on the primary window or one with `IsDefaultUiCamera`. Without that marker the offscreen menu is empty and the frame looks ten times cheaper.
+
 ## CPU profile
 
 Tracy captured both scenes in release builds. Across the final 110 invocations, median light preparation took 1.25 ms, camera visibility took 1.13 ms and light extraction took 0.60 ms in the light scene. The camera saw 7,456 of the 100,000 lights. In the mesh scene camera visibility took 1.57 ms, directional shadow visibility took 1.51 ms and writing the indirect draw parameters took 0.78 ms. These are inclusive system durations and can overlap across threads.

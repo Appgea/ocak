@@ -15,6 +15,9 @@ use bevy::{
     winit::WinitSettings,
 };
 
+#[path = "offscreen_bench.rs"]
+mod offscreen_bench;
+
 #[derive(FromArgs, Resource)]
 /// `many_glyphs` stress test
 struct Args {
@@ -29,6 +32,14 @@ struct Args {
     /// whether to force the text to recompute every frame by triggering change detection.
     #[argh(switch)]
     recompute_text: bool,
+
+    /// measure a fixed offscreen view and exit
+    #[argh(switch)]
+    bench: bool,
+
+    /// write the measured offscreen view to this directory
+    #[argh(option)]
+    shoot: Option<std::path::PathBuf>,
 }
 
 fn main() {
@@ -56,6 +67,11 @@ fn main() {
 
     if args.recompute_text {
         app.add_systems(Update, force_text_recomputation);
+    }
+
+    if args.bench || args.shoot.is_some() {
+        offscreen_bench::install(&mut app, args.shoot.clone());
+        app.add_systems(PostStartup, draw_ui_offscreen);
     }
 
     app.insert_resource(args).run();
@@ -109,4 +125,9 @@ fn force_text_recomputation(mut text_query: Query<&mut TextLayout>) {
     for mut block in &mut text_query {
         block.set_changed();
     }
+}
+
+/// The bench camera draws to an image, and only a camera on the primary window gets the UI by itself.
+fn draw_ui_offscreen(mut commands: Commands, camera: Single<Entity, With<Camera>>) {
+    commands.entity(*camera).insert(IsDefaultUiCamera);
 }

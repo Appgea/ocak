@@ -11,10 +11,14 @@ use bevy::{
     mesh::MeshCompressionArgs,
     post_process::motion_blur::MotionBlur,
     prelude::*,
+    time::TimeUpdateStrategy,
     window::{PresentMode, WindowResolution},
     winit::WinitSettings,
     world_serialization::WorldInstanceReady,
 };
+
+#[path = "offscreen_bench.rs"]
+mod offscreen_bench;
 
 #[derive(FromArgs, Resource)]
 /// `many_foxes` stress test
@@ -34,6 +38,14 @@ struct Args {
     /// whether to enable mesh compression.
     #[argh(switch)]
     mesh_compression: bool,
+
+    /// measure a fixed offscreen view and exit
+    #[argh(switch)]
+    bench: bool,
+
+    /// write the measured offscreen view to this directory
+    #[argh(option)]
+    shoot: Option<std::path::PathBuf>,
 }
 
 #[derive(Resource)]
@@ -51,36 +63,34 @@ fn main() {
     #[cfg(target_arch = "wasm32")]
     let args = Args::from_args(&[], &[]).unwrap();
 
-    App::new()
-        .add_plugins((
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "🦊🦊🦊 Many Foxes! 🦊🦊🦊".into(),
-                        present_mode: PresentMode::AutoNoVsync,
-                        resolution: WindowResolution::new(1920, 1080)
-                            .with_scale_factor_override(1.0),
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .set(GltfPlugin {
-                    mesh_compression: if args.mesh_compression {
-                        MeshCompressionArgs::regular()
-                    } else {
-                        MeshCompressionArgs::none()
-                    },
-                    ..default()
-                }),
-            FrameTimeDiagnosticsPlugin::default(),
-            LogDiagnosticsPlugin::default(),
-        ))
+    let bench = args.bench || args.shoot.is_some();
+    let shots = args.shoot.clone();
+
+    let mut app = App::new();
+    app.add_plugins((DefaultPlugins
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "🦊🦊🦊 Many Foxes! 🦊🦊🦊".into(),
+                present_mode: PresentMode::AutoNoVsync,
+                resolution: WindowResolution::new(1920, 1080).with_scale_factor_override(1.0),
+                ..default()
+            }),
+            ..default()
+        })
+        .set(GltfPlugin {
+            mesh_compression: if args.mesh_compression {
+                MeshCompressionArgs::regular()
+            } else {
+                MeshCompressionArgs::none()
+            },
+            ..default()
+        }),))
         .insert_resource(StaticTransformOptimizations::Disabled)
         .insert_resource(WinitSettings::continuous())
         .insert_resource(Foxes {
             count: args.count,
             speed: 2.0,
-            moving: true,
+            moving: !bench,
             sync: args.sync,
         })
         .insert_resource(args)
@@ -91,8 +101,45 @@ fn main() {
                 keyboard_animation_control,
                 update_fox_rings.after(keyboard_animation_control),
             ),
-        )
-        .run();
+        );
+
+    if bench {
+        offscreen_bench::install(&mut app, shots);
+        // A fixed step puts every fox in the same pose on every run.
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1.0 / 60.0,
+        )))
+        .insert_resource(offscreen_bench::WaitForScene)
+        .add_systems(
+            Update,
+            start_bench_when_foxes_are_ready
+                .run_if(resource_exists::<offscreen_bench::WaitForScene>)
+                .before(update_fox_rings),
+        );
+    } else {
+        app.add_plugins((
+            FrameTimeDiagnosticsPlugin::default(),
+            LogDiagnosticsPlugin::default(),
+        ));
+    }
+
+    app.run();
+}
+
+/// Starts all animations and rings in the same frame, however long the model took to load.
+fn start_bench_when_foxes_are_ready(
+    mut commands: Commands,
+    mut foxes: ResMut<Foxes>,
+    mut players: Query<&mut AnimationPlayer, With<AnimationGraphHandle>>,
+) {
+    if players.iter().len() < foxes.count {
+        return;
+    }
+    for mut player in &mut players {
+        player.resume_all();
+    }
+    foxes.moving = true;
+    commands.remove_resource::<offscreen_bench::WaitForScene>();
 }
 
 #[derive(Resource)]
@@ -118,6 +165,10 @@ impl RotationDirection {
         }
     }
 }
+
+/// Counts foxes in the order they were spawned.
+#[derive(Component)]
+struct FoxIndex(usize);
 
 #[derive(Component)]
 struct Ring {
@@ -195,6 +246,7 @@ fn setup(
             commands.entity(ring_parent).with_children(|builder| {
                 builder
                     .spawn((
+                        FoxIndex(foxes.count - foxes_remaining + fox_i),
                         WorldAssetRoot(fox_handle.clone()),
                         Transform::from_xyz(x, 0.0, z)
                             .with_scale(Vec3::splat(0.01))
@@ -268,15 +320,22 @@ fn setup_scene_once_loaded(
     scene_ready: On<WorldInstanceReady>,
     animations: Res<Animations>,
     foxes: Res<Foxes>,
+    indices: Query<&FoxIndex>,
     mut commands: Commands,
     children: Query<&Children>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
+    let Ok(FoxIndex(index)) = indices.get(scene_ready.entity) else {
+        return;
+    };
     for child in children.iter_descendants(scene_ready.entity) {
         if let Ok(mut player) = players.get_mut(child) {
             let playing_animation = player.play(animations.node_indices[0]).repeat();
             if !foxes.sync {
-                playing_animation.seek_to(scene_ready.entity.index_u32() as f32 / 10.0);
+                playing_animation.seek_to(*index as f32 / 10.0);
+            }
+            if !foxes.moving {
+                playing_animation.pause();
             }
             commands.entity(child).insert((
                 AnimationGraphHandle(animations.graph.clone()),

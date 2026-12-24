@@ -12,6 +12,9 @@ use bevy::{
     winit::WinitSettings,
 };
 
+#[path = "offscreen_bench.rs"]
+mod offscreen_bench;
+
 const FONT_SIZE: FontSize = FontSize::Px(7.0);
 
 #[derive(FromArgs, Resource)]
@@ -64,6 +67,14 @@ struct Args {
     /// set overflow clip for each button
     #[argh(switch)]
     overflow_clip: bool,
+
+    /// measure a fixed offscreen view and exit
+    #[argh(switch)]
+    bench: bool,
+
+    /// write the measured offscreen view to this directory
+    #[argh(option)]
+    shoot: Option<std::path::PathBuf>,
 }
 
 /// This example shows what happens when there is a lot of buttons on screen.
@@ -120,6 +131,19 @@ fn main() {
         });
     }
 
+    if args.bench || args.shoot.is_some() {
+        offscreen_bench::install(&mut app, args.shoot.clone());
+        app.add_systems(PostStartup, draw_ui_offscreen);
+        if args.image_freq > 0 {
+            app.insert_resource(offscreen_bench::WaitForScene)
+                .add_systems(
+                    Update,
+                    start_bench_when_icons_are_loaded
+                        .run_if(resource_exists::<offscreen_bench::WaitForScene>),
+                );
+        }
+    }
+
     if args.respawn {
         if args.grid {
             app.add_systems(Update, (despawn_ui, setup_grid).chain());
@@ -129,6 +153,19 @@ fn main() {
     }
 
     app.insert_resource(args).run();
+}
+
+fn start_bench_when_icons_are_loaded(
+    mut commands: Commands,
+    icons: Query<&ImageNode>,
+    asset_server: Res<AssetServer>,
+) {
+    if icons
+        .iter()
+        .all(|icon| asset_server.is_loaded_with_dependencies(&icon.image))
+    {
+        commands.remove_resource::<offscreen_bench::WaitForScene>();
+    }
 }
 
 fn set_text_colors_changed(mut colors: Query<&mut TextColor>) {
@@ -410,4 +447,9 @@ fn setup_many_cameras(mut commands: Commands, asset_server: Res<AssetServer>, ar
                 });
         }
     }
+}
+
+/// The bench camera draws to an image, and only a camera on the primary window gets the UI by itself.
+fn draw_ui_offscreen(mut commands: Commands, camera: Single<Entity, With<Camera>>) {
+    commands.entity(*camera).insert(IsDefaultUiCamera);
 }
