@@ -473,7 +473,6 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Assets<Font>>()
             .init_resource::<Assets<Image>>()
-            .init_resource::<DefaultFontSource>()
             .init_resource::<FontAtlasSet>()
             .init_resource::<FontCx>()
             .init_resource::<LayoutCx>()
@@ -495,7 +494,10 @@ mod tests {
             .resource_mut::<Assets<Font>>()
             .insert(
                 AssetId::default(),
-                Font::from_bytes(bevy_text::DEFAULT_FONT_DATA.to_vec()),
+                // Read here, so the tests also run without the `default_font` feature.
+                Font::from_bytes(
+                    include_bytes!("../../../bevy_text/src/FiraMono-subset.ttf").to_vec(),
+                ),
             )
             .unwrap();
         let entity = app
