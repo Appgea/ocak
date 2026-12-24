@@ -1,6 +1,6 @@
 use crate::{
     error_handler::DeviceErrorHandler,
-    render_resource::PipelineCache,
+    render_resource::{PipelineCache, load_disk_pipeline_cache},
     renderer::{self, RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue},
     FutureRenderResources,
 };
@@ -206,9 +206,11 @@ impl RenderResources {
         }
 
         render_world.insert_resource(instance);
+        let wgpu_cache = load_disk_pipeline_cache(&device, &adapter_info);
         render_world.insert_resource(PipelineCache::new(
             device.clone(),
             synchronous_pipeline_compilation,
+            wgpu_cache,
         ));
         render_world.insert_resource(DeviceErrorHandler::new(&device));
         render_world.insert_resource(device);

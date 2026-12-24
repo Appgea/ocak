@@ -9,6 +9,10 @@ mod buffer_vec;
 mod gpu_array_buffer;
 mod pipeline;
 mod pipeline_cache;
+mod pipeline_cache_disk;
+pub use pipeline_cache_disk::{
+    DiskPipelineCache, PIPELINE_CACHE_DIR_ENV, SAVE_QUIET_TIME, load_disk_pipeline_cache,
+};
 mod pipeline_specializer;
 mod sparse_buffer_vec;
 mod specializer;

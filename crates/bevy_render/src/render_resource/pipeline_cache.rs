@@ -17,14 +17,22 @@ use bevy_ecs::{
     system::{Res, ResMut},
 };
 use bevy_log::error;
-use bevy_platform::collections::{hash_map::RawEntryMut, HashMap, HashSet};
+use bevy_platform::{
+    collections::{hash_map::RawEntryMut, HashMap, HashSet},
+    time::Instant,
+};
 use bevy_shader::{
     CachedPipelineId, Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal,
     ValidateShader,
 };
 use bevy_tasks::Task;
 use bevy_utils::default;
-use core::{future::Future, mem};
+use core::{
+    future::Future,
+    mem,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use std::sync::{Mutex, PoisonError};
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
@@ -203,6 +211,17 @@ impl BindGroupLayoutCache {
     }
 }
 
+/// The time spent so far on creating shader modules and pipelines, in nanoseconds.
+#[derive(Default)]
+struct CreationTime {
+    shaders: AtomicU64,
+    pipelines: AtomicU64,
+}
+
+fn add_elapsed(total: &AtomicU64, start: Instant) {
+    total.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
 /// Cache for render and compute pipelines.
 ///
 /// The cache stores existing render and compute pipelines allocated on the GPU, as well as
@@ -230,6 +249,12 @@ pub struct PipelineCache {
     pub(crate) synchronous_pipeline_compilation: bool,
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
+    creation_time: Arc<CreationTime>,
+    /// The wgpu pipeline cache handed to the driver and its file on disk.
+    /// Only on Vulkan; see `pipeline_cache_disk`.
+    wgpu_cache: Option<DiskPipelineCache>,
+    pipelines_seen: usize,
+    quiet_since: Option<Instant>,
 }
 
 impl PipelineCache {
@@ -244,7 +269,14 @@ impl PipelineCache {
     }
 
     /// Create a new pipeline cache associated with the given render device.
-    pub fn new(device: RenderDevice, synchronous_pipeline_compilation: bool) -> Self {
+    ///
+    /// `wgpu_cache` carries the driver cache loaded from disk; `None` keeps
+    /// today's path of compiling everything from scratch.
+    pub fn new(
+        device: RenderDevice,
+        synchronous_pipeline_compilation: bool,
+        wgpu_cache: Option<DiskPipelineCache>,
+    ) -> Self {
         let mut global_shader_defs = Vec::new();
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         {
@@ -284,7 +316,47 @@ impl PipelineCache {
             global_shader_defs,
             synchronous_pipeline_compilation,
             needs_shader_reload: true,
+            creation_time: default(),
+            wgpu_cache,
+            pipelines_seen: 0,
+            quiet_since: None,
         }
+    }
+
+    /// Hand the queued pipelines to the driver, then write the disk cache file
+    /// once no new pipeline has appeared for [`SAVE_QUIET_TIME`].
+    fn process_queue_and_save(&mut self) {
+        self.process_queue();
+        let Some(disk) = &self.wgpu_cache else {
+            return;
+        };
+        // The quiet time counts only when every pipeline in the queue has a
+        // result: with a cold driver, creating one can take seconds and the
+        // count alone can sit still while work is still going on.
+        if !self.waiting_pipelines.is_empty() || self.pipelines.len() != self.pipelines_seen {
+            self.pipelines_seen = self.pipelines.len();
+            self.quiet_since = Some(Instant::now());
+        } else if self
+            .quiet_since
+            .is_some_and(|since| since.elapsed() >= SAVE_QUIET_TIME)
+        {
+            self.quiet_since = None;
+            let disk = disk.clone();
+            // Serialization may block on the GPU, so it goes to a thread.
+            std::thread::spawn(move || {
+                disk.save();
+            });
+        }
+    }
+
+    /// The total time spent so far on creating shader modules, and on creating pipelines
+    /// from them. Work done at the same time on several threads is added up.
+    pub fn creation_time(&self) -> (Duration, Duration) {
+        let read = |total: &AtomicU64| Duration::from_nanos(total.load(Ordering::Relaxed));
+        (
+            read(&self.creation_time.shaders),
+            read(&self.creation_time.pipelines),
+        )
     }
 
     /// Get the state of a cached render pipeline.
@@ -541,6 +613,7 @@ impl PipelineCache {
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
+        let creation_time = self.creation_time.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
         let bind_group_layout = descriptor
             .layout
@@ -550,10 +623,12 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        let wgpu_cache = self.wgpu_cache.as_ref().map(|disk| disk.cache.clone());
         create_pipeline_task(
             async move {
                 let mut shader_cache = shader_cache.lock().unwrap();
                 let mut layout_cache = layout_cache.lock().unwrap();
+                let start = Instant::now();
 
                 let vertex_module = match shader_cache.get(
                     id,
@@ -581,6 +656,7 @@ impl PipelineCache {
                 };
 
                 drop((shader_cache, layout_cache));
+                add_elapsed(&creation_time.shaders, start);
 
                 let vertex_buffer_layouts = descriptor
                     .vertex
@@ -644,12 +720,13 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: wgpu_cache.as_deref(),
                 };
 
-                Ok(Pipeline::RenderPipeline(
-                    device.create_render_pipeline(&descriptor),
-                ))
+                let start = Instant::now();
+                let pipeline = device.create_render_pipeline(&descriptor);
+                add_elapsed(&creation_time.pipelines, start);
+                Ok(Pipeline::RenderPipeline(pipeline))
             },
             self.synchronous_pipeline_compilation,
         )
@@ -663,6 +740,7 @@ impl PipelineCache {
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
+        let creation_time = self.creation_time.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
         let bind_group_layout = descriptor
             .layout
@@ -672,10 +750,12 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        let wgpu_cache = self.wgpu_cache.as_ref().map(|disk| disk.cache.clone());
         create_pipeline_task(
             async move {
                 let mut shader_cache = shader_cache.lock().unwrap();
                 let mut layout_cache = layout_cache.lock().unwrap();
+                let start = Instant::now();
 
                 let compute_module =
                     match shader_cache.get(id, descriptor.shader.id(), &descriptor.shader_defs) {
@@ -690,6 +770,7 @@ impl PipelineCache {
                 };
 
                 drop((shader_cache, layout_cache));
+                add_elapsed(&creation_time.shaders, start);
 
                 let constants: Vec<(&str, f64)> = descriptor
                     .constants
@@ -706,12 +787,13 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: None,
+                    cache: wgpu_cache.as_deref(),
                 };
 
-                Ok(Pipeline::ComputePipeline(
-                    device.create_compute_pipeline(&descriptor),
-                ))
+                let start = Instant::now();
+                let pipeline = device.create_compute_pipeline(&descriptor);
+                add_elapsed(&creation_time.pipelines, start);
+                Ok(Pipeline::ComputePipeline(pipeline))
             },
             self.synchronous_pipeline_compilation,
         )
@@ -725,6 +807,7 @@ impl PipelineCache {
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
+        let creation_time = self.creation_time.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
         let bind_group_layout = descriptor
             .layout
@@ -734,10 +817,12 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        let wgpu_cache = self.wgpu_cache.as_ref().map(|disk| disk.cache.clone());
         create_pipeline_task(
             async move {
                 let mut shader_cache = shader_cache.lock().unwrap();
                 let mut layout_cache = layout_cache.lock().unwrap();
+                let start = Instant::now();
 
                 let mesh_module = match shader_cache.get(
                     id,
@@ -773,6 +858,7 @@ impl PipelineCache {
                 };
 
                 drop((shader_cache, layout_cache));
+                add_elapsed(&creation_time.shaders, start);
 
                 let fragment_data = descriptor.fragment.as_ref().map(|fragment| {
                     (
@@ -844,12 +930,13 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: wgpu_cache.as_deref(),
                 };
 
-                Ok(Pipeline::MeshPipeline(
-                    device.create_mesh_pipeline(&descriptor),
-                ))
+                let start = Instant::now();
+                let pipeline = device.create_mesh_pipeline(&descriptor);
+                add_elapsed(&creation_time.pipelines, start);
+                Ok(Pipeline::MeshPipeline(pipeline))
             },
             self.synchronous_pipeline_compilation,
         )
@@ -941,7 +1028,7 @@ impl PipelineCache {
     }
 
     pub(crate) fn process_pipeline_queue_system(mut cache: ResMut<Self>) {
-        cache.process_queue();
+        cache.process_queue_and_save();
     }
 
     pub(crate) fn extract_shaders(
@@ -1086,5 +1173,199 @@ fn create_pipeline_task(
     match bevy_tasks::block_on(task) {
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),
         Err(err) => CachedPipelineState::Err(err),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pipeline_cache_disk_tests {
+    use super::*;
+    use crate::render_resource::pipeline_cache_disk::load_from;
+    use crate::renderer::RenderAdapterInfo;
+    use bevy_platform::future::block_on;
+    use wgpu::{
+        BackendOptions, Backends, DeviceDescriptor, Instance, InstanceDescriptor, InstanceFlags,
+        NoopBackendOptions, RequestAdapterOptions,
+    };
+
+    /// A real device, because only a real driver can accept or reject cache
+    /// data. `None` when this machine has no adapter with the feature.
+    fn vulkan_device() -> Option<(RenderDevice, RenderAdapterInfo)> {
+        let (device, info) = vulkan_wgpu()?;
+        Some((RenderDevice::from(device), info))
+    }
+
+    /// The raw wgpu device behind [`vulkan_device`], for tests that build
+    /// their own pipeline cache.
+    fn vulkan_wgpu() -> Option<(wgpu::Device, RenderAdapterInfo)> {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::VULKAN,
+            flags: InstanceFlags::default(),
+            memory_budget_thresholds: Default::default(),
+            display: None,
+            backend_options: BackendOptions {
+                noop: NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        });
+        let adapter = block_on(instance.request_adapter(&RequestAdapterOptions::default())).ok()?;
+        let info = adapter.get_info();
+        let (device, _queue) = block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, RenderAdapterInfo::new(info)))
+    }
+
+    /// Feeds an empty file, a cut-off file and random bytes: the loader must
+    /// not crash and must hand back a cache that still creates a pipeline.
+    #[test]
+    fn broken_cache_files_behave_like_no_file() {
+        let Some((device, adapter_info)) = vulkan_device() else {
+            eprintln!("no adapter with Features::PIPELINE_CACHE; skipping");
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("ocak_pipeline_cache_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Fixed pseudo-random bytes, no dependency needed.
+        let random: Vec<u8> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        let empty: Vec<u8> = Vec::new();
+        for (name, bytes) in [
+            ("empty.bin", empty.as_slice()),
+            ("cutoff.bin", &random[..64]),
+            ("random.bin", random.as_slice()),
+        ] {
+            // One folder per case, because the file name is the adapter key.
+            let dir = dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let key = wgpu::util::pipeline_cache_key(&*adapter_info).unwrap();
+            let path = dir.join(key);
+            std::fs::write(&path, bytes).unwrap();
+            let disk = load_from(&device, &adapter_info, dir.clone())
+                .expect("a valid adapter with the feature must get a cache");
+            assert!(disk
+                .path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("wgpu_pipeline_cache_vulkan_"));
+            // The cache must be usable: build one trivial pipeline with it.
+            let module = device
+                .wgpu_device()
+                .create_shader_module(ShaderModuleDescriptor {
+                    label: None,
+                    source: ShaderSource::Wgsl(
+                        "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }"
+                            .into(),
+                    ),
+                });
+            let _ = device
+                .wgpu_device()
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::default(),
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: Some(&disk.cache),
+                });
+            // A cache created without valid data may carry none; both are fine.
+            let _ = disk.cache.get_data();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A good file with one flipped byte in the middle: wgpu 30's header only
+    /// holds a length, so without our checksum such bytes would reach the
+    /// driver. The loader must count it as no file.
+    #[test]
+    fn flipped_middle_byte_is_no_file() {
+        let Some((device, adapter_info)) = vulkan_device() else {
+            eprintln!("no adapter with Features::PIPELINE_CACHE; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ocak_flip_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = || {
+            load_from(&device, &adapter_info, dir.clone())
+                .expect("a valid adapter with the feature must get a cache")
+        };
+        // The driver's own bytes, saved and read back: this file counts.
+        load().save().expect("the first save writes a file");
+        assert!(load().loaded(), "a good file must be used");
+        let path = load().path;
+        let mut file = std::fs::read(&path).unwrap();
+        let middle = 8 + (file.len() - 8) / 2;
+        file[middle] ^= 0xff;
+        std::fs::write(&path, &file).unwrap();
+        let disk = load();
+        assert!(!disk.loaded(), "a flipped byte must count as no file");
+        // The cache must still be usable, just without our bytes.
+        let _ = disk.cache.get_data();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A failed write must leave the old file exactly as it was, and must not
+    /// rename a half-written temporary file over it.
+    #[test]
+    fn failed_write_keeps_old_file() {
+        let Some((device, _adapter_info)) = vulkan_wgpu() else {
+            eprintln!("no adapter with Features::PIPELINE_CACHE; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ocak_fail_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "wgpu_pipeline_cache_vulkan_test".to_string();
+        let path = dir.join(&key);
+        let old = b"the old cache file".to_vec();
+        std::fs::write(&path, &old).unwrap();
+        // Make the write fail: the temporary file's name is taken by a folder.
+        std::fs::create_dir(dir.join(format!("{key}.tmp"))).unwrap();
+        // SAFETY: test-only, no data is handed to the driver.
+        let cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                data: None,
+                label: None,
+                fallback: true,
+            })
+        };
+        let disk = DiskPipelineCache::test_new(
+            Arc::new(cache),
+            path.clone(),
+            // Differ from what get_data returns, so a write is attempted.
+            Some(b"not the same".to_vec()),
+        );
+        let saved = disk.save();
+        assert!(saved.is_none(), "the write must fail");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            old,
+            "the old file must survive"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

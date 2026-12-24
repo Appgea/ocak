@@ -4,10 +4,10 @@ use bevy::{
     prelude::*,
     render::{
         diagnostic::RenderDiagnosticsPlugin,
-        render_resource::{PollType, TextureFormat, TextureUsages},
+        render_resource::{PipelineCache, PollType, TextureFormat, TextureUsages},
         renderer::{RenderAdapterInfo, RenderDevice},
         view::screenshot::{Screenshot, ScreenshotCaptured},
-        RenderPlugin,
+        RenderApp, RenderPlugin,
     },
     solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
     window::ExitCondition,
@@ -20,15 +20,25 @@ fn main() {
     let mut bench = false;
     let mut shots = None;
     let mut raster = false;
+    let mut cache_dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--bench") => bench = true,
             Some("--shoot") => shots = Some(PathBuf::from(args.next().expect("--shoot needs DIR"))),
             Some("--raster") => raster = true,
-            _ => panic!("expected --bench, --shoot DIR or --raster"),
+            Some("--cache-dir") => {
+                cache_dir = Some(PathBuf::from(args.next().expect("--cache-dir needs DIR")))
+            },
+            _ => panic!("expected --bench, --shoot DIR, --raster or --cache-dir"),
         }
     }
     assert!(bench || shots.is_some(), "use --bench or --shoot DIR");
+    // The wgpu pipeline cache lives in this folder (Vulkan only); no folder,
+    // nothing is read or written.
+    if let Some(dir) = &cache_dir {
+        // SAFETY: no other thread exists yet in `main`.
+        unsafe { std::env::set_var(bevy::render::render_resource::PIPELINE_CACHE_DIR_ENV, dir) };
+    }
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -66,7 +76,29 @@ fn main() {
         update(&mut app, &device);
     }
     if bench {
+        let cache = app
+            .sub_app(RenderApp)
+            .world()
+            .resource::<PipelineCache>();
+        let (shaders, pipelines) = cache.creation_time();
+        println!("pipelines created: {}", cache.pipelines().count());
+        println!(
+            "shader module creation: {:.1} ms",
+            shaders.as_secs_f64() * 1000.
+        );
+        println!(
+            "pipeline creation: {:.1} ms",
+            pipelines.as_secs_f64() * 1000.
+        );
         measure(&mut app, &device, raster);
+    }
+    // Keep running so the pipeline cache file can be written: it happens once
+    // creating has been quiet for five seconds (see bevy_render).
+    if cache_dir.is_some() && bench {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(7) {
+            update(&mut app, &device);
+        }
     }
     if let Some(dir) = shots {
         capture(&mut app, &device, target, dir);
