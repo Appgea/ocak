@@ -10,6 +10,7 @@
 pub mod box_shadow;
 pub mod clipping;
 mod gradient;
+pub mod icon_atlas;
 mod image;
 pub use image::ImageNodeAssetChangedSystems;
 mod pipeline;
@@ -912,6 +913,7 @@ pub fn extract_uinode_images(
     mut commands: Commands,
     extracted_uinodes: ResMut<ExtractedUiNodes>,
     texture_atlases: Extract<Res<Assets<TextureAtlasLayout>>>,
+    icon_atlas: Extract<Option<Res<icon_atlas::UiIconAtlas>>>,
     uinode_query: Extract<
         Query<(
             Entity,
@@ -1004,27 +1006,40 @@ pub fn extract_uinode_images(
             .and_then(|s| s.texture_rect(&texture_atlases))
             .map(|r| r.as_rect());
 
-        let mut rect = match (atlas_rect, image.rect) {
-            (None, None) => Rect {
-                min: Vec2::ZERO,
-                max: size,
-            },
-            (None, Some(image_rect)) => image_rect,
-            (Some(atlas_rect), None) => atlas_rect,
+        let mut source_rect = match (atlas_rect, image.rect) {
+            (None, None) => None,
+            (None, Some(image_rect)) => Some(image_rect),
+            (Some(atlas_rect), None) => Some(atlas_rect),
             (Some(atlas_rect), Some(mut image_rect)) => {
                 image_rect.min += atlas_rect.min;
                 image_rect.max += atlas_rect.min;
-                image_rect
+                Some(image_rect)
             }
         };
 
-        let atlas_scaling = if atlas_rect.is_some() || image.rect.is_some() {
-            let atlas_scaling = size / rect.size();
-            rect.min *= atlas_scaling;
-            rect.max *= atlas_scaling;
-            Some(atlas_scaling)
-        } else {
-            None
+        let mut texture = image.image.id();
+        if let Some((shared_texture, place)) = icon_atlas
+            .as_ref()
+            .and_then(|icon_atlas| icon_atlas.locate(texture, source_rect))
+        {
+            texture = shared_texture;
+            source_rect = Some(place);
+        }
+
+        let (rect, atlas_scaling) = match source_rect {
+            Some(mut rect) => {
+                let atlas_scaling = size / rect.size();
+                rect.min *= atlas_scaling;
+                rect.max *= atlas_scaling;
+                (rect, Some(atlas_scaling))
+            }
+            None => (
+                Rect {
+                    min: Vec2::ZERO,
+                    max: size,
+                },
+                None,
+            ),
         };
 
         extracted_uinodes
@@ -1037,7 +1052,7 @@ pub fn extract_uinode_images(
                 ExtractedUiNode {
                     z_order: stack_index.0 as f32 + stack_z_offsets::IMAGE,
                     clip: clip.cloned(),
-                    image: image.image.id(),
+                    image: texture,
                     transform: Affine2::from(*transform)
                         * Affine2::from_translation(visual_box.center()),
                     item: ExtractedUiItem::Node {

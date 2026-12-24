@@ -1,7 +1,7 @@
 use crate::{Image, TextureAccessError, TextureAtlasLayout, TextureFormatPixelInfo as _};
 use bevy_asset::RenderAssetUsages;
 use bevy_math::{URect, UVec2};
-use guillotiere::{size2, Allocation, AtlasAllocator};
+use guillotiere::{size2, AllocId, AtlasAllocator};
 use thiserror::Error;
 
 /// An error produced by [`DynamicTextureAtlasBuilder`] when trying to add a new
@@ -20,6 +20,21 @@ pub enum DynamicTextureAtlasBuilderError {
     /// A texture access error occurred
     #[error("texture access error: {0}")]
     TextureAccess(#[from] TextureAccessError),
+}
+
+/// The part of an atlas that one texture occupies, given out by
+/// [`DynamicTextureAtlasBuilder::insert`].
+#[derive(Debug)]
+pub struct AtlasSlot {
+    id: AllocId,
+    rect: URect,
+}
+
+impl AtlasSlot {
+    /// Where the texture lies in the atlas, in pixels.
+    pub fn rect(&self) -> URect {
+        self.rect
+    }
 }
 
 /// Helper utility to update [`TextureAtlasLayout`] on the fly.
@@ -67,6 +82,19 @@ impl DynamicTextureAtlasBuilder {
         texture: &Image,
         atlas_texture: &mut Image,
     ) -> Result<usize, DynamicTextureAtlasBuilderError> {
+        let slot = self.insert(texture, atlas_texture)?;
+        Ok(atlas_layout.add_texture(slot.rect))
+    }
+
+    /// Copies `texture` into a free part of `atlas_texture` and returns the slot it landed in.
+    ///
+    /// Unlike [`add_texture`](Self::add_texture), this keeps no layout, and the slot can be
+    /// given back with [`remove`](Self::remove).
+    pub fn insert(
+        &mut self,
+        texture: &Image,
+        atlas_texture: &mut Image,
+    ) -> Result<AtlasSlot, DynamicTextureAtlasBuilderError> {
         // Allocate enough space for the texture and the padding to the top and left (bottom and
         // right padding are taken care off since the allocator size omits it on creation).
         let allocation = self.atlas_allocator.allocate(size2(
@@ -84,20 +112,31 @@ impl DynamicTextureAtlasBuilder {
             rect.min.x += self.padding as i32;
             rect.min.y += self.padding as i32;
 
-            self.place_texture(atlas_texture, allocation, texture)?;
-            Ok(atlas_layout.add_texture(to_rect(allocation.rectangle)))
+            let slot = AtlasSlot {
+                id: allocation.id,
+                rect: to_rect(allocation.rectangle),
+            };
+            self.replace(&slot, texture, atlas_texture)?;
+            Ok(slot)
         } else {
             Err(DynamicTextureAtlasBuilderError::FailedToAllocateSpace)
         }
     }
 
-    fn place_texture(
+    /// Frees a slot, so that a later texture can take its place. The old pixels stay until then.
+    pub fn remove(&mut self, slot: AtlasSlot) {
+        self.atlas_allocator.deallocate(slot.id);
+    }
+
+    /// Overwrites the pixels of a slot with a texture of the same size as the one it was made for.
+    pub fn replace(
         &mut self,
-        atlas_texture: &mut Image,
-        allocation: Allocation,
+        slot: &AtlasSlot,
         texture: &Image,
+        atlas_texture: &mut Image,
     ) -> Result<(), DynamicTextureAtlasBuilderError> {
-        let rect = &allocation.rectangle;
+        debug_assert_eq!(slot.rect.size(), texture.size());
+        let rect = slot.rect;
         let atlas_width = atlas_texture.width() as usize;
         let rect_width = rect.width() as usize;
         let format_size = atlas_texture.texture_descriptor.format.pixel_size()?;

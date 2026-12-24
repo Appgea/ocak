@@ -12,7 +12,7 @@ use bevy::{
         Render, RenderApp, RenderSystems,
     },
     text::TextColor,
-    ui_render::{clear_batches, UiBatch},
+    ui_render::{clear_batches, icon_atlas::UiIconAtlasPlugin, UiBatch},
     window::{PresentMode, WindowResolution},
     winit::WinitSettings,
 };
@@ -52,6 +52,10 @@ struct Args {
     /// how many different icons the buttons show. `0` alternates between two large images.
     #[argh(option, default = "0")]
     icons: u32,
+
+    /// draw the icons from one shared texture
+    #[argh(switch)]
+    icon_atlas: bool,
 
     /// use the grid layout model
     #[argh(switch)]
@@ -143,6 +147,10 @@ fn main() {
                 .iter_mut()
                 .for_each(|mut text| text.set_changed());
         });
+    }
+
+    if args.icon_atlas {
+        app.add_plugins(UiIconAtlasPlugin::default());
     }
 
     if args.bench || args.shoot.is_some() {
@@ -507,8 +515,7 @@ fn setup_many_cameras(mut commands: Commands, asset_server: Res<AssetServer>, ar
                                 border,
                                 border_color,
                                 images.as_ref().map(|images| {
-                                    images[image_index(&args, column, row, images.len())]
-                                        .clone()
+                                    images[image_index(&args, column, row, images.len())].clone()
                                 }),
                                 args.overflow_clip,
                             );
