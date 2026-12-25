@@ -9,6 +9,8 @@ use crate::{
 use super::{IterQueryData, QueryFilter, QueryItem, QueryState, ReadOnlyQueryData};
 
 use alloc::vec::Vec;
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+use bevy_platform::time::Instant;
 
 /// A parallel iterator over query results of a [`Query`](crate::system::Query).
 ///
@@ -103,7 +105,8 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
             let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
-            if thread_count <= 1 {
+            if thread_count <= 1 || self.state.par_iter_time.is_short() {
+                let start = Instant::now();
                 let init = init();
                 // SAFETY: See the safety comment above.
                 unsafe {
@@ -112,6 +115,9 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
                         .into_iter()
                         .fold(init, func);
                 }
+                self.state
+                    .par_iter_time
+                    .record(start.elapsed().as_nanos() as u32);
             } else {
                 // Need a batch size of at least 1.
                 let batch_size = self.get_batch_size(thread_count).max(1);
@@ -661,5 +667,53 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     fn get_batch_size(&self, thread_count: usize) -> u32 {
         self.batching_strategy
             .calc_batch_size(|| self.entity_list.len(), thread_count) as u32
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "multi_threaded"))]
+mod tests {
+    use crate::{component::Component, world::World};
+    use alloc::vec::Vec;
+    use bevy_tasks::{ComputeTaskPool, TaskPool};
+    use core::time::Duration;
+    use std::{collections::HashSet, sync::Mutex, thread, thread::ThreadId, time::Instant};
+
+    #[derive(Component)]
+    struct Number(u32);
+
+    /// The threads that take part when a loop over 40 entities runs that needs `time` for each of them.
+    fn threads(runs: usize, time: Duration) -> Vec<HashSet<ThreadId>> {
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        let mut world = World::new();
+        world.spawn_batch((0..40).map(Number));
+        let mut query = world.query::<&Number>();
+        (0..runs)
+            .map(|_| {
+                let threads = Mutex::new(HashSet::new());
+                query.par_iter(&world).for_each(|number| {
+                    let start = Instant::now();
+                    while start.elapsed() < time {}
+                    core::hint::black_box(number.0);
+                    threads.lock().unwrap().insert(thread::current().id());
+                });
+                threads.into_inner().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_short_loop_runs_on_the_thread_that_asks_for_it() {
+        let here = HashSet::from([thread::current().id()]);
+        // A loop that gets interrupted looks long for a while, so one run without that is enough.
+        assert!(threads(500, Duration::ZERO).contains(&here));
+    }
+
+    #[test]
+    fn a_long_loop_runs_on_many_threads() {
+        let runs = threads(5, Duration::from_micros(200));
+        assert!(
+            ComputeTaskPool::get().thread_num() == 1
+                || runs.iter().any(|threads| threads.len() > 1)
+        );
     }
 }

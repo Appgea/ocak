@@ -16,7 +16,7 @@ use crate::{
 };
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
-use crate::entity::UniqueEntityEquivalentSlice;
+use crate::{batching::LoopTime, entity::UniqueEntityEquivalentSlice};
 
 use alloc::{format, vec::Vec};
 use bevy_utils::prelude::DebugName;
@@ -96,6 +96,8 @@ pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     pub(super) is_dense: bool,
     pub(crate) fetch_state: D::State,
     pub(crate) filter_state: F::State,
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    pub(super) par_iter_time: LoopTime,
     #[cfg(feature = "trace")]
     par_iter_span: Span,
 }
@@ -293,6 +295,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             component_access,
             matched_tables: Default::default(),
             matched_archetypes: Default::default(),
+            #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+            par_iter_time: LoopTime::unknown(),
             #[cfg(feature = "trace")]
             par_iter_span: tracing::info_span!(
                 "par_for_each",
@@ -336,6 +340,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             component_access,
             matched_tables: Default::default(),
             matched_archetypes: Default::default(),
+            #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+            par_iter_time: LoopTime::unknown(),
             #[cfg(feature = "trace")]
             par_iter_span: tracing::info_span!(
                 "par_for_each",
@@ -762,6 +768,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             component_access: self_access,
             matched_tables: self.matched_tables.clone(),
             matched_archetypes: self.matched_archetypes.clone(),
+            #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+            par_iter_time: LoopTime::unknown(),
             #[cfg(feature = "trace")]
             par_iter_span: tracing::info_span!(
                 "par_for_each",
@@ -910,6 +918,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             component_access: joined_component_access,
             matched_tables,
             matched_archetypes,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+            par_iter_time: LoopTime::unknown(),
             #[cfg(feature = "trace")]
             par_iter_span: tracing::info_span!(
                 "par_for_each",
@@ -1634,7 +1644,12 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter,QueryState::par_fold_init_unchecked_manual,
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
         use arrayvec::ArrayVec;
+        use bevy_platform::{
+            sync::atomic::{AtomicU32, Ordering::Relaxed},
+            time::Instant,
+        };
 
+        let time = &AtomicU32::new(0);
         bevy_tasks::ComputeTaskPool::get().scope(|scope| {
             // SAFETY: We only access table data that has been registered in `self.component_access`.
             let tables = unsafe { &world.storages().tables };
@@ -1653,6 +1668,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                 scope.spawn(async move {
                     #[cfg(feature = "trace")]
                     let _span = self.par_iter_span.enter();
+                    let start = Instant::now();
                     let mut iter = self
                         .query_unchecked_manual_with_ticks(world, last_run, this_run)
                         .into_iter();
@@ -1660,6 +1676,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                     for storage_id in queue {
                         accum = iter.fold_over_storage_range(accum, &mut func, storage_id, None);
                     }
+                    time.fetch_add(start.elapsed().as_nanos() as u32, Relaxed);
                 });
             };
 
@@ -1673,10 +1690,12 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                     scope.spawn(async move {
                         #[cfg(feature = "trace")]
                         let _span = self.par_iter_span.enter();
+                        let start = Instant::now();
                         let accum = init_accum();
                         self.query_unchecked_manual_with_ticks(world, last_run, this_run)
                             .into_iter()
                             .fold_over_storage_range(accum, &mut func, storage_id, Some(batch));
+                        time.fetch_add(start.elapsed().as_nanos() as u32, Relaxed);
                     });
                 }
             };
@@ -1713,6 +1732,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             }
             submit_batch_queue(&mut batch_queue);
         });
+        self.par_iter_time.record(time.load(Relaxed));
     }
 
     /// Runs `func` on each query result in parallel for the given [`EntitySet`],

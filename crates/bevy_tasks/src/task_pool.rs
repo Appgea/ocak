@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
-use core::{future::Future, marker::PhantomData, mem, panic::AssertUnwindSafe};
+use core::{cell::Cell, future::Future, marker::PhantomData, mem, panic::AssertUnwindSafe, ptr};
 use std::{
     thread::{self, JoinHandle},
     thread_local,
@@ -145,6 +145,8 @@ impl TaskPool {
     thread_local! {
         static LOCAL_EXECUTOR: crate::executor::LocalExecutor<'static> = const { crate::executor::LocalExecutor::new() };
         static THREAD_EXECUTOR: Arc<ThreadExecutor<'static>> = Arc::new(ThreadExecutor::new());
+        /// The executor of the pool that owns this thread.
+        static POOL_EXECUTOR: Cell<*const crate::executor::Executor<'static>> = const { Cell::new(ptr::null()) };
     }
 
     /// Each thread should only create one `ThreadExecutor`, otherwise, there are good chances they will deadlock
@@ -194,6 +196,7 @@ impl TaskPool {
 
                 thread_builder
                     .spawn(move || {
+                        TaskPool::POOL_EXECUTOR.set(Arc::as_ptr(&ex));
                         TaskPool::LOCAL_EXECUTOR.with(|local_executor| {
                             if let Some(on_thread_spawn) = on_thread_spawn {
                                 on_thread_spawn();
@@ -331,6 +334,7 @@ impl TaskPool {
     /// When `tick_task_pool_executor` is set to `true`, the multithreaded task stealing executor is ticked on the scope
     /// thread. Disabling this can be useful when finishing the scope is latency sensitive. Pulling tasks from
     /// global executor can run tasks unrelated to the scope and delay when the scope returns.
+    /// It has no effect on a thread of this pool, which always ticks the executor.
     ///
     /// See [`Self::scope`] for more details in general about how scopes work.
     pub fn scope_with_executor<'env, F, T>(
@@ -433,7 +437,11 @@ impl TaskPool {
                     results
                 };
 
-                let tick_task_pool_executor = tick_task_pool_executor || self.threads.is_empty();
+                // When all threads of the pool wait for scopes inside of tasks, nobody else is left to
+                // run the tasks of those scopes.
+                let is_own_thread = Self::POOL_EXECUTOR.get() == Arc::as_ptr(&self.executor);
+                let tick_task_pool_executor =
+                    tick_task_pool_executor || is_own_thread || self.threads.is_empty();
 
                 // we get this from a thread local so we should always be on the scope executors thread.
                 // note: it is possible `scope_executor` and `external_executor` is the same executor,
@@ -710,8 +718,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-    use std::sync::Barrier;
+    use core::{
+        sync::atomic::{AtomicBool, AtomicI32, Ordering},
+        time::Duration,
+    };
+    use std::sync::{mpsc, Barrier};
 
     #[test]
     fn test_spawn() {
@@ -970,5 +981,26 @@ mod tests {
         });
 
         assert_eq!(count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn all_threads_of_a_pool_can_wait_for_scopes() {
+        let (done, is_done) = mpsc::channel();
+        thread::spawn(move || {
+            let pool = TaskPoolBuilder::new().num_threads(2).build();
+            let barrier = Barrier::new(2);
+            pool.scope_with_executor(false, None, |scope| {
+                for _ in 0..2 {
+                    scope.spawn(async {
+                        barrier.wait();
+                        pool.scope_with_executor(false, None, |scope| scope.spawn(async {}));
+                    });
+                }
+            });
+            done.send(()).unwrap();
+        });
+        is_done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("nobody runs the tasks of the inner scopes");
     }
 }

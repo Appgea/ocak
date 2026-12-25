@@ -1,6 +1,38 @@
 //! Types for controlling batching behavior during parallel processing.
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+use bevy_platform::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use core::ops::Range;
+
+/// About what it takes to hand work to another thread, in nanoseconds. Work that is expected to be done sooner than
+/// that stays on the thread that finds it.
+#[cfg(any(
+    feature = "std",
+    all(not(target_arch = "wasm32"), feature = "multi_threaded")
+))]
+pub(crate) const HAND_OUT: u32 = 25_000;
+
+/// What a parallel loop is expected to take if one thread does all of it, in nanoseconds.
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+pub(crate) struct LoopTime(AtomicU32);
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+impl LoopTime {
+    /// Before the first run a loop counts as long.
+    pub(crate) fn unknown() -> Self {
+        Self(AtomicU32::new(HAND_OUT))
+    }
+
+    pub(crate) fn is_short(&self) -> bool {
+        self.0.load(Relaxed) < HAND_OUT
+    }
+
+    /// A long run counts at once and a short one little by little, as one query can serve a long and a short loop.
+    pub(crate) fn record(&self, time: u32) {
+        let expected = self.0.load(Relaxed);
+        self.0.store(time.max(expected - expected / 8), Relaxed);
+    }
+}
 
 /// Dictates how a parallel operation chunks up large quantities
 /// during iteration.
