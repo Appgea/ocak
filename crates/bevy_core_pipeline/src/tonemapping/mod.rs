@@ -8,7 +8,9 @@ use bevy_image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 #[cfg(not(feature = "tonemapping_luts"))]
 use bevy_log::error;
 use bevy_log::warn;
+use bevy_math::Vec2;
 use bevy_render::{
+    camera::ExtractedCamera,
     extract_component::ExtractComponentPlugin,
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets,
@@ -30,7 +32,10 @@ pub use bevy_render::view::{DebandDither, Tonemapping};
 use bevy_utils::default;
 pub use node::{tonemapping, Tonemapper, TonemappingDraw, TonemappingView};
 
-use crate::FullscreenShader;
+use crate::{
+    joined_passes::{JoinedViews, LastPass},
+    FullscreenShader,
+};
 
 /// 3D LUT (look up table) textures used for tonemapping
 #[derive(Resource, Clone, ExtractResource)]
@@ -148,6 +153,8 @@ pub fn check_tonemapping_none(
 #[derive(Resource)]
 pub struct TonemappingPipeline {
     texture_bind_group: BindGroupLayoutDescriptor,
+    /// The layout of [`TonemappingGlow`].
+    pub glow_bind_group: BindGroupLayoutDescriptor,
     sampler: Sampler,
     fullscreen_shader: FullscreenShader,
     fragment_shader: Handle<Shader>,
@@ -166,6 +173,8 @@ bitflags! {
         /// Saturation/contrast/gamma/gain/lift for one or more sections
         /// (shadows, midtones, highlights) need to be adjusted.
         const SECTIONAL_COLOR_GRADING   = 0x04;
+        /// The light of bloom is laid over the picture first, see [`TonemappingGlow`].
+        const GLOW                      = 0x08;
     }
 }
 
@@ -212,6 +221,11 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
         {
             shader_defs.push("SECTIONAL_COLOR_GRADING".into());
         }
+        let mut layout = vec![self.texture_bind_group.clone()];
+        if key.flags.contains(TonemappingPipelineKeyFlags::GLOW) {
+            shader_defs.push("GLOW".into());
+            layout.push(self.glow_bind_group.clone());
+        }
 
         match key.tonemapping {
             Tonemapping::None | Tonemapping::Linear => {
@@ -256,7 +270,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
         }
         RenderPipelineDescriptor {
             label: Some("tonemapping pipeline".into()),
-            layout: vec![self.texture_bind_group.clone()],
+            layout,
             vertex: self.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.fragment_shader.clone(),
@@ -296,10 +310,23 @@ pub fn init_tonemapping_pipeline(
     let tonemap_texture_bind_group =
         BindGroupLayoutDescriptor::new("tonemapping_hdr_texture_bind_group_layout", &entries);
 
+    let glow_bind_group = BindGroupLayoutDescriptor::new(
+        "tonemapping_glow_bind_group_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer::<GlowUniform>(false),
+            ),
+        ),
+    );
+
     let sampler = render_device.create_sampler(&SamplerDescriptor::default());
 
     commands.insert_resource(TonemappingPipeline {
         texture_bind_group: tonemap_texture_bind_group,
+        glow_bind_group,
         sampler,
         fullscreen_shader: fullscreen_shader.clone(),
         fragment_shader: load_embedded_asset!(asset_server.as_ref(), "tonemapping_frag.wesl"),
@@ -309,22 +336,41 @@ pub fn init_tonemapping_pipeline(
 #[derive(Component)]
 pub struct ViewTonemappingPipeline(CachedRenderPipelineId);
 
+/// The light of bloom that tonemapping lays over the picture of a view in
+/// [`JoinedViews::bloom`]: its texture, a linear sampler and a [`GlowUniform`].
+#[derive(Component)]
+pub struct TonemappingGlow(pub BindGroup);
+
+#[derive(ShaderType, Clone, Copy, PartialEq, Debug)]
+pub struct GlowUniform {
+    /// Texels of the texture.
+    pub size: Vec2,
+    /// How much stays of the picture.
+    pub keep: f32,
+    /// How much of the light comes to it.
+    pub add: f32,
+}
+
 pub fn prepare_view_tonemapping_pipelines(
     mut commands: Commands,
-    pipeline_cache: Res<PipelineCache>,
+    mut pipeline_cache: ResMut<PipelineCache>,
     mut pipelines: ResMut<SpecializedRenderPipelines<TonemappingPipeline>>,
     upscaling_pipeline: Res<TonemappingPipeline>,
-    view_targets: Query<
-        (
-            Entity,
-            &ExtractedView,
-            Option<&Tonemapping>,
-            Option<&DebandDither>,
-        ),
-        With<ViewTarget>,
-    >,
+    joined: Res<JoinedViews>,
+    view_targets: Query<(
+        Entity,
+        &ExtractedView,
+        &ExtractedCamera,
+        &ViewTarget,
+        &Tonemapping,
+        Option<&DebandDither>,
+        Option<&ViewTonemappingPipeline>,
+    )>,
 ) {
-    for (entity, view, tonemapping, dither) in view_targets.iter() {
+    for (entity, view, camera, target, tonemapping, dither, last) in view_targets.iter() {
+        if !tonemapping.is_enabled() || !camera.hdr {
+            continue;
+        }
         // As an optimization, we omit parts of the shader that are unneeded.
         let mut flags = TonemappingPipelineKeyFlags::empty();
         flags.set(
@@ -341,14 +387,25 @@ pub fn prepare_view_tonemapping_pipelines(
                 .all_sections()
                 .any(|section| *section != default()),
         );
+        flags.set(
+            TonemappingPipelineKeyFlags::GLOW,
+            joined.bloom.contains(&entity),
+        );
 
         let key = TonemappingPipelineKey {
-            target_format: view.target_format,
+            target_format: target
+                .out_texture_view_format()
+                .filter(|_| joined.ends_with(entity, LastPass::Tonemapping))
+                .unwrap_or(view.target_format),
             deband_dither: *dither.unwrap_or(&DebandDither::Disabled),
-            tonemapping: *tonemapping.unwrap_or(&Tonemapping::None),
+            tonemapping: *tonemapping,
             flags,
         };
         let pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+        if last.is_some_and(|last| last.0 != pipeline) {
+            // The picture would have no tonemapping until the pipeline is ready.
+            pipeline_cache.block_on_render_pipeline(pipeline);
+        }
 
         commands
             .entity(entity)

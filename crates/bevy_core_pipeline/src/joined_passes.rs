@@ -6,12 +6,14 @@ use crate::{
     mip_generation::experimental::depth::late_downsample_depth,
     oit::{resolve::node::oit_resolve, OrderIndependentTransparencySettings},
     prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass},
+    tonemapping::{tonemapping, Tonemapping},
+    upscaling::upscaling,
 };
 use bevy_app::{App, Plugin, SubApp};
-use bevy_camera::{Camera3d, Camera3dDepthLoadOp};
+use bevy_camera::{Camera3d, Camera3dDepthLoadOp, CameraOutputMode, ClearColorConfig};
 use bevy_ecs::{
     component::ComponentId,
-    entity::EntityHashSet,
+    entity::{EntityHashMap, EntityHashSet},
     prelude::*,
     schedule::{InternedScheduleLabel, Schedules},
     system::SystemAccess,
@@ -24,20 +26,23 @@ use bevy_render::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     occlusion_culling::OcclusionCulling,
     render_resource::TextureUsages,
-    view::ViewDepthStencilTexture,
+    view::{ResolvedCompositingSpace, ViewDepthStencilTexture, ViewTarget},
     Render, RenderApp, RenderSystems,
 };
 use core::any::TypeId;
 
 /// Put this on a [`Camera3d`] or [`Camera2d`](bevy_camera::Camera2d) to draw what follows directly
-/// on each other in one render pass. The picture stays the same, bit for bit. Off by default.
+/// on each other in one render pass. The picture stays the same. Off by default.
 ///
 /// The graphics chip of a phone draws in tiles. Every pass that keeps a target and hands it to the
 /// next one copies the whole target to memory and back. With this component:
 ///
 /// * the transparent phase is drawn in the opaque pass, and the depth is not kept after it. Where
 ///   the chip can do it, the depth has no memory outside the chip at all;
-/// * the UI is drawn in the tonemapping pass.
+/// * the UI is drawn in the tonemapping pass;
+/// * the light of bloom is laid over the picture in the tonemapping pass;
+/// * the last pass draws on the target of the camera itself, if no other camera draws there, so
+///   that nothing is left to copy.
 ///
 /// A camera goes back to separate passes by itself in every frame in which something needs the
 /// state in between. For the main pass these are:
@@ -52,8 +57,9 @@ use core::any::TypeId;
 /// * any other system that runs between the two passes, or that reads
 ///   [`ViewDepthStencilTexture`] after them.
 ///
-/// For the UI: FXAA, SMAA, contrast adaptive sharpening, or any other system that runs between
-/// tonemapping and the UI. A system of your own always splits the passes, unless
+/// For the UI and the target: FXAA, SMAA, contrast adaptive sharpening, or any other system that
+/// runs after tonemapping. For bloom: depth of field, the effects of the effect stack, or any other
+/// system between it and tonemapping. A system of your own always splits the passes, unless
 /// [`idle_unless`] says when it does nothing.
 #[derive(Component, ExtractComponent, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Default, Clone)]
@@ -65,8 +71,30 @@ pub struct JoinedPasses;
 pub struct JoinedViews {
     /// The transparent phase is drawn in the opaque pass, and nobody sees the depth after it.
     pub main: EntityHashSet,
-    /// [`tonemapping`](crate::tonemapping::tonemapping) leaves its work to the UI pass.
+    /// [`tonemapping`] leaves its work to the UI pass.
     pub tonemapping: EntityHashSet,
+    /// Bloom leaves its last blend to [`tonemapping`].
+    pub bloom: EntityHashSet,
+    /// The pass that draws on the target itself, so that [`upscaling`] has nothing to copy.
+    pub output: EntityHashMap<LastPass>,
+}
+
+/// The pass that ends the picture of a view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LastPass {
+    /// The opaque pass, which draws the transparent phase too.
+    Main,
+    /// [`tonemapping`].
+    Tonemapping,
+    /// The UI pass of a camera that draws nothing else.
+    Ui,
+}
+
+impl JoinedViews {
+    /// Whether `pass` draws on the target of `view` itself.
+    pub fn ends_with(&self, view: Entity, pass: LastPass) -> bool {
+        self.output.get(&view) == Some(&pass)
+    }
 }
 
 /// Every prepass writes the depth, also the ones without [`DepthPrepass`].
@@ -219,9 +247,82 @@ pub fn join_main_passes(
             main.insert(view);
         }
     }
-    let mut joined = world.resource_mut::<JoinedViews>();
-    joined.main = main;
-    joined.tonemapping.clear();
+    *world.resource_mut::<JoinedViews>() = JoinedViews {
+        main,
+        ..Default::default()
+    };
+}
+
+/// Chooses the views whose last pass draws on the target itself.
+pub fn join_outputs(
+    world: &mut World,
+    views: &mut QueryState<
+        (
+            Entity,
+            &ExtractedCamera,
+            &ViewTarget,
+            Option<&Tonemapping>,
+            Has<Camera3d>,
+        ),
+        With<JoinedPasses>,
+    >,
+    cameras: &mut QueryState<&ExtractedCamera>,
+) {
+    views.update_archetypes(world);
+    cameras.update_archetypes(world);
+    let world_ref = &*world;
+    let joined = world_ref.resource::<JoinedViews>();
+    let output = views
+        .iter_manual(world_ref)
+        .filter_map(|(view, camera, target, view_tonemapping, is_3d)| {
+            let is_alone = cameras
+                .iter_manual(world_ref)
+                .filter(|other| other.target == camera.target)
+                .count()
+                == 1;
+            if !is_alone || !fills_target(world_ref, view, camera) {
+                return None;
+            }
+            let (last, system) = if camera.hdr && view_tonemapping.is_some_and(|t| t.is_enabled()) {
+                (LastPass::Tonemapping, tonemapping.system_type_id())
+            } else if joined.main.contains(&view) && main_pass_fits(camera, target) {
+                let transparent = if is_3d {
+                    main_transparent_pass_3d.system_type_id()
+                } else {
+                    main_transparent_pass_2d.system_type_id()
+                };
+                (LastPass::Main, transparent)
+            } else {
+                return None;
+            };
+            let upscaling = upscaling.system_type_id();
+            nothing_between(world_ref, camera.schedule, view, system, upscaling)
+                .then_some((view, last))
+        })
+        .collect();
+    world.resource_mut::<JoinedViews>().output = output;
+}
+
+/// Whether [`upscaling`] would copy the whole picture of `view` as it is.
+fn fills_target(world: &World, view: Entity, camera: &ExtractedCamera) -> bool {
+    let space = ResolvedCompositingSpace::space(world.get::<ResolvedCompositingSpace>(view));
+    camera.target.is_some()
+        && camera.viewport.is_none()
+        && space.is_none_or(|space| space.is_linear())
+        && matches!(
+            camera.output_mode,
+            CameraOutputMode::Write {
+                blend_state: None,
+                ..
+            }
+        )
+}
+
+/// Whether the pipelines of the main pass can draw on the target.
+fn main_pass_fits(camera: &ExtractedCamera, target: &ViewTarget) -> bool {
+    target.out_texture_view_format() == Some(target.main_texture_format())
+        && target.sampled_main_texture().is_none()
+        && !matches!(camera.clear_color, ClearColorConfig::None)
 }
 
 /// Lets [`JoinedPasses`] join passes.
@@ -235,7 +336,8 @@ impl Plugin for JoinedPassesPlugin {
         };
         render_app.init_resource::<JoinedViews>().add_systems(
             Render,
-            join_main_passes
+            (join_main_passes, join_outputs)
+                .chain()
                 .after(RenderSystems::PhaseSort)
                 .before(RenderSystems::Prepare)
                 .run_if(any_joined_passes),
@@ -248,12 +350,21 @@ impl Plugin for JoinedPassesPlugin {
         idle_unless(render_app, late_downsample_depth, |world, view| {
             world.entity(view).contains::<OcclusionCulling>()
         });
+        idle_unless(render_app, tonemapping, |world, view| {
+            let view = world.entity(view);
+            view.get::<ExtractedCamera>().is_some_and(|c| c.hdr)
+                && view.get::<Tonemapping>().is_some_and(|t| t.is_enabled())
+        });
     }
 }
 
 /// Whether a view asks for joined passes, or did in the last frame.
 pub fn any_joined_passes(views: Query<(), With<JoinedPasses>>, joined: Res<JoinedViews>) -> bool {
-    !views.is_empty() || !joined.main.is_empty() || !joined.tonemapping.is_empty()
+    !views.is_empty()
+        || !joined.main.is_empty()
+        || !joined.tonemapping.is_empty()
+        || !joined.bloom.is_empty()
+        || !joined.output.is_empty()
 }
 
 #[cfg(test)]

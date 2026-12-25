@@ -30,6 +30,7 @@ use crate::auto_exposure::{
     compensation_curve::GpuAutoExposureCompensationCurve, pipeline::init_auto_exposure_pipeline,
 };
 use bevy_core_pipeline::{
+    joined_passes::idle_unless,
     schedule::{Core3d, Core3dSystems},
     tonemapping::tonemapping,
 };
@@ -61,6 +62,9 @@ impl Plugin for AutoExposurePlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, auto_exposure, |world, view| {
+            world.entity(view).contains::<ViewAutoExposurePipeline>()
+        });
 
         render_app
             .init_gpu_resource::<SpecializedComputePipelines<AutoExposurePipeline>>()

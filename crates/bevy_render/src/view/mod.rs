@@ -1011,6 +1011,14 @@ impl ViewTarget {
             .map(|t| t.get_attachment(clear_color))
     }
 
+    /// The final texture, as the color attachment of a pass that draws the whole picture on it. It
+    /// starts as the main texture would.
+    pub fn output_color_attachment(&self) -> Option<RenderPassColorAttachment<'_>> {
+        let mut attachment = self.out_texture_color_attachment(None)?;
+        attachment.ops.load = self.get_unsampled_color_attachment().ops.load;
+        Some(attachment)
+    }
+
     /// Whether the final texture this view will render to needs to be presented.
     pub fn needs_present(&self) -> bool {
         self.out_texture

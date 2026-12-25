@@ -13,11 +13,15 @@ use bevy_app::{App, Plugin};
 use bevy_asset::embedded_asset;
 use bevy_color::{Gray, LinearRgba};
 use bevy_core_pipeline::{
+    joined_passes::{
+        any_joined_passes, idle_unless, join_main_passes, nothing_between, JoinedPasses,
+        JoinedViews,
+    },
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
-    tonemapping::tonemapping,
+    tonemapping::{tonemapping, GlowUniform, Tonemapping, TonemappingGlow, TonemappingPipeline},
 };
 use bevy_ecs::prelude::*;
-use bevy_math::{ops, UVec2};
+use bevy_math::{ops, UVec2, Vec2};
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
@@ -25,7 +29,7 @@ use bevy_render::{
         ComponentUniforms, DynamicUniformIndex, ExtractComponentPlugin, UniformComponentPlugin,
     },
     render_resource::*,
-    renderer::{RenderContext, RenderDevice, ViewQuery},
+    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
     texture::{CachedTexture, TextureCache},
     view::ViewTarget,
     GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
@@ -55,6 +59,11 @@ impl Plugin for BloomPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, bloom, |world, view| {
+            world
+                .get::<Bloom>(view)
+                .is_some_and(|bloom| bloom.intensity != 0.0)
+        });
         render_app
             .init_gpu_resource::<SpecializedRenderPipelines<BloomDownsamplingPipeline>>()
             .init_gpu_resource::<SpecializedRenderPipelines<BloomUpsamplingPipeline>>()
@@ -70,8 +79,13 @@ impl Plugin for BloomPlugin {
                 (
                     prepare_downsampling_pipeline.in_set(RenderSystems::Prepare),
                     prepare_upsampling_pipeline.in_set(RenderSystems::Prepare),
+                    join_bloom_and_tonemapping
+                        .after(join_main_passes)
+                        .before(RenderSystems::Prepare)
+                        .run_if(any_joined_passes),
                     prepare_bloom_textures.in_set(RenderSystems::PrepareResources),
-                    prepare_bloom_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                    (prepare_bloom_bind_groups, prepare_glow)
+                        .in_set(RenderSystems::PrepareBindGroups),
                 ),
             )
             .add_systems(
@@ -83,6 +97,35 @@ impl Plugin for BloomPlugin {
                 bloom.before(tonemapping).in_set(Core2dSystems::PostProcess),
             );
     }
+}
+
+/// Finds the views whose tonemapping does the last blend of [`bloom`], see [`JoinedPasses`].
+fn join_bloom_and_tonemapping(
+    world: &mut World,
+    views: &mut QueryState<(Entity, &ExtractedCamera, &Tonemapping, &Bloom), With<JoinedPasses>>,
+) {
+    views.update_archetypes(world);
+    let world_ref = &*world;
+    let joined = views
+        .iter_manual(world_ref)
+        .filter(|(view, camera, view_tonemapping, settings)| {
+            camera.hdr
+                && camera.viewport.is_none()
+                && camera.physical_viewport_size.is_some()
+                && view_tonemapping.is_enabled()
+                && settings.intensity != 0.0
+                && settings.scale == Vec2::ONE
+                && nothing_between(
+                    world_ref,
+                    camera.schedule,
+                    *view,
+                    bloom.system_type_id(),
+                    tonemapping.system_type_id(),
+                )
+        })
+        .map(|(view, ..)| view)
+        .collect();
+    world.resource_mut::<JoinedViews>().bloom = joined;
 }
 
 pub fn bloom(
@@ -99,8 +142,10 @@ pub fn bloom(
     downsampling_pipeline_res: Res<BloomDownsamplingPipeline>,
     pipeline_cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<BloomUniforms>>,
+    joined: Res<JoinedViews>,
     mut ctx: RenderContext,
 ) {
+    let leaves_last_blend = joined.bloom.contains(&view.entity());
     let (
         camera,
         view_target,
@@ -134,7 +179,6 @@ pub fn bloom(
     };
 
     let view_texture = view_target.main_texture_view();
-    let view_texture_unsampled = view_target.get_unsampled_color_attachment();
 
     // Create the first downsampling bind group (reads from main texture)
     let downsampling_first_bind_group = ctx.render_device().create_bind_group(
@@ -239,11 +283,11 @@ pub fn bloom(
         upsampling_pass.draw(0..3, 0..1);
     }
 
-    // Final upsample pass
-    {
+    // Final upsample pass, unless tonemapping does its work
+    if !leaves_last_blend {
         let mut upsampling_final_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_upsampling_final_pass"),
-            color_attachments: &[Some(view_texture_unsampled)],
+            color_attachments: &[Some(view_target.get_unsampled_color_attachment())],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -311,6 +355,20 @@ impl BloomTexture {
                 mip_level_count: Some(1u32),
                 ..Default::default()
             })
+    }
+
+    /// The texture of the first mip.
+    #[cfg(any(
+        not(feature = "webgl"),
+        not(target_arch = "wasm32"),
+        feature = "webgpu"
+    ))]
+    fn largest(&self) -> &Texture {
+        &self.texture.texture
+    }
+    #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
+    fn largest(&self) -> &Texture {
+        &self.texture[0].texture
     }
 }
 
@@ -462,6 +520,70 @@ fn prepare_bloom_bind_groups(
             upsampling_bind_groups: upsampling_bind_groups.into_boxed_slice(),
             sampler: sampler.clone(),
         });
+    }
+}
+
+/// What a [`TonemappingGlow`] was made of.
+#[derive(Component, PartialEq)]
+struct GlowKey(TextureId, GlowUniform);
+
+/// Hands the bloom texture and the factors of the last blend to tonemapping.
+fn prepare_glow(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    pipeline_cache: Res<PipelineCache>,
+    downsampling_pipeline: Res<BloomDownsamplingPipeline>,
+    tonemapping_pipeline: Res<TonemappingPipeline>,
+    joined: Res<JoinedViews>,
+    views: Query<(
+        Entity,
+        &Bloom,
+        &BloomTexture,
+        &UpsamplingPipelineIds,
+        &BloomDownsamplingPipelineIds,
+        Option<&GlowKey>,
+    )>,
+) {
+    for (entity, bloom, texture, upsampling, downsampling, last_key) in
+        views.iter_many(&joined.bloom).matched()
+    {
+        // The texture is empty until the pipelines are there.
+        let is_drawn = [downsampling.first, downsampling.main, upsampling.id_main]
+            .into_iter()
+            .all(|id| pipeline_cache.get_render_pipeline(id).is_some());
+        let add = if is_drawn {
+            compute_blend_factor(bloom, 0.0, (texture.mip_count - 1) as f32)
+        } else {
+            0.0
+        };
+        let largest = texture.largest();
+        let uniform = GlowUniform {
+            size: Vec2::new(largest.width() as f32, largest.height() as f32),
+            keep: match bloom.composite_mode {
+                BloomCompositeMode::EnergyConserving => 1.0 - add,
+                BloomCompositeMode::Additive => 1.0,
+            },
+            add,
+        };
+        let key = GlowKey(largest.id(), uniform);
+        if last_key == Some(&key) {
+            continue;
+        }
+        let mut buffer = UniformBuffer::from(uniform);
+        buffer.write_buffer(&render_device, &render_queue);
+        let bind_group = render_device.create_bind_group(
+            "tonemapping_glow_bind_group",
+            &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.glow_bind_group),
+            &BindGroupEntries::sequential((
+                &texture.view(0),
+                &downsampling_pipeline.sampler,
+                &buffer,
+            )),
+        );
+        commands
+            .entity(entity)
+            .insert((key, TonemappingGlow(bind_group)));
     }
 }
 

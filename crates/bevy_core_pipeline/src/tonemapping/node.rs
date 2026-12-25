@@ -1,6 +1,6 @@
 use crate::{
-    joined_passes::JoinedViews,
-    tonemapping::{TonemappingLuts, TonemappingPipeline, ViewTonemappingPipeline},
+    joined_passes::{JoinedViews, LastPass},
+    tonemapping::{TonemappingGlow, TonemappingLuts, TonemappingPipeline, ViewTonemappingPipeline},
 };
 
 use bevy_ecs::{prelude::*, system::SystemParam};
@@ -10,8 +10,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
         BindGroup, BindGroupEntries, BufferId, LoadOp, Operations, PipelineCache,
-        RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, StoreOp, TextureView,
-        TextureViewId,
+        RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, StoreOp, TextureViewId,
     },
     renderer::{RenderContext, RenderDevice, ViewQuery},
     texture::{FallbackImage, GpuImage},
@@ -29,11 +28,13 @@ pub struct TonemappingBindGroupCache {
 
 /// What tonemapping needs to know about a view.
 pub type TonemappingView = (
+    Entity,
     &'static ExtractedCamera,
     &'static ViewUniformOffset,
     &'static ViewTarget,
     &'static ViewTonemappingPipeline,
     &'static Tonemapping,
+    Option<&'static TonemappingGlow>,
 );
 
 /// Sets up the tonemapping of a view for whichever pass draws it.
@@ -45,50 +46,45 @@ pub struct Tonemapper<'w, 's> {
     fallback_image: Res<'w, FallbackImage>,
     view_uniforms: Res<'w, ViewUniforms>,
     tonemapping_luts: Res<'w, TonemappingLuts>,
+    joined: Res<'w, JoinedViews>,
     cache: Local<'s, TonemappingBindGroupCache>,
 }
 
-/// The tonemapping of one view, ready to be drawn over the whole of `destination`.
+/// The tonemapping of one view, ready to be drawn over the whole of a pass that starts with it.
 pub struct TonemappingDraw<'a> {
-    pub destination: &'a TextureView,
+    pub color_attachment: RenderPassColorAttachment<'a>,
     pub pipeline: &'a RenderPipeline,
     pub bind_group: BindGroup,
     pub view_uniform_offset: u32,
-}
-
-impl TonemappingDraw<'_> {
-    /// The attachment of a pass that starts with this draw.
-    pub fn color_attachment(&self) -> RenderPassColorAttachment<'_> {
-        RenderPassColorAttachment {
-            view: self.destination,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Clear(Default::default()), // TODO shouldn't need to be cleared
-                store: StoreOp::Store,
-            },
-        }
-    }
+    pub glow: Option<&'a BindGroup>,
 }
 
 impl Tonemapper<'_, '_> {
-    /// Flips the main textures of the view, so that the picture goes from one into the other.
+    /// Flips the main textures of the view, so that the picture goes from one into the other. If
+    /// this pass is the last one, the picture goes to the target and nothing is flipped.
     /// Returns `None`, with nothing flipped, if the view has no tonemapping or its pipeline is not
     /// ready.
     pub fn prepare<'a>(
         &'a mut self,
         render_device: &RenderDevice,
-        (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping): (
+        (view, camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping, glow): (
+            Entity,
             &ExtractedCamera,
             &ViewUniformOffset,
             &'a ViewTarget,
             &ViewTonemappingPipeline,
             &Tonemapping,
+            Option<&'a TonemappingGlow>,
         ),
     ) -> Option<TonemappingDraw<'a>> {
         if !tonemapping.is_enabled() || !camera.hdr {
             return None;
         }
+        let glow = if self.joined.bloom.contains(&view) {
+            Some(&glow?.0)
+        } else {
+            None
+        };
 
         let pipeline = self
             .pipeline_cache
@@ -97,9 +93,22 @@ impl Tonemapper<'_, '_> {
         let view_uniforms_buffer = &self.view_uniforms.uniforms;
         let view_uniforms_id = view_uniforms_buffer.buffer().unwrap().id();
 
-        let post_process = target.post_process_write();
-        let source = post_process.source;
-        let destination = post_process.destination;
+        let (source, color_attachment) = if self.joined.ends_with(view, LastPass::Tonemapping) {
+            let out = target.out_texture_color_attachment(Some(Default::default()))?;
+            (target.main_texture_view(), out)
+        } else {
+            let post_process = target.post_process_write();
+            let attachment = RenderPassColorAttachment {
+                view: post_process.destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Default::default()), // TODO shouldn't need to be cleared
+                    store: StoreOp::Store,
+                },
+            };
+            (post_process.source, attachment)
+        };
 
         let cache = &mut *self.cache;
         let tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
@@ -149,10 +158,11 @@ impl Tonemapper<'_, '_> {
         };
 
         Some(TonemappingDraw {
-            destination,
+            color_attachment,
             pipeline,
             bind_group,
             view_uniform_offset: view_uniform_offset.offset,
+            glow,
         })
     }
 }
@@ -178,7 +188,7 @@ pub fn tonemapping(
         .and_then(|d| d.render_pass_timestamps("tonemapping"));
     let pass_descriptor = RenderPassDescriptor {
         label: Some("tonemapping"),
-        color_attachments: &[Some(draw.color_attachment())],
+        color_attachments: &[Some(draw.color_attachment)],
         depth_stencil_attachment: None,
         timestamp_writes: pass_ts.as_ref().map(|t| t.render_pass()),
         occlusion_query_set: None,
@@ -192,6 +202,9 @@ pub fn tonemapping(
 
         render_pass.set_pipeline(draw.pipeline);
         render_pass.set_bind_group(0, &draw.bind_group, &[draw.view_uniform_offset]);
+        if let Some(glow) = draw.glow {
+            render_pass.set_bind_group(1, glow, &[]);
+        }
         render_pass.draw(0..3, 0..1);
     }
 

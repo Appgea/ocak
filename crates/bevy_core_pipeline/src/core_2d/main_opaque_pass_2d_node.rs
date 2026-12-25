@@ -1,6 +1,6 @@
 use crate::{
     core_2d::{Opaque2d, Transparent2d},
-    joined_passes::JoinedViews,
+    joined_passes::{JoinedViews, LastPass},
 };
 use bevy_ecs::prelude::*;
 use bevy_log::error;
@@ -32,6 +32,10 @@ pub fn main_opaque_pass_2d(
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
+    if joined.ends_with(view_entity, LastPass::Ui) {
+        // Nothing to draw, and the UI pass clears the target.
+        return;
+    }
     let (camera, extracted_view, target, depth) = view.into_inner();
 
     let (Some(opaque_phase), Some(alpha_mask_phase)) = (
@@ -47,7 +51,11 @@ pub fn main_opaque_pass_2d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let color_attachments = [Some(target.get_color_attachment())];
+    let color_attachments = [if joined.ends_with(view_entity, LastPass::Main) {
+        target.output_color_attachment()
+    } else {
+        Some(target.get_color_attachment())
+    }];
     let joined = joined.main.contains(&view_entity);
     let depth_stencil_attachment = Some(depth.get_attachment(if joined {
         StoreOp::Discard

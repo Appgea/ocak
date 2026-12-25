@@ -60,6 +60,7 @@ use bevy_utils::prelude::default;
 
 use crate::{bloom::bloom, dof::depth_of_field};
 use bevy_core_pipeline::{
+    joined_passes::idle_unless,
     schedule::{Core2d, Core3d},
     tonemapping::tonemapping,
     FullscreenShader,
@@ -159,6 +160,14 @@ impl Plugin for EffectStackPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+
+        idle_unless(render_app, post_processing, |world, view| {
+            let view = world.entity(view);
+            view.contains::<ChromaticAberration>()
+                || view.contains::<Vignette>()
+                || view.contains::<LensDistortion>()
+                || view.contains::<FilmGrain>()
+        });
 
         render_app
             .insert_resource(DefaultChromaticAberrationLut(default_lut))
