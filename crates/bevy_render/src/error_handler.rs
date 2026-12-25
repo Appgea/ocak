@@ -59,7 +59,7 @@ impl RenderErrorHandler {
                 // do nothing
             }
             RenderErrorPolicy::Recover(render_creation) => {
-                assert!(insert_future_resources(&render_creation, main_world));
+                assert!(insert_future_resources(&render_creation, main_world, false));
                 render_world.insert_resource(RenderState::Reinitializing);
             }
         }

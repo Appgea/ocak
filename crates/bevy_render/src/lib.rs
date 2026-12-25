@@ -375,6 +375,66 @@ impl Render {
 #[derive(Resource, Default, Clone, Deref)]
 pub(crate) struct FutureRenderResources(Arc<Mutex<Option<RenderResources>>>);
 
+/// The thread that opens the graphics device while the other plugins are built.
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+#[derive(Resource)]
+struct DeviceThread(Option<std::thread::JoinHandle<()>>);
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+impl DeviceThread {
+    /// Starts to open the device, if nothing ties that to the current thread.
+    fn start(
+        render_creation: &RenderCreation,
+        future_resources: &FutureRenderResources,
+        primary_window: &Option<RawHandleWrapperHolder>,
+        #[cfg(feature = "raw_vulkan_init")]
+        raw_vulkan_init_settings: &renderer::raw_vulkan_init::RawVulkanInitSettings,
+    ) -> Option<Self> {
+        let is_slow =
+            matches!(render_creation, RenderCreation::Automatic(settings) if settings.backends.is_some());
+        // Only the main thread may use the handle of a window.
+        let has_window = primary_window
+            .as_ref()
+            .is_some_and(|holder| holder.0.lock().is_ok_and(|handle| handle.is_some()));
+        if !is_slow || has_window {
+            return None;
+        }
+
+        let render_creation = render_creation.clone();
+        let future_resources = future_resources.clone();
+        #[cfg(feature = "raw_vulkan_init")]
+        let raw_vulkan_init_settings = raw_vulkan_init_settings.clone();
+        let thread = std::thread::Builder::new()
+            .name("Open graphics device".into())
+            .spawn(move || {
+                render_creation.create_render(
+                    future_resources,
+                    None,
+                    #[cfg(feature = "raw_vulkan_init")]
+                    raw_vulkan_init_settings,
+                );
+            });
+        thread.ok().map(|thread| Self(Some(thread)))
+    }
+
+    /// Waits until the device is open.
+    fn finish(mut self) {
+        if let Some(Err(panic)) = self.0.take().map(std::thread::JoinHandle::join) {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+impl Drop for DeviceThread {
+    /// An app can be dropped before it is finished. A driver must not be left behind at work.
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A label for the rendering sub-app.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, AppLabel, Default)]
 pub struct RenderApp;
@@ -390,7 +450,7 @@ impl Plugin for RenderPlugin {
         load_shader_library!(app, "color_operations.wesl");
         load_shader_library!(app, "bindless.wesl");
 
-        if insert_future_resources(&self.render_creation, app.world_mut()) {
+        if insert_future_resources(&self.render_creation, app.world_mut(), true) {
             // We only create the render world and set up extraction if we
             // have a rendering backend available.
             app.add_plugins(ExtractPlugin::<RenderApp>::new(
@@ -484,6 +544,11 @@ impl Plugin for RenderPlugin {
         // that is the only other place the lock may be held. If it is being populated, we can assume we're ready. This
         // happens via the `and_then` falling through to the same `unwrap_or(true)` case as when there's no resource.
         // If the lock succeeds, we can straightforwardly check if it is populated. If it is not, then we're not ready.
+        // If a thread is populating it, `finish` waits for that thread.
+        #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+        if app.world().contains_resource::<DeviceThread>() {
+            return true;
+        }
         app.world()
             .get_resource::<FutureRenderResources>()
             .and_then(|frr| frr.try_lock().map(|locked| locked.is_some()).ok())
@@ -491,6 +556,10 @@ impl Plugin for RenderPlugin {
     }
 
     fn finish(&self, app: &mut App) {
+        #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+        if let Some(thread) = app.world_mut().remove_resource::<DeviceThread>() {
+            thread.finish();
+        }
         if let Some(future_render_resources) =
             app.world_mut().remove_resource::<FutureRenderResources>()
         {
@@ -538,8 +607,19 @@ fn send_time(time_sender: Res<TimeSender>) {
 
 /// Inserts a [`FutureRenderResources`] created from this [`RenderCreation`].
 ///
+/// Opening the device takes long. With `in_background`, that can happen on a thread of its own,
+/// for which [`RenderPlugin::finish`] waits.
+///
 /// Returns true if creation was successful, false otherwise.
-fn insert_future_resources(render_creation: &RenderCreation, main_world: &mut World) -> bool {
+fn insert_future_resources(
+    render_creation: &RenderCreation,
+    main_world: &mut World,
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(feature = "multi_threaded")),
+        expect(unused_variables, reason = "Without threads the device opens in its turn.")
+    )]
+    in_background: bool,
+) -> bool {
     let primary_window = main_world
         .query_filtered::<&RawHandleWrapperHolder, With<PrimaryWindow>>()
         .single(main_world)
@@ -553,6 +633,20 @@ fn insert_future_resources(render_creation: &RenderCreation, main_world: &mut Wo
         .unwrap_or_default();
 
     let future_resources = FutureRenderResources::default();
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    if in_background
+        && let Some(thread) = DeviceThread::start(
+            render_creation,
+            &future_resources,
+            &primary_window,
+            #[cfg(feature = "raw_vulkan_init")]
+            &raw_vulkan_init_settings,
+        )
+    {
+        main_world.insert_resource(future_resources);
+        main_world.insert_resource(thread);
+        return true;
+    }
     let success = render_creation.create_render(
         future_resources.clone(),
         primary_window,
@@ -624,4 +718,65 @@ pub fn get_pixel10_driver_version(adapter_info: &RenderAdapterInfo) -> Option<u3
 /// if they are supported.
 pub fn storage_buffers_are_unsupported(limits: &WgpuLimits) -> bool {
     limits.max_storage_buffers_per_shader_stage == 0
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "multi_threaded"))]
+mod tests {
+    use super::*;
+    use crate::renderer::RenderDevice;
+
+    fn app(settings: settings::WgpuSettings) -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            bevy_app::TaskPoolPlugin::default(),
+            bevy_time::TimePlugin,
+            bevy_asset::AssetPlugin::default(),
+            bevy_window::WindowPlugin::default(),
+            bevy_image::ImagePlugin::default(),
+            bevy_mesh::MeshPlugin,
+            RenderPlugin {
+                render_creation: settings.into(),
+                ..Default::default()
+            },
+        ));
+        app
+    }
+
+    #[test]
+    fn the_device_is_open_when_the_app_is_finished() {
+        let adapter = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
+            .request_adapter(&Default::default());
+        if bevy_platform::future::block_on(adapter).is_err() {
+            return;
+        }
+        let mut app = app(Default::default());
+        assert!(app.world().contains_resource::<DeviceThread>());
+        assert!(!app.world().contains_resource::<RenderDevice>());
+        // An app that is dropped now waits for the thread.
+        drop(self::app(Default::default()));
+        app.finish();
+        assert!(app.world().contains_resource::<RenderDevice>());
+        assert!(!app.world().contains_resource::<DeviceThread>());
+    }
+
+    #[test]
+    #[should_panic(expected = "GPU")]
+    fn a_missing_graphics_card_ends_the_app_with_its_message() {
+        let mut app = app(settings::WgpuSettings {
+            backends: Some(wgpu::Backends::NOOP),
+            ..Default::default()
+        });
+        app.finish();
+    }
+
+    #[test]
+    fn nothing_is_opened_without_a_backend() {
+        let mut app = app(settings::WgpuSettings {
+            backends: None,
+            ..Default::default()
+        });
+        assert!(!app.world().contains_resource::<DeviceThread>());
+        app.finish();
+        assert!(!app.world().contains_resource::<RenderDevice>());
+    }
 }
