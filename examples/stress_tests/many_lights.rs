@@ -24,6 +24,7 @@ fn main() {
         std::path::PathBuf::from(args.get(index + 1).expect("--shoot needs a directory"))
     });
     let bench = shots.is_some() || args.iter().any(|arg| arg == "--bench");
+    offscreen_bench::limit_threads();
     let mut app = App::new();
     if !bench {
         app.add_systems(Update, move_camera);

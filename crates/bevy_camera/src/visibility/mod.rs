@@ -53,7 +53,7 @@ use smallvec::SmallVec;
 
 use crate::{
     camera::Camera,
-    primitives::{Aabb, Frustum, MeshAabb, Sphere},
+    primitives::{Aabb, Frustum, MeshAabb, Sphere, WorldObb},
     Projection,
 };
 use bevy_mesh::{mark_3d_meshes_as_changed_if_their_assets_changed, Mesh, Mesh2d, Mesh3d};
@@ -782,6 +782,7 @@ pub fn check_visibility_cpu_culling(
         }
 
         let view_mask = maybe_view_mask.unwrap_or_default();
+        let culler = frustum.culler(true, false);
 
         visible_aabb_query.par_iter_mut().for_each_init(
             || thread_queues.borrow_local_mut(),
@@ -822,21 +823,12 @@ pub fn check_visibility_cpu_culling(
                 // If we have an aabb or a bounding sphere, do frustum culling
                 if !no_frustum_culling && !no_cpu_culling_camera {
                     if let Some(model_aabb) = maybe_model_aabb {
-                        let world_from_local = transform.affine();
-                        let model_sphere = Sphere {
-                            center: world_from_local.transform_point3a(model_aabb.center),
-                            radius: transform.radius_vec3a(model_aabb.half_extents),
-                        };
-                        // Do quick sphere-based frustum culling
-                        if !frustum.intersects_sphere(&model_sphere, false) {
-                            return;
-                        }
                         // Do aabb-based frustum culling
-                        if !frustum.intersects_obb(model_aabb, &world_from_local, true, false) {
+                        if !culler.intersects_obb(&WorldObb::new(model_aabb, &transform.affine())) {
                             return;
                         }
                     } else if let Some(model_sphere) = maybe_model_sphere
-                        && !frustum.intersects_sphere(model_sphere, false)
+                        && !culler.intersects_sphere(model_sphere)
                     {
                         // Do sphere-based frustum culling in this case
                         return;

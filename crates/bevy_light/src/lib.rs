@@ -7,7 +7,7 @@ extern crate alloc;
 use bevy_app::{App, Plugin, PostUpdate, Update};
 use bevy_asset::{AssetApp, AssetEventSystems};
 use bevy_camera::{
-    primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere},
+    primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere, WorldObb},
     visibility::{
         CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility, NoCpuCulling,
         NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange, VisibilitySystems,
@@ -413,6 +413,12 @@ pub fn check_dir_light_mesh_visibility(
                 thread_queue.resize(view_frusta.len(), Vec::default());
             }
 
+            // Leave out the near plane, as a shadow caster could lie before it.
+            let cullers: SmallVec<[_; 4]> = view_frusta
+                .iter()
+                .map(|frustum| frustum.culler(false, true))
+                .collect();
+
             visible_entity_query.par_iter().for_each_init(
                 || {
                     let mut entities = view_visible_entities_queue.borrow_local_mut();
@@ -449,14 +455,12 @@ pub fn check_dir_light_mesh_visibility(
 
                     if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
                         let mut visible = false;
-                        for (frustum, frustum_visible_entities) in view_frusta
+                        let obb = WorldObb::new(aabb, &transform.affine());
+                        for (culler, frustum_visible_entities) in cullers
                             .iter()
                             .zip(view_visible_entities_local_queue.iter_mut())
                         {
-                            // Disable near-plane culling, as a shadow caster could lie before the near plane.
-                            if !has_no_frustum_culling
-                                && !frustum.intersects_obb(aabb, &transform.affine(), false, true)
-                            {
+                            if !has_no_frustum_culling && !culler.intersects_obb(&obb) {
                                 continue;
                             }
                             visible = true;

@@ -77,11 +77,28 @@ fn time_stages(app: &mut App) -> SharedTimes {
     times
 }
 
+/// Shares `BENCH_THREADS` threads between the task pools, so that a PC can show the shape of a frame
+/// on a phone. Call it before the app is built: the first one to make the pools wins.
+#[allow(dead_code, reason = "not every scene is measured with few threads")]
+pub fn limit_threads() {
+    if let Some(threads) = std::env::var("BENCH_THREADS")
+        .ok()
+        .and_then(|threads| threads.parse().ok())
+    {
+        TaskPoolOptions::with_num_threads(threads).create_default_pools();
+    }
+}
+
 /// Times whichever single camera the scene spawned, 2D or 3D.
 pub fn install(app: &mut App, shots: Option<PathBuf>) {
     app.insert_resource(BenchmarkMode);
     if !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
         app.add_plugins(RenderDiagnosticsPlugin);
+    }
+    // The camera draws into a picture. A window would only show an empty frame on the screen.
+    let world = app.main_mut().world_mut();
+    for mut window in world.query::<&mut Window>().iter_mut(world) {
+        window.visible = false;
     }
     let times = time_stages(app);
     app.add_systems(

@@ -2,7 +2,7 @@ use core::borrow::Borrow;
 
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{component::Component, entity::EntityHashMap, reflect::ReflectComponent};
-use bevy_math::{Affine3A, Mat3A, Vec3, Vec3A};
+use bevy_math::{Affine3A, Mat3A, Mat4, Vec3, Vec3A, Vec4};
 use bevy_mesh::{Mesh, VertexAttributeValues};
 use bevy_reflect::prelude::*;
 use bevy_shape::{Aabb3d, BoundingVolume, HalfSpace, ViewFrustum};
@@ -290,6 +290,29 @@ impl Frustum {
         true
     }
 
+    /// Prepares this frustum for testing many boxes with [`FrustumCuller::intersects_obb`].
+    ///
+    /// The near and far planes are left out of the tests when the matching argument is `false`.
+    pub fn culler(&self, intersect_near: bool, intersect_far: bool) -> FrustumCuller {
+        // A plane without a normal and with a positive distance rejects nothing.
+        let mut planes = [Vec4::W; 8];
+        for (idx, half_space) in self.half_spaces.iter().enumerate() {
+            if (idx == ViewFrustum::NEAR_PLANE_IDX && !intersect_near)
+                || (idx == ViewFrustum::FAR_PLANE_IDX && !intersect_far)
+            {
+                continue;
+            }
+            planes[idx] = half_space.normal_d();
+        }
+        let [a, b, c, d, e, f, g, h] = planes;
+        FrustumCuller {
+            planes: [
+                Mat4::from_cols(a, b, c, d).transpose(),
+                Mat4::from_cols(e, f, g, h).transpose(),
+            ],
+        }
+    }
+
     /// Optimized version of [`Frustum::intersects_obb`]
     /// where the transform is [`Affine3A::IDENTITY`] and both `intersect_near` and `intersect_far` are `true`.
     #[inline]
@@ -327,6 +350,72 @@ impl Frustum {
             }
         }
         true
+    }
+}
+
+/// The planes of a [`Frustum`], laid out so that a box is tested against four planes at a time.
+///
+/// Create one with [`Frustum::culler`] when many boxes are tested against the same frustum.
+#[derive(Clone, Copy, Debug)]
+pub struct FrustumCuller {
+    /// Each matrix holds four planes. Its columns are the x, y and z parts of the four normals,
+    /// and the four distances.
+    planes: [Mat4; 2],
+}
+
+impl FrustumCuller {
+    /// Checks if a sphere intersects the frustum, like [`Frustum::intersects_sphere`].
+    #[inline]
+    pub fn intersects_sphere(&self, sphere: &Sphere) -> bool {
+        let center = sphere.center;
+        self.planes.iter().all(|planes| {
+            let signed_distance = planes.x_axis * center.x
+                + planes.y_axis * center.y
+                + planes.z_axis * center.z
+                + planes.w_axis;
+            !(signed_distance + sphere.radius).cmple(Vec4::ZERO).any()
+        })
+    }
+
+    /// Checks if a box intersects the frustum, like [`Frustum::intersects_obb`].
+    #[inline]
+    pub fn intersects_obb(&self, obb: &WorldObb) -> bool {
+        for planes in &self.planes {
+            // The dot products of a vector with the four normals.
+            let dot = |v: Vec3A| planes.x_axis * v.x + planes.y_axis * v.y + planes.z_axis * v.z;
+            let relative_radius = dot(obb.half_axes.x_axis).abs()
+                + dot(obb.half_axes.y_axis).abs()
+                + dot(obb.half_axes.z_axis).abs();
+            let signed_distance = dot(obb.center) + planes.w_axis;
+            if (signed_distance + relative_radius).cmple(Vec4::ZERO).any() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// An [`Aabb`] moved to world space, where it is an oriented bounding box.
+#[derive(Clone, Copy, Debug)]
+pub struct WorldObb {
+    center: Vec3A,
+    /// The axes of the box, each as long as the half extent along it.
+    half_axes: Mat3A,
+}
+
+impl WorldObb {
+    /// Moves `aabb` to world space.
+    #[inline]
+    pub fn new(aabb: &Aabb, world_from_local: &Affine3A) -> Self {
+        let axes = &world_from_local.matrix3;
+        Self {
+            center: world_from_local.transform_point3a(aabb.center),
+            half_axes: Mat3A::from_cols(
+                axes.x_axis * aabb.half_extents.x,
+                axes.y_axis * aabb.half_extents.y,
+                axes.z_axis * aabb.half_extents.z,
+            ),
+        }
     }
 }
 
@@ -448,7 +537,7 @@ pub struct CascadesFrusta {
 mod tests {
     use core::f32::consts::PI;
 
-    use bevy_math::{ops, Quat, Vec4};
+    use bevy_math::{ops, EulerRot, Quat};
     use bevy_transform::components::GlobalTransform;
 
     use crate::{CameraProjection, PerspectiveProjection};
@@ -851,5 +940,42 @@ mod tests {
                 assert_eq!(standard, optimized);
             }
         }
+    }
+
+    #[test]
+    fn culler_matches_frustum() {
+        let mut seen = [0, 0];
+        for fr in [frustum(), long_frustum(), big_frustum()] {
+            for i in 0..2000 {
+                // Boxes of many sizes and rotations, spread around the frusta.
+                let at = |step: f32| (i as f32 * step).fract() * 2.0 - 1.0;
+                let aabb = Aabb {
+                    center: Vec3A::new(at(0.31), at(0.47), at(0.59)),
+                    half_extents: Vec3A::new(at(0.13).abs(), at(0.17).abs(), at(0.23).abs()),
+                };
+                let world_from_local = Affine3A::from_scale_rotation_translation(
+                    Vec3::new(1.0 + at(0.37), 1.5, 1.0 + at(0.41)),
+                    Quat::from_euler(EulerRot::XYZ, at(0.61) * 3.0, at(0.67) * 3.0, at(0.71)),
+                    Vec3::new(at(0.733), at(0.377), at(0.839)) * 12.0,
+                );
+                let obb = WorldObb::new(&aabb, &world_from_local);
+                let sphere = Sphere {
+                    center: world_from_local.translation,
+                    radius: at(0.29).abs(),
+                };
+                for far in [true, false] {
+                    assert_eq!(
+                        fr.culler(true, far).intersects_sphere(&sphere),
+                        fr.intersects_sphere(&sphere, far)
+                    );
+                }
+                for (near, far) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let expected = fr.intersects_obb(&aabb, &world_from_local, near, far);
+                    assert_eq!(fr.culler(near, far).intersects_obb(&obb), expected);
+                    seen[usize::from(expected)] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|count| *count > 500), "{seen:?}");
     }
 }

@@ -1084,6 +1084,7 @@ pub fn prepare_lights(
     (
         mut point_lights,
         changed_point_lights,
+        changed_extracted_lights,
         directional_lights,
         rect_lights,
         mut directional_light_view_entities,
@@ -1105,6 +1106,7 @@ pub fn prepare_lights(
                 Changed<RenderLayers>,
             )>,
         >,
+        Query<(), Or<(Changed<ExtractedPointLight>, Changed<ExtractedRectLight>)>>,
         Query<(
             Entity,
             &MainEntity,
@@ -1125,6 +1127,10 @@ pub fn prepare_lights(
         ResMut<SpecializedShadowMaterialPipelineCache>,
     ),
 ) {
+    // This goes back at the end of the system. An early return leaves nothing behind, so the
+    // next run builds all lights again and can't miss a change.
+    let last_light_build = global_clusterable_object_meta.last_light_build.take();
+
     let views_iter = views.iter();
     let views_count = views_iter.len();
     let Some(mut view_gpu_lights_writer) =
@@ -1141,12 +1147,6 @@ pub fn prepare_lights(
         .map(|CubeMapFace { target, up }| Transform::IDENTITY.looking_at(*target, *up))
         .collect::<Vec<_>>();
 
-    global_clusterable_object_meta.entity_to_index.clear();
-
-    let mut point_light_entities: Vec<_> = point_lights
-        .iter()
-        .map(|(entity, _, _, _, _, _)| entity)
-        .collect::<Vec<_>>();
     let mut directional_light_entities: Vec<_> = directional_lights
         .iter()
         .map(|(entity, _, _, _)| entity)
@@ -1215,23 +1215,6 @@ pub fn prepare_lights(
         *max_cascades_per_light_warning_emitted = true;
     }
 
-    let point_light_count = point_lights
-        .iter()
-        .filter(|light| light.2.spot_light_angles.is_none())
-        .count();
-
-    let point_light_volumetric_enabled_count = point_lights
-        .iter()
-        .filter(|(_, _, light, _, _, _)| light.volumetric && light.spot_light_angles.is_none())
-        .count()
-        .min(max_texture_cubes);
-
-    let point_light_shadow_maps_count = point_lights
-        .iter()
-        .filter(|light| light.2.shadow_maps_enabled && light.2.spot_light_angles.is_none())
-        .count()
-        .min(max_texture_cubes);
-
     let directional_volumetric_enabled_count = directional_lights
         .iter()
         .take(MAX_DIRECTIONAL_LIGHTS)
@@ -1246,37 +1229,67 @@ pub fn prepare_lights(
         .count()
         .min(max_texture_array_layers / MAX_CASCADES_PER_LIGHT);
 
-    let spot_light_count = point_lights
-        .iter()
-        .filter(|(_, _, light, _, _, _)| light.spot_light_angles.is_some())
-        .count()
-        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
-
-    let spot_light_volumetric_enabled_count = point_lights
-        .iter()
-        .filter(|(_, _, light, _, _, _)| light.volumetric && light.spot_light_angles.is_some())
-        .count()
-        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
-
-    let spot_light_shadow_maps_count = point_lights
-        .iter()
-        .filter(|(_, _, light, _, _, _)| {
-            light.shadow_maps_enabled && light.spot_light_angles.is_some()
-        })
-        .count()
-        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
+    let has_decals = decals.as_ref().is_some_and(|decals| !decals.is_empty());
+    let unchanged_light_build = last_light_build.filter(|last| {
+        !has_decals
+            && !last.had_decals
+            && last.directional_shadow_count == directional_shadow_enabled_count
+            && last.rect_light_count == rect_light_entities.len()
+            && last.entities.len() == point_lights.iter().count()
+            && changed_extracted_lights.is_empty()
+    });
+    let lights_changed = unchanged_light_build.is_none();
 
     // Sort lights by
     // - point-light vs spot-light, so that we can iterate point lights and spot lights in contiguous blocks in the fragment shader,
     // - then those with shadows enabled first, so that the index can be used to render at most `point_light_shadow_maps_count`
     //   point light shadows and `spot_light_shadow_maps_count` spot light shadow maps,
     // - then by entity as a stable key to ensure that a consistent set of lights are chosen if the light count limit is exceeded.
-    point_light_entities.sort_by_cached_key(|entity| {
-        (
-            point_or_spot_light_to_clusterable(point_lights.get(*entity).unwrap().2).ordering(),
-            *entity,
-        )
+    let mut sorted_point_lights = Vec::new();
+    let light_build = unchanged_light_build.unwrap_or_else(|| {
+        let mut build = LightBuild {
+            rect_light_count: rect_light_entities.len(),
+            directional_shadow_count: directional_shadow_enabled_count,
+            had_decals: has_decals,
+            ..default()
+        };
+        sorted_point_lights.extend(point_lights.iter().map(|(entity, _, light, _, _, _)| {
+            let counts = if light.spot_light_angles.is_some() {
+                &mut build.spot_lights
+            } else {
+                &mut build.point_lights
+            };
+            counts.all += 1;
+            counts.volumetric += light.volumetric as usize;
+            counts.shadow_maps += light.shadow_maps_enabled as usize;
+            let ordering = point_or_spot_light_to_clusterable(light).ordering();
+            (ordering, entity, light)
+        }));
+        sorted_point_lights.sort_unstable_by_key(|&(ordering, entity, _)| (ordering, entity));
+        build.entities = sorted_point_lights
+            .iter()
+            .map(|&(_, entity, _)| entity)
+            .collect();
+        build
     });
+    let point_light_entities = &light_build.entities;
+
+    let point_light_count = light_build.point_lights.all;
+    let point_light_volumetric_enabled_count =
+        light_build.point_lights.volumetric.min(max_texture_cubes);
+    let point_light_shadow_maps_count = light_build.point_lights.shadow_maps.min(max_texture_cubes);
+
+    let max_spot_light_layers =
+        max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT;
+    let spot_light_count = light_build.spot_lights.all.min(max_spot_light_layers);
+    let spot_light_volumetric_enabled_count = light_build
+        .spot_lights
+        .volumetric
+        .min(max_spot_light_layers);
+    let spot_light_shadow_maps_count = light_build
+        .spot_lights
+        .shadow_maps
+        .min(max_spot_light_layers);
 
     // Sort lights by
     // - those with volumetric (and shadows) enabled first, so that the
@@ -1291,17 +1304,16 @@ pub fn prepare_lights(
         (light.volumetric, light.shadow_maps_enabled, *entity)
     });
 
-    if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
+    if lights_changed {
+        global_clusterable_object_meta.entity_to_index.clear();
         global_clusterable_object_meta
             .entity_to_index
             .reserve(point_light_entities.len());
+        global_clusterable_object_meta.gpu_clustered_lights.clear();
     }
 
-    global_clusterable_object_meta.gpu_clustered_lights.clear();
-
-    for (index, entity) in point_light_entities.iter().enumerate() {
-        let light = point_lights.get(*entity).unwrap().2;
-
+    // This is empty when no light changed.
+    for (index, (_, entity, light)) in sorted_point_lights.iter().enumerate() {
         let mut flags = PointLightFlags::NONE;
 
         // Lights are sorted, shadow enabled lights are first
@@ -1405,7 +1417,7 @@ pub fn prepare_lights(
         );
     }
 
-    if rect_lights_are_clustered {
+    if lights_changed && rect_lights_are_clustered {
         for entity in &rect_light_entities {
             let light = rect_lights.get(*entity).unwrap().2;
 
@@ -1471,9 +1483,11 @@ pub fn prepare_lights(
             .min(max_texture_array_layers);
     }
 
-    global_clusterable_object_meta
-        .gpu_clustered_lights
-        .write_buffer(&render_device, &render_queue);
+    if lights_changed {
+        global_clusterable_object_meta
+            .gpu_clustered_lights
+            .write_buffer(&render_device, &render_queue);
+    }
 
     live_shadow_mapping_lights.clear();
 
@@ -2126,6 +2140,8 @@ pub fn prepare_lights(
     light_key_cache.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     specialized_shadow_material_pipeline_cache
         .retain(|entity, _| live_shadow_mapping_lights.contains(entity));
+
+    global_clusterable_object_meta.last_light_build = Some(light_build);
 }
 
 /// Creates six point shadow maps for a `RetainedViewEntity` identified by the `light_main_entity`

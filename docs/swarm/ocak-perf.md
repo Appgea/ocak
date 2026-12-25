@@ -45,6 +45,51 @@ On the RTX 4080 the light scene averaged 48.54 ms per frame. Its median GPU span
 
 ![Fixed camera looking out at the field of meshes](shots/ocak-perf-many_cubes.png)
 
+## The 20 to 50 ms frames were other programs
+
+Measured on 25 December 2026, engine at 6a549bf8b. On a quiet PC the mesh scene takes 4.17 / 6.25 ms per frame and the light scene 4.42 / 3.13 ms (two runs each). The tables above come from a PC that ran builds at the same time. Even now, two runs of one version differ by up to 40%, so only a comparison in A B B A order counts.
+
+One median frame of each scene, from `trace_chrome`, in milliseconds from its start. The PC was not fully quiet, which made the mesh scene about twice as slow as above. The parts cover the whole frame.
+
+| Mesh scene, all threads, 9.32 ms | From | To | What it does |
+| --- | ---: | ---: | --- |
+| Main thread | 0.00 | 0.97 | Early schedules |
+| | 0.97 | 7.43 | `PostUpdate`, 6.21 of it waiting for the pool |
+| | 7.68 | 8.31 | Render world setup before the extract schedule |
+| | 8.31 | 9.19 | Extract |
+| Render thread | 0.00 | 4.75 | Prepare and queue, 3.66 of the schedule waiting for the pool |
+| | 4.75 | 8.12 | Encode and submit, 0.69 of it the submit |
+| | 8.25 | 9.23 | Idle during extract |
+| Compute pool | 4.0 | 5.5 | Camera visibility, 6.96 ms of work over all threads |
+| | 5.6 | 7.1 | Directional shadow visibility, 8.52 ms of work over all threads |
+
+| Light scene, 4 threads, 5.41 ms | From | To | What it does |
+| --- | ---: | ---: | --- |
+| Main thread | 0.00 | 0.66 | Early schedules |
+| | 0.66 | 3.49 | `PostUpdate`, 2.77 of it waiting for the pool |
+| | 3.60 | 4.82 | Waiting for the render thread |
+| | 4.82 | 5.34 | Extract |
+| Render thread | 0.00 | 3.44 | Prepare and queue, 2.93 of it waiting for the pool |
+| | 3.45 | 4.66 | Encode and submit |
+| | 4.66 | 5.37 | Idle |
+| Compute pool | | | Visibility 1.67 ms of work, `prepare_lights` 0.45, `extract_lights` 0.23 |
+
+The largest cost of the engine is testing objects against the view, and after it the light list. Two changes:
+
+- Boxes and spheres are tested against four planes of the view at a time.
+- The sorted light list and its GPU buffer stay as they are while no light changes.
+
+| Light scene, all threads, idle graphics card | Old | New | New | Old |
+| --- | ---: | ---: | ---: | ---: |
+| Frame | 4.42 | 3.47 | 2.45 | 3.13 |
+| Main | 2.67 | 2.40 | 1.62 | 1.93 |
+| Extract | 0.56 | 0.51 | 0.36 | 0.41 |
+| Render | 3.81 | 2.90 | 2.05 | 2.67 |
+
+That is 21% less in the first pair and 22% less in the second. All four pictures are the same file. The mesh scene also gives the same picture on both sides, but its timing ran on a busy PC and proves nothing yet.
+
+The benchmarks now keep their window hidden, because they draw into a picture. Set `BENCH_THREADS=4` to share four threads between the task pools, which is closer to a phone.
+
 ## Menus, text and characters
 
 Two runs each on 24 December 2026, engine at 3fb37c850, RTX 4080 with driver 610.88, Vulkan, 960 by 540. All values are milliseconds per frame, first run / second run.

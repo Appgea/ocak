@@ -138,6 +138,7 @@ fn main() {
     #[cfg(target_arch = "wasm32")]
     let args = Args::from_args(&[], &[]).unwrap();
 
+    offscreen_bench::limit_threads();
     let mut app = App::new();
     app.add_plugins((
         DefaultPlugins.set(WindowPlugin {

@@ -149,6 +149,33 @@ pub struct GlobalClusterableObjectMeta {
     /// list! In particular, light probes (reflection probes and irradiance
     /// volumes) are not.
     pub entity_to_index: EntityHashMap<usize>,
+
+    /// What [`prepare_lights`](crate::prepare_lights) knows about the lights
+    /// it last wrote. `None` means that it has to write them all again.
+    pub(crate) last_light_build: Option<LightBuild>,
+}
+
+/// The point and spot lights of one build of the light buffer, kept so that a
+/// frame in which no light changed doesn't have to sort and upload them again.
+#[derive(Clone, Default)]
+pub(crate) struct LightBuild {
+    /// Point lights, then spot lights, those with shadow maps first.
+    pub(crate) entities: Vec<Entity>,
+    pub(crate) point_lights: LightCounts,
+    pub(crate) spot_lights: LightCounts,
+    pub(crate) rect_light_count: usize,
+    /// Directional shadows take texture layers away from spot lights.
+    pub(crate) directional_shadow_count: usize,
+    /// The index of a decal can change without any change to its light.
+    pub(crate) had_decals: bool,
+}
+
+/// How many lights of one kind there are, before any limit applies.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LightCounts {
+    pub(crate) all: usize,
+    pub(crate) volumetric: usize,
+    pub(crate) shadow_maps: usize,
 }
 
 /// GPU buffers that hold data about the clustered lights.
@@ -272,6 +299,7 @@ impl GlobalClusterableObjectMeta {
         Self {
             gpu_clustered_lights: GpuClusteredLights::new(buffer_binding_type),
             entity_to_index: EntityHashMap::default(),
+            last_light_build: None,
         }
     }
 }
