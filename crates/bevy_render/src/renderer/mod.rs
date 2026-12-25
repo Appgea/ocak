@@ -25,8 +25,8 @@ use bevy_log::{debug, info, warn};
 use bevy_render::camera::ExtractedCamera;
 use bevy_window::RawHandleWrapperHolder;
 use wgpu::{
-    Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance, Queue,
-    RequestAdapterOptions, Trace,
+    Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance, InstanceFlags,
+    PowerPreference, Queue, RequestAdapterOptions, Trace,
 };
 
 /// Schedule label for the root render graph schedule. This schedule runs once per frame
@@ -194,6 +194,50 @@ async fn find_adapter_by_name(
     None
 }
 
+/// Splits `backends` into groups that are asked for an adapter one after the other.
+///
+/// On Windows both Vulkan and DX12 reach the same GPU, and asking DX12 is slow: it creates a device
+/// for every adapter just to describe it. Vulkan comes first in the order of wgpu, so when it offers
+/// the best kind of GPU, the other backends cannot change the choice and need not be asked.
+fn backend_groups(backends: Backends) -> impl Iterator<Item = Backends> {
+    let first = if cfg!(all(windows, not(feature = "raw_vulkan_init"))) {
+        backends & Backends::VULKAN
+    } else {
+        backends
+    };
+    [first, backends - first]
+        .into_iter()
+        .filter(|group| !group.is_empty())
+}
+
+/// The place of a kind of GPU in the order in which [`Instance::request_adapter`] prefers them.
+/// Nothing comes before place 0, and with equal places the backend that is asked first wins.
+fn preference(device_type: DeviceType, power_preference: PowerPreference) -> u8 {
+    match (device_type, power_preference) {
+        (_, PowerPreference::None)
+        | (DeviceType::DiscreteGpu, PowerPreference::HighPerformance)
+        | (DeviceType::IntegratedGpu, PowerPreference::LowPower) => 0,
+        (DeviceType::DiscreteGpu | DeviceType::IntegratedGpu, _) => 1,
+        (DeviceType::Other, _) => 2,
+        (DeviceType::VirtualGpu, _) => 3,
+        (DeviceType::Cpu, _) => 4,
+    }
+}
+
+/// The instance flags for a group of `backends`.
+///
+/// [`WgpuSettings`] keeps the check of indirect draws in release builds for the sake of DX12.
+/// The other backends only lose time with it, unless someone asked for validation.
+fn instance_flags(flags: InstanceFlags, backends: Backends) -> InstanceFlags {
+    let asked_for = flags.contains(InstanceFlags::VALIDATION)
+        || std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_some();
+    if backends.contains(Backends::DX12) || asked_for {
+        flags
+    } else {
+        flags - InstanceFlags::VALIDATION_INDIRECT_CALL
+    }
+}
+
 /// Initializes the renderer by retrieving and preparing the GPU instance, device and queue
 /// for the specified backend.
 pub async fn initialize_renderer(
@@ -203,60 +247,8 @@ pub async fn initialize_renderer(
     #[cfg(feature = "raw_vulkan_init")]
     raw_vulkan_init_settings: raw_vulkan_init::RawVulkanInitSettings,
 ) -> RenderResources {
-    let instance_descriptor = wgpu::InstanceDescriptor {
-        backends,
-        flags: options.instance_flags,
-        memory_budget_thresholds: options.instance_memory_budget_thresholds,
-        display: None,
-        backend_options: wgpu::BackendOptions {
-            gl: wgpu::GlBackendOptions {
-                gles_minor_version: options.gles3_minor_version,
-                fence_behavior: wgpu::GlFenceBehavior::Normal,
-                debug_fns: wgpu::GlDebugFns::Auto,
-            },
-            dx12: wgpu::Dx12BackendOptions {
-                shader_compiler: options.dx12_shader_compiler.clone(),
-                presentation_system: wgpu::wgt::Dx12SwapchainKind::from_env().unwrap_or_default(),
-                latency_waitable_object: wgpu::wgt::Dx12UseFrameLatencyWaitableObject::from_env()
-                    .unwrap_or_default(),
-                force_shader_model: ForceShaderModelToken::default(),
-                agility_sdk: None,
-            },
-            noop: wgpu::NoopBackendOptions {
-                enable: false,
-                ..Default::default()
-            },
-        },
-    };
-
-    #[cfg(not(feature = "raw_vulkan_init"))]
-    let instance = Instance::new(instance_descriptor);
     #[cfg(feature = "raw_vulkan_init")]
     let mut additional_vulkan_features = raw_vulkan_init::AdditionalVulkanFeatures::default();
-    #[cfg(feature = "raw_vulkan_init")]
-    let instance = raw_vulkan_init::create_raw_vulkan_instance(
-        instance_descriptor,
-        &raw_vulkan_init_settings,
-        &mut additional_vulkan_features,
-    );
-
-    let surface = primary_window.and_then(|wrapper| {
-        let maybe_handle = wrapper
-            .0
-            .lock()
-            .expect("Couldn't get the window handle in time for renderer initialization");
-        if let Some(wrapper) = maybe_handle.as_ref() {
-            // SAFETY: Plugins should be set up on the main thread.
-            let handle = unsafe { wrapper.get_handle() };
-            Some(
-                instance
-                    .create_surface(handle)
-                    .expect("Failed to create wgpu surface"),
-            )
-        } else {
-            None
-        }
-    });
 
     let force_fallback_adapter = std::env::var("WGPU_FORCE_FALLBACK_ADAPTER")
         .map_or(options.force_fallback_adapter, |v| {
@@ -267,45 +259,127 @@ pub async fn initialize_renderer(
         .as_deref()
         .map_or(options.adapter_name.clone(), |x| Some(x.to_lowercase()));
 
-    let request_adapter_options = RequestAdapterOptions {
-        power_preference: options.power_preference,
-        compatible_surface: surface.as_ref(),
-        force_fallback_adapter,
-        apply_limit_buckets: false,
-    };
-
-    #[cfg(not(target_family = "wasm"))]
-    let mut selected_adapter = if let Some(adapter_name) = desired_adapter_name {
-        find_adapter_by_name(
-            &instance,
-            options,
-            request_adapter_options.compatible_surface,
-            &adapter_name,
-        )
-        .await
-    } else {
-        None
-    };
-    #[cfg(target_family = "wasm")]
-    let mut selected_adapter = None;
-
     #[cfg(target_family = "wasm")]
     if desired_adapter_name.is_some() {
         warn!("Choosing an adapter is not supported on wasm.");
     }
 
-    if selected_adapter.is_none() {
-        debug!(
-            "Searching for adapter with options: {:?}",
-            request_adapter_options
+    // A name can belong to an adapter of any backend, so then all of them are asked at once.
+    let groups: Vec<Backends> = if desired_adapter_name.is_some() {
+        vec![backends]
+    } else {
+        backend_groups(backends).collect()
+    };
+
+    // The best adapter so far: its place, its instance and the surface of the primary window.
+    let mut best: Option<(u8, Instance, Option<wgpu::Surface<'static>>, Adapter)> = None;
+    let mut surface_error = None;
+    for backends in groups {
+        let instance_descriptor = wgpu::InstanceDescriptor {
+            backends,
+            flags: instance_flags(options.instance_flags, backends),
+            memory_budget_thresholds: options.instance_memory_budget_thresholds,
+            display: None,
+            backend_options: wgpu::BackendOptions {
+                gl: wgpu::GlBackendOptions {
+                    gles_minor_version: options.gles3_minor_version,
+                    fence_behavior: wgpu::GlFenceBehavior::Normal,
+                    debug_fns: wgpu::GlDebugFns::Auto,
+                },
+                dx12: wgpu::Dx12BackendOptions {
+                    shader_compiler: options.dx12_shader_compiler.clone(),
+                    presentation_system: wgpu::wgt::Dx12SwapchainKind::from_env()
+                        .unwrap_or_default(),
+                    latency_waitable_object:
+                        wgpu::wgt::Dx12UseFrameLatencyWaitableObject::from_env().unwrap_or_default(),
+                    force_shader_model: ForceShaderModelToken::default(),
+                    agility_sdk: None,
+                },
+                noop: wgpu::NoopBackendOptions {
+                    enable: false,
+                    ..Default::default()
+                },
+            },
+        };
+
+        #[cfg(not(feature = "raw_vulkan_init"))]
+        let instance = Instance::new(instance_descriptor);
+        #[cfg(feature = "raw_vulkan_init")]
+        let instance = raw_vulkan_init::create_raw_vulkan_instance(
+            instance_descriptor,
+            &raw_vulkan_init_settings,
+            &mut additional_vulkan_features,
         );
-        selected_adapter = instance
-            .request_adapter(&request_adapter_options)
+
+        let surface = primary_window.as_ref().and_then(|wrapper| {
+            let maybe_handle = wrapper
+                .0
+                .lock()
+                .expect("Couldn't get the window handle in time for renderer initialization");
+            maybe_handle.as_ref().map(|wrapper| {
+                // SAFETY: Plugins should be set up on the main thread.
+                let handle = unsafe { wrapper.get_handle() };
+                instance.create_surface(handle)
+            })
+        });
+        let surface = match surface.transpose() {
+            Ok(surface) => surface,
+            // There is no driver for this group. The next one may have one.
+            Err(error) => {
+                surface_error = Some(error);
+                continue;
+            }
+        };
+
+        let request_adapter_options = RequestAdapterOptions {
+            power_preference: options.power_preference,
+            compatible_surface: surface.as_ref(),
+            force_fallback_adapter,
+            apply_limit_buckets: false,
+        };
+
+        #[cfg(not(target_family = "wasm"))]
+        let mut selected_adapter = if let Some(adapter_name) = &desired_adapter_name {
+            find_adapter_by_name(
+                &instance,
+                options,
+                request_adapter_options.compatible_surface,
+                adapter_name,
+            )
             .await
-            .ok();
+        } else {
+            None
+        };
+        #[cfg(target_family = "wasm")]
+        let mut selected_adapter = None;
+
+        if selected_adapter.is_none() {
+            debug!(
+                "Searching for adapter with options: {:?}",
+                request_adapter_options
+            );
+            selected_adapter = instance
+                .request_adapter(&request_adapter_options)
+                .await
+                .ok();
+        }
+
+        let Some(adapter) = selected_adapter else {
+            continue;
+        };
+        let place = preference(adapter.get_info().device_type, options.power_preference);
+        if best.as_ref().is_none_or(|(least, ..)| place < *least) {
+            best = Some((place, instance, surface, adapter));
+        }
+        if place == 0 {
+            break;
+        }
     }
 
-    let adapter = selected_adapter.expect(GPU_NOT_FOUND_ERROR_MESSAGE);
+    let (_, instance, _surface, adapter) = best.unwrap_or_else(|| match surface_error {
+        Some(error) => panic!("Failed to create wgpu surface: {error:?}"),
+        None => panic!("{GPU_NOT_FOUND_ERROR_MESSAGE}"),
+    });
     let adapter_info = adapter.get_info();
     info!("{:?}", adapter_info);
 
@@ -321,6 +395,13 @@ pub async fn initialize_renderer(
     let mut limits = options.limits.clone();
     if matches!(options.priority, WgpuSettingsPriority::Functionality) {
         features = adapter.features();
+        // A driver can name an experimental feature and refuse to open a device with it, as the one of
+        // AMD's integrated graphics does with mesh shaders. The engine only uses ray queries. A game
+        // that uses another one asks for it in `WgpuSettings::features`.
+        features.remove(
+            wgpu::Features::all_experimental_mask()
+                .difference(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+        );
         if adapter_info.device_type == DeviceType::DiscreteGpu {
             // `MAPPABLE_PRIMARY_BUFFERS` can have a significant, negative performance impact for
             // discrete GPUs due to having to transfer data across the PCI-E bus and so it
@@ -385,4 +466,79 @@ pub async fn initialize_renderer(
         #[cfg(feature = "raw_vulkan_init")]
         additional_vulkan_features,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_platform::future::block_on;
+
+    #[test]
+    fn backends_are_asked_in_the_order_of_wgpu() {
+        let groups = |backends| backend_groups(backends).collect::<Vec<_>>();
+        assert_eq!(groups(Backends::VULKAN), [Backends::VULKAN]);
+        assert_eq!(groups(Backends::DX12), [Backends::DX12]);
+        assert!(groups(Backends::empty()).is_empty());
+        let all = groups(Backends::all());
+        assert_eq!(all.iter().copied().collect::<Backends>(), Backends::all());
+        if cfg!(all(windows, not(feature = "raw_vulkan_init"))) {
+            assert_eq!(all, [Backends::VULKAN, Backends::all() - Backends::VULKAN]);
+        } else {
+            assert_eq!(all, [Backends::all()]);
+        }
+    }
+
+    #[test]
+    fn only_dx12_pays_for_the_check_of_indirect_draws() {
+        let check = InstanceFlags::VALIDATION_INDIRECT_CALL;
+        if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_some() {
+            return;
+        }
+        assert_eq!(
+            instance_flags(check, Backends::VULKAN),
+            InstanceFlags::empty()
+        );
+        assert_eq!(instance_flags(check, Backends::DX12), check);
+        assert_eq!(instance_flags(check, Backends::all()), check);
+        // Someone who wants validation gets all of it.
+        let debugging = InstanceFlags::debugging();
+        assert_eq!(instance_flags(debugging, Backends::VULKAN), debugging);
+    }
+
+    /// Asking group by group gives the adapter that a question to all backends at once gives,
+    /// and a device opens on each adapter.
+    #[test]
+    #[cfg(not(feature = "raw_vulkan_init"))]
+    fn groups_do_not_change_the_choice() {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = Backends::all();
+        let instance = Instance::new(descriptor);
+        for (power_preference, force_fallback_adapter) in [
+            (PowerPreference::HighPerformance, false),
+            (PowerPreference::LowPower, false),
+            (PowerPreference::None, false),
+            (PowerPreference::HighPerformance, true),
+        ] {
+            let all_at_once = block_on(instance.request_adapter(&RequestAdapterOptions {
+                power_preference,
+                force_fallback_adapter,
+                ..Default::default()
+            }));
+            let Ok(all_at_once) = all_at_once else {
+                continue;
+            };
+            let settings = WgpuSettings {
+                power_preference,
+                force_fallback_adapter,
+                ..Default::default()
+            };
+            let resources = block_on(initialize_renderer(Backends::all(), None, &settings));
+            let (found, wanted) = (&resources.2, all_at_once.get_info());
+            assert_eq!(
+                (&found.name, found.backend, found.device_type),
+                (&wanted.name, wanted.backend, wanted.device_type),
+                "{power_preference:?}, fallback: {force_fallback_adapter}"
+            );
+        }
+    }
 }
