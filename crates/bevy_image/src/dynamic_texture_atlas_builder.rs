@@ -116,7 +116,10 @@ impl DynamicTextureAtlasBuilder {
                 id: allocation.id,
                 rect: to_rect(allocation.rectangle),
             };
-            self.replace(&slot, texture, atlas_texture)?;
+            if let Err(error) = self.replace(&slot, texture, atlas_texture) {
+                self.remove(slot);
+                return Err(error);
+            }
             Ok(slot)
         } else {
             Err(DynamicTextureAtlasBuilderError::FailedToAllocateSpace)
@@ -180,7 +183,9 @@ mod tests {
     use bevy_asset::RenderAssetUsages;
     use bevy_math::{URect, UVec2};
 
-    use crate::{DynamicTextureAtlasBuilder, Image, TextureAtlasLayout};
+    use crate::{
+        DynamicTextureAtlasBuilder, DynamicTextureAtlasBuilderError, Image, TextureAtlasLayout,
+    };
 
     fn make_filled_image(size: UVec2, pixel_rgba_bytes: [u8; 4]) -> Image {
         Image::new_fill(
@@ -207,6 +212,35 @@ mod tests {
             }
         }
         true
+    }
+
+    #[test]
+    fn unavailable_pixels_leave_room_for_a_retry() {
+        let size = UVec2::splat(12);
+        let color = [23, 45, 67, 255];
+        let mut atlas = make_filled_image(size, [0; 4]);
+        let mut icon = make_filled_image(UVec2::splat(10), color);
+        let mut layout = TextureAtlasLayout::new_empty(size);
+        let mut builder = DynamicTextureAtlasBuilder::new(size, 1);
+
+        let pixels = icon.data.take();
+        assert!(matches!(
+            builder.add_texture(&mut layout, &icon, &mut atlas),
+            Err(DynamicTextureAtlasBuilderError::UninitializedSourceTexture)
+        ));
+        icon.data = pixels;
+        let pixels = atlas.data.take();
+        assert!(matches!(
+            builder.add_texture(&mut layout, &icon, &mut atlas),
+            Err(DynamicTextureAtlasBuilderError::UninitializedAtlas)
+        ));
+        atlas.data = pixels;
+
+        let index = builder.add_texture(&mut layout, &icon, &mut atlas).unwrap();
+        assert_eq!(index, 0);
+        let rect = layout.textures[index];
+        assert_eq!(rect, URect::from_corners(UVec2::ONE, UVec2::splat(11)));
+        assert!(rect_contains_value(&atlas, rect, color));
     }
 
     #[test]
