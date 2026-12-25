@@ -158,7 +158,10 @@ impl Default for WgpuSettings {
             dx12_shader_compiler,
             gles3_minor_version,
             instance_flags,
-            memory_hints: MemoryHints::default(),
+            // `MemoryHints::Performance` takes graphics memory in blocks of 128 MB and more, so a small
+            // game holds hundreds of megabytes it never uses. Blocks of 8 MB that grow to 64 MB cost no
+            // frame time.
+            memory_hints: MemoryHints::MemoryUsage,
             instance_memory_budget_thresholds: MemoryBudgetThresholds::default(),
             force_fallback_adapter: false,
             adapter_name: None,
