@@ -1102,7 +1102,8 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            // The default makes room for 128 K items, which is 2 MB to fill for every slab.
+            allocator: Allocator::with_max_allocs(max_slab_slot_capacity, 4096),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
