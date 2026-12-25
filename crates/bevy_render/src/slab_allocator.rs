@@ -1081,6 +1081,15 @@ enum SlabGrowthResult {
     CantGrow,
 }
 
+/// How many regions, used or free, a general slab can keep track of.
+///
+/// The allocator sets aside 32 bytes for each of them as soon as the slab is
+/// made. Its own default takes 4 MB for every vertex layout in the scene, no
+/// matter how few meshes use it; this takes 512 KB. A slab that has run out of
+/// regions counts as full, and the next object goes to another slab with the
+/// same layout.
+const MAX_REGIONS_PER_SLAB: u32 = 16 * 1024;
+
 impl<I> GeneralSlab<I>
 where
     I: SlabItem,
@@ -1102,7 +1111,7 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(max_slab_slot_capacity, MAX_REGIONS_PER_SLAB),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
@@ -1298,6 +1307,40 @@ mod tests {
         assert_eq!(allocator.slab_count(), 1, "the live slab was destroyed");
         assert_eq!(allocator.key_to_slab[&0], slab_id);
         assert!(allocator.slab_allocation_slice(&0, slab_id).is_some());
+    }
+
+    /// A slab with room for more bytes, but not for more regions, is full. The
+    /// objects after that must land in another slab, each in a place of its own.
+    #[test]
+    fn slab_out_of_regions_passes_objects_on_to_another_slab() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let settings = SlabAllocatorSettings {
+            // 256 Ki slots, far more than the regions a slab keeps track of.
+            max_slab_size: 1024 * 1024,
+            ..test_settings()
+        };
+        let keys = 0..MAX_REGIONS_PER_SLAB + 100;
+
+        let mut stage = allocator.stage_allocation();
+        for key in keys.clone() {
+            stage.allocate(&key, 4, TestLayout, &settings);
+        }
+        stage.commit(&device, &queue);
+        for key in keys.clone() {
+            allocator.copy_element_data(&key, 4, |_| {}, &device, &queue);
+        }
+
+        assert_eq!(allocator.slab_count(), 2);
+        let mut places: HashSet<(SlabId<TestItem>, u32)> = HashSet::default();
+        for key in keys {
+            let slab_id = allocator.key_to_slab[&key];
+            let slice = allocator.slab_allocation_slice(&key, slab_id).unwrap();
+            assert!(
+                places.insert((slab_id, slice.range.start)),
+                "two objects share a place"
+            );
+        }
     }
 
     /// Allocates a dedicated slab for each of `keys` through

@@ -85,7 +85,9 @@ pub struct SkinUniforms {
     pub prev_buffer: Buffer,
     /// The offset allocator that manages the placement of the joints within the
     /// [`Self::current_buffer`].
-    allocator: Allocator,
+    ///
+    /// It takes 4 MB, so it's only made for the first skin.
+    allocator: Option<Allocator>,
     /// Allocation information that we keep about each skin.
     skin_uniform_info: MainEntityHashMap<SkinUniformInfo>,
     /// The total number of joints in the scene.
@@ -122,7 +124,7 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         current_staging_buffer: vec![],
         current_buffer,
         prev_buffer,
-        allocator: Allocator::new(MAX_TOTAL_JOINTS),
+        allocator: None,
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
     };
@@ -422,7 +424,10 @@ fn add_skin(
     joints: &Query<&GlobalTransform>,
 ) {
     // Allocate space for the joints.
-    let Some(allocation) = skin_uniforms.allocator.allocate(
+    let allocator = skin_uniforms
+        .allocator
+        .get_or_insert_with(|| Allocator::new(MAX_TOTAL_JOINTS));
+    let Some(allocation) = allocator.allocate(
         skinned_mesh
             .joints
             .len()
@@ -489,9 +494,9 @@ fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity
     };
 
     // Free the allocation.
-    skin_uniforms
-        .allocator
-        .free(old_skin_uniform_info.allocation);
+    if let Some(allocator) = &mut skin_uniforms.allocator {
+        allocator.free(old_skin_uniform_info.allocation);
+    }
 
     // Update the total number of joints.
     skin_uniforms.total_joints -= old_skin_uniform_info.joints.len();
