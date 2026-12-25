@@ -25,6 +25,8 @@ statically-linked-dxc = ["wgpu/static-dxc"]
 
 # Forces the wgpu instance to be initialized using the raw Vulkan HAL, enabling additional configuration
 raw_vulkan_init = ["wgpu/vulkan"]
+# Records every command for the graphics chip into the directory named by OCAK_GPU_TRACE, which has to be new or empty, for ocak/pixel_traffic.py
+gpu_trace = ["wgpu/trace"]
 
 trace = ["profiling"]
 tracing-tracy = ["dep:tracy-client"]

@@ -238,6 +238,23 @@ fn instance_flags(flags: InstanceFlags, backends: Backends) -> InstanceFlags {
     }
 }
 
+/// The directory in `OCAK_GPU_TRACE`, unless something is in it: wgpu would write over it.
+#[cfg(feature = "gpu_trace")]
+fn trace_from_env() -> Trace {
+    let Some(directory) = std::env::var_os("OCAK_GPU_TRACE").map(std::path::PathBuf::from) else {
+        return Trace::Off;
+    };
+    let is_empty = std::fs::create_dir_all(&directory)
+        .and_then(|()| std::fs::read_dir(&directory))
+        .map(|mut entries| entries.next().is_none());
+    match is_empty {
+        Ok(true) => return Trace::Directory(directory),
+        Ok(false) => warn!("No GPU trace: {} is not empty", directory.display()),
+        Err(error) => warn!("No GPU trace: {}: {error}", directory.display()),
+    }
+    Trace::Off
+}
+
 /// Initializes the renderer by retrieving and preparing the GPU instance, device and queue
 /// for the specified backend.
 pub async fn initialize_renderer(
@@ -438,7 +455,10 @@ pub async fn initialize_renderer(
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
         memory_hints: options.memory_hints.clone(),
         // See https://github.com/gfx-rs/wgpu/issues/5974
+        #[cfg(not(feature = "gpu_trace"))]
         trace: Trace::Off,
+        #[cfg(feature = "gpu_trace")]
+        trace: trace_from_env(),
     };
 
     #[cfg(not(feature = "raw_vulkan_init"))]

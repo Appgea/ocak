@@ -495,6 +495,9 @@ statically-linked-dxc = ["bevy_internal/statically-linked-dxc"]
 # Forces the wgpu instance to be initialized using the raw Vulkan HAL, enabling additional configuration
 raw_vulkan_init = ["bevy_internal/raw_vulkan_init"]
 
+# Records every command for the graphics chip into the directory named by OCAK_GPU_TRACE, which has to be new or empty, for ocak/pixel_traffic.py
+gpu_trace = ["bevy_internal/gpu_trace"]
+
 # Pre-populate buffer labels with buffer types for debugging.
 type_label_buffers = ["bevy_internal/type_label_buffers"]
 
