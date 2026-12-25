@@ -733,7 +733,10 @@ where
                         vacant_entry.insert(slab_to_reallocate);
                     }
                 }
-                SlabGrowthResult::CantGrow => continue,
+                SlabGrowthResult::CantGrow => {
+                    slab.allocator.free(allocation);
+                    continue;
+                }
             }
 
             data_allocation = Some(SlabItemAllocation {
@@ -1098,7 +1101,7 @@ where
         let initial_slab_slot_capacity = (settings.min_slab_size.div_ceil(layout.slot_size())
             as u32)
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
-        let max_slab_slot_capacity = (settings.max_slab_size.div_ceil(layout.slot_size()) as u32)
+        let max_slab_slot_capacity = ((settings.max_slab_size / layout.slot_size()) as u32)
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
@@ -1143,17 +1146,17 @@ where
 
         // Try to grow in increments of `SlabAllocatorSettings::growth_factor`
         // until we're big enough.
-        while self.current_slot_capacity < new_size_in_slots {
-            let new_slab_slot_capacity =
-                ((self.current_slot_capacity as f64 * settings.growth_factor).ceil() as u32)
-                    .min((settings.max_slab_size / self.element_layout.slot_size()) as u32);
-            if new_slab_slot_capacity == self.current_slot_capacity {
+        let limit = (settings.max_slab_size / self.element_layout.slot_size()) as u32;
+        let mut capacity = initial_slot_capacity;
+        while capacity < new_size_in_slots {
+            let next = ((capacity as f64 * settings.growth_factor).ceil() as u32).min(limit);
+            if next <= capacity {
                 // The slab is full.
                 return SlabGrowthResult::CantGrow;
             }
-
-            self.current_slot_capacity = new_slab_slot_capacity;
+            capacity = next;
         }
+        self.current_slot_capacity = capacity;
 
         // Tell our caller what we did.
         SlabGrowthResult::NeededGrowth(SlabToReallocate {

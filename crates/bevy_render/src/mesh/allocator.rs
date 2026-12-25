@@ -855,6 +855,43 @@ mod tests {
         extracted_meshes
     }
 
+    #[test]
+    fn rejected_growth_keeps_room_for_a_smaller_mesh() {
+        let (device, queue) = create_dummy_device();
+        let mut layouts = MeshVertexBufferLayouts::default();
+        for initial_limit in [128, 256] {
+            let mut allocator = mesh_allocator(true);
+            let mut settings = small_slab_settings();
+            settings.min_slab_size = 36;
+            settings.max_slab_size = initial_limit;
+
+            for (id, vertices) in [(1, 3), (2, 8), (3, 6)] {
+                let mut mesh = Mesh::new(
+                    PrimitiveTopology::TriangleStrip,
+                    RenderAssetUsages::default(),
+                );
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; vertices]);
+                allocator.allocate_meshes(
+                    &settings,
+                    &extracted_mesh(mesh_id(id), mesh),
+                    &mut layouts,
+                    &device,
+                    &queue,
+                );
+                settings.max_slab_size = 128;
+            }
+
+            assert_eq!(allocator.slab_count(), 2);
+            let first = allocator.mesh_vertex_slice(&mesh_id(1)).unwrap();
+            let second = allocator.mesh_vertex_slice(&mesh_id(2)).unwrap();
+            let third = allocator.mesh_vertex_slice(&mesh_id(3)).unwrap();
+            assert_eq!(first.range, 0..3);
+            assert_eq!(second.range, 0..8);
+            assert_eq!(third.range, 3..9);
+            assert!(third.buffer.size() >= u64::from(third.range.end) * 12);
+        }
+    }
+
     /// `free_meshes` must release meshes that are merely being re-extracted, not
     /// only those flagged `removed` or `modified`.
     #[test]
