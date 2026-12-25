@@ -3,6 +3,10 @@ use core::ops::Range;
 use super::{ImageNodeBindGroups, UiBatch, UiMeta, UiViewTarget};
 
 use crate::UiCameraView;
+use bevy_core_pipeline::{
+    joined_passes::{nothing_between, JoinedPasses, JoinedViews},
+    tonemapping::{tonemapping, Tonemapper, Tonemapping, TonemappingView},
+};
 use bevy_ecs::{
     entity::EntityHash,
     prelude::*,
@@ -21,15 +25,54 @@ use bevy_render::{
 use indexmap::IndexMap;
 use tracing::error;
 
+/// Finds the views whose tonemapping [`ui_pass`] draws, see [`JoinedPasses`].
+pub(crate) fn join_tonemapping_and_ui(
+    world: &mut World,
+    views: &mut QueryState<
+        (Entity, &ExtractedCamera, &Tonemapping, &UiCameraView),
+        With<JoinedPasses>,
+    >,
+    ui_views: &mut QueryState<&ExtractedView>,
+) {
+    views.update_archetypes(world);
+    ui_views.update_archetypes(world);
+    let world_ref = &*world;
+    let phases = world_ref.resource::<ViewSortedRenderPhases<TransparentUi>>();
+    let joined = views
+        .iter_manual(world_ref)
+        .filter(|(view, camera, view_tonemapping, ui_view)| {
+            camera.hdr
+                && view_tonemapping.is_enabled()
+                && ui_views
+                    .get_manual(world_ref, ui_view.0)
+                    .ok()
+                    .and_then(|ui_view| phases.get(&ui_view.retained_view_entity))
+                    .is_some_and(|phase| !phase.items.is_empty())
+                && nothing_between(
+                    world_ref,
+                    camera.schedule,
+                    *view,
+                    tonemapping.system_type_id(),
+                    ui_pass.system_type_id(),
+                )
+        })
+        .map(|(view, ..)| view)
+        .collect();
+    world.resource_mut::<JoinedViews>().tonemapping = joined;
+}
+
 pub fn ui_pass(
     world: &World,
-    view: ViewQuery<&UiCameraView>,
+    view: ViewQuery<(&UiCameraView, Option<TonemappingView>)>,
     ui_view_query: Query<(&ExtractedView, &UiViewTarget)>,
     ui_view_target_query: Query<(&ViewTarget, &ExtractedCamera)>,
     transparent_render_phases: Res<ViewSortedRenderPhases<TransparentUi>>,
+    joined: Res<JoinedViews>,
+    mut tonemapper: Tonemapper,
     mut ctx: RenderContext,
 ) {
-    let ui_camera_view = view.into_inner();
+    let draws_tonemapping = joined.tonemapping.contains(&view.entity());
+    let (ui_camera_view, tonemapping_view) = view.into_inner();
     let ui_view_entity = ui_camera_view.0;
 
     let Ok((extracted_view, ui_view_target)) = ui_view_query.get(ui_view_entity) else {
@@ -53,15 +96,29 @@ pub fn ui_pass(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
+    let tonemapping_draw = tonemapping_view
+        .filter(|_| draws_tonemapping)
+        .and_then(|view| tonemapper.prepare(ctx.render_device(), view));
+    let color_attachment = match &tonemapping_draw {
+        Some(draw) => draw.color_attachment(),
+        None => target.get_unsampled_color_attachment(),
+    };
+
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("ui"),
-        color_attachments: &[Some(target.get_unsampled_color_attachment())],
+        color_attachments: &[Some(color_attachment)],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
     let pass_span = diagnostics.pass_span(&mut render_pass, "ui");
+
+    if let Some(draw) = &tonemapping_draw {
+        render_pass.set_render_pipeline(draw.pipeline);
+        render_pass.set_bind_group(0, &draw.bind_group, &[draw.view_uniform_offset]);
+        render_pass.draw(0..3, 0..1);
+    }
 
     if let Some(viewport) = camera.viewport.as_ref() {
         render_pass.set_camera_viewport(viewport);

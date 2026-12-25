@@ -33,10 +33,11 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, Assets, Handle};
 use bevy_core_pipeline::{
     core_3d::prepare_core_3d_depth_textures,
+    joined_passes::idle_unless,
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{resource::Resource, schedule::IntoScheduleConfigs as _};
-use bevy_light::FogVolume;
+use bevy_light::{FogVolume, VolumetricFog};
 use bevy_math::{Vec2, Vec3};
 use bevy_mesh::{Mesh, Meshable};
 use bevy_render::{
@@ -73,6 +74,9 @@ impl Plugin for VolumetricFogPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, volumetric_fog, |world, view| {
+            world.entity(view).contains::<VolumetricFog>()
+        });
 
         render_app
             .insert_resource(FogAssets {

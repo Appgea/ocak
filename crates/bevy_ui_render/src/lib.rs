@@ -45,6 +45,7 @@ use bevy_ui::{
 use bevy_app::prelude::*;
 use bevy_asset::{AssetEvent, AssetEventSystems, AssetId, Assets};
 use bevy_color::{Alpha, ColorToComponents, LinearRgba};
+use bevy_core_pipeline::joined_passes::{any_joined_passes, idle_unless, join_main_passes};
 use bevy_core_pipeline::schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems};
 use bevy_core_pipeline::upscaling::upscaling;
 use bevy_ecs::prelude::*;
@@ -290,6 +291,10 @@ impl Plugin for UiRenderPlugin {
                 (
                     queue_uinodes.in_set(RenderSystems::Queue),
                     sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
+                    join_tonemapping_and_ui
+                        .after(join_main_passes)
+                        .before(RenderSystems::Prepare)
+                        .run_if(any_joined_passes),
                     prepare_uinodes.in_set(RenderSystems::PrepareBindGroups),
                     clear_batches.in_set(RenderSystems::Cleanup),
                 ),
@@ -302,6 +307,8 @@ impl Plugin for UiRenderPlugin {
                 Core3d,
                 ui_pass.after(Core3dSystems::PostProcess).before(upscaling),
             );
+        // It draws no depth.
+        idle_unless(render_app, ui_pass, |_, _| false);
 
         app.add_plugins(UiTextureSlicerPlugin);
         app.add_plugins(GradientPlugin);

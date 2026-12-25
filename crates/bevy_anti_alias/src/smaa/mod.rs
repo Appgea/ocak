@@ -32,6 +32,7 @@
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
 use bevy_core_pipeline::{
+    joined_passes::idle_unless,
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
     tonemapping::tonemapping,
 };
@@ -359,6 +360,9 @@ impl Plugin for SmaaPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, smaa, |world, view| {
+            world.entity(view).contains::<Smaa>()
+        });
 
         render_app
             .insert_resource(smaa_luts)

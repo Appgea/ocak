@@ -28,7 +28,7 @@ mod node;
 
 pub use bevy_render::view::{DebandDither, Tonemapping};
 use bevy_utils::default;
-pub use node::tonemapping;
+pub use node::{tonemapping, Tonemapper, TonemappingDraw, TonemappingView};
 
 use crate::FullscreenShader;
 

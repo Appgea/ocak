@@ -2,6 +2,7 @@ use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
 use bevy_camera::Camera;
 use bevy_core_pipeline::{
+    joined_passes::idle_unless,
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
     tonemapping::tonemapping,
     FullscreenShader,
@@ -93,6 +94,9 @@ impl Plugin for FxaaPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, fxaa, |world, view| {
+            world.entity(view).contains::<Fxaa>()
+        });
         render_app
             .init_gpu_resource::<SpecializedRenderPipelines<FxaaPipeline>>()
             .add_systems(RenderStartup, init_fxaa_pipeline)

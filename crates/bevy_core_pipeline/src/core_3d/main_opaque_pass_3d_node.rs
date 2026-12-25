@@ -1,5 +1,6 @@
 use crate::{
-    core_3d::Opaque3d,
+    core_3d::{Opaque3d, Transparent3d},
+    joined_passes::JoinedViews,
     skybox::{SkyboxBindGroup, SkyboxPipelineId},
 };
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -10,7 +11,7 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::ViewBinnedRenderPhases,
+    render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
@@ -33,6 +34,8 @@ pub fn main_opaque_pass_3d(
     opaque_phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     pipeline_cache: Res<PipelineCache>,
+    transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    joined: Res<JoinedViews>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -62,7 +65,12 @@ pub fn main_opaque_pass_3d(
     let diagnostics = diagnostics.as_deref();
 
     let color_attachments = [Some(target.get_color_attachment())];
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    let joined = joined.main.contains(&view_entity);
+    let depth_stencil_attachment = Some(depth.get_attachment(if joined {
+        StoreOp::Discard
+    } else {
+        StoreOp::Store
+    }));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("main_opaque_pass_3d"),
@@ -107,6 +115,19 @@ pub fn main_opaque_pass_3d(
             &[view_uniform_offset.offset, skybox_bind_group.1],
         );
         render_pass.draw(0..3, 0..1);
+    }
+
+    // With `JoinedPasses` this pass does the work of `main_transparent_pass_3d` too.
+    if joined
+        && let Some(transparent_phase) =
+            transparent_phases.get(&extracted_view.retained_view_entity)
+        && !transparent_phase.items.is_empty()
+    {
+        #[cfg(feature = "trace")]
+        let _transparent_span = info_span!("transparent_main_pass_3d").entered();
+        if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
+            error!("Error encountered while rendering the transparent phase {err:?}");
+        }
     }
 
     pass_span.end(&mut render_pass);

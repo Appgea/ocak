@@ -9,6 +9,7 @@ use bevy_asset::{
 };
 use bevy_camera::{visibility::ViewVisibility, Camera, Camera2d};
 use bevy_color::{Color, ColorToComponents};
+use bevy_core_pipeline::joined_passes::idle_unless;
 use bevy_core_pipeline::schedule::{Core2d, Core2dSystems};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -111,6 +112,14 @@ impl Plugin for Wireframe2dPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, wireframe_2d, |world, view| {
+            world.get::<ExtractedView>(view).is_some_and(|view| {
+                world
+                    .get_resource::<ViewBinnedRenderPhases<Wireframe2dPhaseItem>>()
+                    .and_then(|phases| phases.get(&view.retained_view_entity))
+                    .is_some_and(|phase| !phase.is_empty())
+            })
+        });
 
         render_app
             .init_gpu_resource::<SpecializedWireframePipelineCache>()

@@ -1,4 +1,4 @@
-use crate::core_2d::Transparent2d;
+use crate::{core_2d::Transparent2d, joined_passes::JoinedViews};
 use bevy_ecs::prelude::*;
 use bevy_log::error;
 #[cfg(feature = "trace")]
@@ -21,9 +21,14 @@ pub fn main_transparent_pass_2d(
         &ViewDepthStencilTexture,
     )>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent2d>>,
+    joined: Res<JoinedViews>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
+    if joined.main.contains(&view_entity) {
+        // The opaque pass drew this phase.
+        return;
+    }
     let (camera, extracted_view, target, depth) = view.into_inner();
 
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)

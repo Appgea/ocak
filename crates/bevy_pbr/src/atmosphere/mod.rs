@@ -45,6 +45,7 @@ use bevy_asset::{embedded_asset, AssetId};
 use bevy_camera::{Camera3d, Hdr};
 use bevy_core_pipeline::{
     core_3d::{main_opaque_pass_3d, main_transparent_pass_3d},
+    joined_passes::idle_unless,
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{
@@ -130,6 +131,9 @@ impl Plugin for AtmospherePlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, render_sky, |world, view| {
+            world.entity(view).contains::<ExtractedAtmosphere>()
+        });
 
         let render_adapter = render_app.world().resource::<RenderAdapter>();
 

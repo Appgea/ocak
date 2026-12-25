@@ -5,6 +5,7 @@ mod texture;
 use bevy_app::{App, Plugin};
 use bevy_core_pipeline::{
     core_3d::{main_opaque_pass_3d, main_transparent_pass_3d},
+    joined_passes::idle_unless,
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{prelude::*, schedule::IntoScheduleConfigs};
@@ -12,6 +13,7 @@ use bevy_reflect::prelude::*;
 use bevy_render::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     render_phase::{sort_phase_system, AddRenderCommand, DrawFunctions, ViewSortedRenderPhases},
+    view::ExtractedView,
     ExtractSchedule, Render, RenderApp, RenderSystems,
 };
 pub use node::main_transmissive_pass_3d;
@@ -32,6 +34,14 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, main_transmissive_pass_3d, |world, view| {
+            world.get::<ExtractedView>(view).is_some_and(|view| {
+                world
+                    .get_resource::<ViewSortedRenderPhases<Transmissive3d>>()
+                    .and_then(|phases| phases.get(&view.retained_view_entity))
+                    .is_some_and(|phase| !phase.items.is_empty())
+            })
+        });
 
         render_app
             .init_resource::<DrawFunctions<Transmissive3d>>()

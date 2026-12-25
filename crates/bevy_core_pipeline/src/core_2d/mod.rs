@@ -18,6 +18,7 @@ use indexmap::IndexMap;
 pub use main_opaque_pass_2d_node::*;
 pub use main_transparent_pass_2d_node::*;
 
+use crate::joined_passes::JoinedViews;
 use crate::schedule::Core2d;
 use crate::tonemapping::{tonemapping, DebandDither, Tonemapping};
 use crate::upscaling::upscaling;
@@ -427,7 +428,13 @@ pub fn prepare_core_2d_depth_textures(
     transparent_2d_phases: Res<ViewSortedRenderPhases<Transparent2d>>,
     opaque_2d_phases: Res<ViewBinnedRenderPhases<Opaque2d>>,
     views_2d: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa), (With<Camera2d>,)>,
+    joined: Res<JoinedViews>,
 ) {
+    let kept: HashSet<_> = views_2d
+        .iter()
+        .filter(|(view, ..)| !joined.main.contains(view))
+        .map(|(_, camera, ..)| camera.target.clone())
+        .collect();
     let mut textures = <HashMap<_, _>>::default();
     for (view, camera, extracted_view, msaa) in &views_2d {
         if !opaque_2d_phases.contains_key(&extracted_view.retained_view_entity)
@@ -443,6 +450,12 @@ pub fn prepare_core_2d_depth_textures(
         let cached_texture = textures
             .entry((camera.target.clone(), msaa))
             .or_insert_with(|| {
+                let mut usage = TextureUsages::RENDER_ATTACHMENT;
+                if !kept.contains(&camera.target) {
+                    // Every pass clears it and drops it: it needs no memory outside the chip.
+                    usage |= TextureUsages::TRANSIENT_ATTACHMENT;
+                }
+
                 let descriptor = TextureDescriptor {
                     label: Some("view_depth_texture"),
                     // The size of the depth texture
@@ -451,7 +464,7 @@ pub fn prepare_core_2d_depth_textures(
                     sample_count: msaa.samples(),
                     dimension: TextureDimension::D2,
                     format: CORE_2D_DEPTH_FORMAT,
-                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    usage,
                     view_formats: &[],
                 };
 

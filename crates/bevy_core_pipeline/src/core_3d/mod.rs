@@ -77,6 +77,7 @@ use nonmax::NonMaxU32;
 
 use crate::deferred::copy_lighting_id::copy_deferred_lighting_id;
 use crate::deferred::node::{early_deferred_prepass, late_deferred_prepass};
+use crate::joined_passes::JoinedViews;
 use crate::prepass::node::{early_prepass, late_prepass};
 use crate::tonemapping::tonemapping;
 use crate::upscaling::upscaling;
@@ -675,9 +676,14 @@ pub fn prepare_core_3d_depth_textures(
         &Camera3d,
         &Msaa,
     )>,
+    joined: Res<JoinedViews>,
 ) {
     let mut render_target_usage = <HashMap<_, _>>::default();
-    for (_, camera, depth_prepass, camera_3d, _msaa) in &views_3d {
+    let mut kept = <HashSet<_>>::default();
+    for (entity, camera, depth_prepass, camera_3d, _msaa) in &views_3d {
+        if !joined.main.contains(&entity) {
+            kept.insert(camera.target.clone());
+        }
         // Default usage required to write to the depth texture
         let mut usage: TextureUsages = camera_3d.depth_texture_usages.into();
         if depth_prepass.is_some() {
@@ -699,9 +705,13 @@ pub fn prepare_core_3d_depth_textures(
         let cached_texture = textures
             .entry((camera.target.clone(), msaa))
             .or_insert_with(|| {
-                let usage = *render_target_usage
+                let mut usage = *render_target_usage
                     .get(&camera.target.clone())
                     .expect("The depth texture usage should already exist for this target");
+                if !kept.contains(&camera.target) {
+                    // Every pass clears it and drops it: it needs no memory outside the chip.
+                    usage |= TextureUsages::TRANSIENT_ATTACHMENT;
+                }
 
                 let descriptor = TextureDescriptor {
                     label: Some("view_depth_texture"),

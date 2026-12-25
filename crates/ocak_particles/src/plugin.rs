@@ -5,7 +5,7 @@ use crate::{
 };
 use bevy::{
     camera::Camera3d,
-    core_pipeline::{Core3d, Core3dSystems},
+    core_pipeline::{joined_passes::idle_unless, Core3d, Core3dSystems},
     light::{GlobalAmbientLight, PointLight},
     prelude::*,
     render::{
@@ -40,6 +40,15 @@ impl Plugin for ParticlePlugin {
         app.add_systems(PostUpdate, enable_depth)
             .add_systems(Update, drive_lights);
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            idle_unless(render, draw, |world, view| {
+                let scene = world.resource::<Scene>();
+                !scene.effects.is_empty()
+                    && world.get::<ExtractedView>(view).is_some_and(|v| {
+                        scene
+                            .cameras
+                            .contains(&v.retained_view_entity.main_entity.id())
+                    })
+            });
             render
                 .init_resource::<Scene>()
                 .init_resource::<Pools>()

@@ -61,8 +61,8 @@ use tracing::{info, warn};
 
 use crate::bloom::bloom;
 use bevy_core_pipeline::{
-    core_3d::DEPTH_PREPASS_TEXTURE_SUPPORTED, schedule::Core3d, tonemapping::tonemapping,
-    FullscreenShader,
+    core_3d::DEPTH_PREPASS_TEXTURE_SUPPORTED, joined_passes::idle_unless, schedule::Core3d,
+    tonemapping::tonemapping, FullscreenShader,
 };
 
 /// A plugin that adds support for the depth of field effect to Bevy.
@@ -243,6 +243,9 @@ impl Plugin for DepthOfFieldPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, depth_of_field, |world, view| {
+            world.entity(view).contains::<DepthOfField>()
+        });
 
         render_app
             .init_gpu_resource::<SpecializedRenderPipelines<DepthOfFieldPipeline>>()

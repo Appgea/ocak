@@ -11,6 +11,7 @@ pub mod core_2d;
 pub mod core_3d;
 pub mod deferred;
 pub mod fullscreen_material;
+pub mod joined_passes;
 pub mod mip_generation;
 pub mod oit;
 pub mod prepass;
@@ -56,6 +57,7 @@ impl Plugin for CorePipelinePlugin {
                 UpscalingPlugin,
                 OrderIndependentTransparencyPlugin,
                 MipGenerationPlugin,
+                joined_passes::JoinedPassesPlugin,
                 BackgroundMotionVectorsPlugin,
             ));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {

@@ -29,6 +29,7 @@ use bevy_asset::{AssetServer, Handle};
 use bevy_camera::Hdr;
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
+    joined_passes::idle_unless,
     prepass::{DepthPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
     FullscreenShader,
@@ -91,6 +92,9 @@ impl Plugin for SubsurfaceScatteringPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, subsurface_scattering, |world, view| {
+            world.entity(view).contains::<SubsurfaceScattering>()
+        });
 
         render_app
             .init_resource::<SubsurfaceScatteringBuffer>()

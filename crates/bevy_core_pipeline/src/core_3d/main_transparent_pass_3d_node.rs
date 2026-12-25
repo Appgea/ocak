@@ -1,5 +1,6 @@
 use crate::{
     core_3d::Transparent3d,
+    joined_passes::JoinedViews,
     oit::{resolve::OitResolvePipelineId, OrderIndependentTransparencySettings},
 };
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -28,9 +29,14 @@ pub fn main_transparent_pass_3d(
         Option<&OitResolvePipelineId>,
     )>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    joined: Res<JoinedViews>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
+    if joined.main.contains(&view_entity) {
+        // The opaque pass drew this phase.
+        return;
+    }
 
     let (
         camera,

@@ -3,6 +3,7 @@ use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer};
 use bevy_camera::Camera;
 use bevy_core_pipeline::{
+    joined_passes::idle_unless,
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
     FullscreenShader,
 };
@@ -114,6 +115,7 @@ impl Plugin for CasPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, cas, is_sharpened);
         render_app
             .add_systems(RenderStartup, init_cas_pipeline)
             .add_systems(Render, prepare_cas_pipelines.in_set(RenderSystems::Prepare))
@@ -252,3 +254,52 @@ fn prepare_cas_pipelines(
 
 #[derive(Component)]
 pub struct ViewCasPipeline(CachedRenderPipelineId);
+
+/// Only [`CasUniform`] reaches the render world, not [`ContrastAdaptiveSharpening`].
+fn is_sharpened(world: &World, view: Entity) -> bool {
+    world.entity(view).contains::<CasUniform>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::SubApp;
+    use bevy_core_pipeline::joined_passes::nothing_between;
+    use bevy_ecs::schedule::ScheduleLabel;
+
+    fn before() {}
+    fn after() {}
+
+    #[test]
+    fn sharpening_keeps_the_passes_around_it_apart() {
+        let mut app = SubApp::new();
+        idle_unless(&mut app, cas, is_sharpened);
+        app.add_schedule(Core3d::base_schedule())
+            .add_systems(Core3d, (before, cas, after).chain());
+        let world = app.world_mut();
+        world.schedule_scope(Core3d, |world, schedule| {
+            schedule.initialize(world).unwrap();
+        });
+
+        // What the render world gets from the settings of a camera.
+        let settings = ContrastAdaptiveSharpening {
+            enabled: true,
+            ..Default::default()
+        };
+        let extracted = ContrastAdaptiveSharpening::extract_component(&settings).unwrap();
+        let active = world.spawn(extracted).id();
+        let plain = world.spawn_empty().id();
+
+        let is_joined = |view| {
+            nothing_between(
+                world,
+                Core3d.intern(),
+                view,
+                before.system_type_id(),
+                after.system_type_id(),
+            )
+        };
+        assert!(is_joined(plain));
+        assert!(!is_joined(active));
+    }
+}

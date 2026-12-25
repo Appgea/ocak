@@ -10,15 +10,18 @@ use bevy_app::{App, Plugin};
 use bevy_asset::embedded_asset;
 use bevy_camera::{Camera, Camera3d};
 use bevy_core_pipeline::{
+    joined_passes::idle_unless,
     prepass::{MotionVectorPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{
     component::Component,
+    entity::Entity,
     query::{QueryItem, With},
     reflect::ReflectComponent,
     schedule::IntoScheduleConfigs,
     system::{Query, Res},
+    world::World,
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
@@ -159,6 +162,7 @@ impl Plugin for MotionBlurPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, motion_blur, is_blurred);
 
         render_app
             .init_gpu_resource::<SpecializedRenderPipelines<MotionBlurPipeline>>()
@@ -273,5 +277,50 @@ fn prepare_view_depth_texture_usages_for_motion_blur(
 ) {
     for mut camera in view_targets.iter_mut() {
         camera.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
+    }
+}
+
+/// Only [`MotionBlurUniform`] reaches the render world, not [`MotionBlur`].
+fn is_blurred(world: &World, view: Entity) -> bool {
+    world.entity(view).contains::<MotionBlurUniform>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::SubApp;
+    use bevy_core_pipeline::joined_passes::nothing_between;
+    use bevy_ecs::{schedule::ScheduleLabel, system::IntoSystem};
+
+    fn before() {}
+    fn after() {}
+
+    #[test]
+    fn motion_blur_keeps_the_passes_around_it_apart() {
+        let mut app = SubApp::new();
+        idle_unless(&mut app, motion_blur, is_blurred);
+        app.add_schedule(Core3d::base_schedule())
+            .add_systems(Core3d, (before, motion_blur, after).chain());
+        let world = app.world_mut();
+        world.schedule_scope(Core3d, |world, schedule| {
+            schedule.initialize(world).unwrap();
+        });
+
+        // What the render world gets from the settings of a camera.
+        let extracted = MotionBlur::extract_component(&MotionBlur::default()).unwrap();
+        let active = world.spawn(extracted).id();
+        let plain = world.spawn_empty().id();
+
+        let is_joined = |view| {
+            nothing_between(
+                world,
+                Core3d.intern(),
+                view,
+                before.system_type_id(),
+                after.system_type_id(),
+            )
+        };
+        assert!(is_joined(plain));
+        assert!(!is_joined(active));
     }
 }

@@ -12,6 +12,7 @@ use bevy_asset::{
 };
 use bevy_camera::{visibility::ViewVisibility, Camera, Camera3d};
 use bevy_color::{Color, ColorToComponents};
+use bevy_core_pipeline::joined_passes::idle_unless;
 use bevy_core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -126,6 +127,14 @@ impl Plugin for WireframePlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        idle_unless(render_app, wireframe_3d, |world, view| {
+            world.get::<ExtractedView>(view).is_some_and(|view| {
+                world
+                    .get_resource::<ViewBinnedRenderPhases<Wireframe3d>>()
+                    .and_then(|phases| phases.get(&view.retained_view_entity))
+                    .is_some_and(|phase| !phase.is_empty())
+            })
+        });
 
         let required_features = WgpuFeatures::POLYGON_MODE_LINE | WgpuFeatures::IMMEDIATES;
         let render_device = render_app.world().resource::<RenderDevice>();
