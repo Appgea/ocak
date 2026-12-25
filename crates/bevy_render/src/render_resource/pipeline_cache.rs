@@ -238,7 +238,7 @@ fn add_elapsed(total: &AtomicU64, start: Instant) {
 pub struct PipelineCache {
     layout_cache: Arc<Mutex<LayoutCache>>,
     bindgroup_layout_cache: Arc<Mutex<BindGroupLayoutCache>>,
-    shader_cache: Arc<Mutex<ShaderCache<WgpuShaderModule, RenderDevice>>>,
+    shader_cache: Arc<ShaderCache<WgpuShaderModule, RenderDevice>>,
     device: RenderDevice,
     pipelines: Vec<CachedPipeline>,
     waiting_pipelines: HashSet<CachedPipelineId>,
@@ -306,7 +306,7 @@ impl PipelineCache {
         ));
 
         Self {
-            shader_cache: Arc::new(Mutex::new(ShaderCache::new(device.clone(), load_module))),
+            shader_cache: Arc::new(ShaderCache::new(device.clone(), load_module)),
             device,
             layout_cache: default(),
             bindgroup_layout_cache: default(),
@@ -587,8 +587,7 @@ impl PipelineCache {
 
     /// Inserts a [`Shader`] into this cache with the provided [`AssetId`].
     pub fn set_shader(&mut self, id: AssetId<Shader>, shader: Shader) {
-        let mut shader_cache = self.shader_cache.lock().unwrap();
-        let pipelines_to_queue = shader_cache.set_shader(id, shader);
+        let pipelines_to_queue = self.shader_cache.set_shader(id, shader);
         for cached_pipeline in pipelines_to_queue {
             self.pipelines[cached_pipeline].state = CachedPipelineState::Queued;
             self.waiting_pipelines.insert(cached_pipeline);
@@ -597,8 +596,7 @@ impl PipelineCache {
 
     /// Removes a [`Shader`] from this cache if it exists.
     pub fn remove_shader(&mut self, shader: AssetId<Shader>) {
-        let mut shader_cache = self.shader_cache.lock().unwrap();
-        let pipelines_to_queue = shader_cache.remove(shader);
+        let pipelines_to_queue = self.shader_cache.remove(shader);
         for cached_pipeline in pipelines_to_queue {
             self.pipelines[cached_pipeline].state = CachedPipelineState::Queued;
             self.waiting_pipelines.insert(cached_pipeline);
@@ -626,8 +624,6 @@ impl PipelineCache {
         let wgpu_cache = self.wgpu_cache.as_ref().map(|disk| disk.cache.clone());
         create_pipeline_task(
             async move {
-                let mut shader_cache = shader_cache.lock().unwrap();
-                let mut layout_cache = layout_cache.lock().unwrap();
                 let start = Instant::now();
 
                 let vertex_module = match shader_cache.get(
@@ -652,10 +648,10 @@ impl PipelineCache {
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
                 } else {
+                    let mut layout_cache = layout_cache.lock().unwrap();
                     Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
                 };
 
-                drop((shader_cache, layout_cache));
                 add_elapsed(&creation_time.shaders, start);
 
                 let vertex_buffer_layouts = descriptor
@@ -753,8 +749,6 @@ impl PipelineCache {
         let wgpu_cache = self.wgpu_cache.as_ref().map(|disk| disk.cache.clone());
         create_pipeline_task(
             async move {
-                let mut shader_cache = shader_cache.lock().unwrap();
-                let mut layout_cache = layout_cache.lock().unwrap();
                 let start = Instant::now();
 
                 let compute_module =
@@ -766,10 +760,10 @@ impl PipelineCache {
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
                 } else {
+                    let mut layout_cache = layout_cache.lock().unwrap();
                     Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
                 };
 
-                drop((shader_cache, layout_cache));
                 add_elapsed(&creation_time.shaders, start);
 
                 let constants: Vec<(&str, f64)> = descriptor
@@ -820,8 +814,6 @@ impl PipelineCache {
         let wgpu_cache = self.wgpu_cache.as_ref().map(|disk| disk.cache.clone());
         create_pipeline_task(
             async move {
-                let mut shader_cache = shader_cache.lock().unwrap();
-                let mut layout_cache = layout_cache.lock().unwrap();
                 let start = Instant::now();
 
                 let mesh_module = match shader_cache.get(
@@ -854,10 +846,10 @@ impl PipelineCache {
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
                 } else {
+                    let mut layout_cache = layout_cache.lock().unwrap();
                     Some(layout_cache.get(&device, &bind_group_layout, descriptor.immediate_size))
                 };
 
-                drop((shader_cache, layout_cache));
                 add_elapsed(&creation_time.shaders, start);
 
                 let fragment_data = descriptor.fragment.as_ref().map(|fragment| {
@@ -1367,5 +1359,36 @@ mod pipeline_cache_disk_tests {
             "the old file must survive"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shader_module_tests {
+    use super::*;
+    use crate::test_utils::create_dummy_device;
+
+    /// Each thread gets the answer for its own shader while the others make theirs.
+    #[test]
+    fn shader_modules_are_made_side_by_side() {
+        let (device, _queue) = create_dummy_device();
+        let good = "@compute @workgroup_size(1) fn main() {}";
+        let broken = "@compute @workgroup_size(1) fn main() { let x: u32 = 1.5; }";
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let device = &device;
+                scope.spawn(move || {
+                    for turn in 0..100 {
+                        let is_good = (thread + turn) % 2 == 0;
+                        let source = if is_good { good } else { broken };
+                        let module = load_module(
+                            device,
+                            ShaderCacheSource::Wgsl(source.to_string()),
+                            &ValidateShader::Enabled,
+                        );
+                        assert_eq!(module.is_ok(), is_good);
+                    }
+                });
+            }
+        });
     }
 }

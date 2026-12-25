@@ -4,12 +4,33 @@ use bevy_asset::{io::Reader, Asset, AssetLoader, AssetPath, Handle, LoadContext}
 use bevy_reflect::TypePath;
 use bevy_utils::define_atomic_id;
 use thiserror::Error;
+use wgsl_parse::lexer::{Lexer, Token};
+
+/// The start of a Wesl source, up to the last import statement. Nothing else may come before them,
+/// and parsing takes much longer than looking for this place.
+fn import_statements(source: &str) -> &str {
+    let mut end = 0;
+    let mut is_import = false;
+    for token in Lexer::new(source) {
+        match token {
+            Ok((_, Token::KwImport, _)) => is_import = true,
+            Ok((_, Token::SymSemicolon, token_end)) if is_import => {
+                end = token_end;
+                is_import = false;
+            }
+            Ok((_, Token::SymSemicolon | Token::SymBraceLeft, _)) if !is_import => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    &source[..end]
+}
 
 fn scan_wesl_imports(
     source: &str,
     self_module_path: &wesl::syntax::ModulePath,
 ) -> Vec<ShaderImport> {
-    use wesl::syntax::{ImportContent, ModulePath, PathOrigin};
+    use wesl::syntax::{ImportContent, ModulePath, PathOrigin, TranslationUnit};
 
     fn leaves(content: &ImportContent, path: ModulePath, out: &mut Vec<ModulePath>) {
         match content {
@@ -28,7 +49,7 @@ fn scan_wesl_imports(
         }
     }
 
-    let Ok(translation_unit) = source.parse::<wesl::syntax::TranslationUnit>() else {
+    let Ok(translation_unit) = import_statements(source).parse::<TranslationUnit>() else {
         return Vec::new();
     };
 
@@ -379,5 +400,43 @@ impl From<AssetPath<'static>> for ShaderRef {
 impl From<&'static str> for ShaderRef {
     fn from(path: &'static str) -> Self {
         Self::Path(AssetPath::from(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_statements_end_before_other_code() {
+        let imports = "// import a::x;
+import package::{
+    b::{c, d}, // e;
+    f as g,
+};
+/* { */
+@if(H && !I)
+import super::j;
+@else import k::l;";
+        for rest in [
+            "",
+            "\n",
+            "\n@if(M) const n = 1; import o::p;",
+            "\nenable f16; import o::p;",
+            "\nstruct Q { r: u32 } import o::p;",
+            "\n@fragment fn s() { } import o::p;",
+            "\n\u{0} import o::p;",
+        ] {
+            assert_eq!(import_statements(&format!("{imports}{rest}")), imports);
+        }
+        assert_eq!(import_statements("fn t() { } import o::p;"), "");
+        assert_eq!(import_statements("import o::p"), "");
+    }
+
+    #[test]
+    fn imports_of_a_shader_with_a_mistake() {
+        let shader = Shader::from_wesl("import a::b; fn c( { }", "embedded://d/e.wesl");
+        let expected = ["a", "a::b"].map(|path| ShaderImport::Custom(path.into()));
+        assert_eq!(shader.imports, expected);
     }
 }

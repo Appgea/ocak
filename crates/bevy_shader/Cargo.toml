@@ -20,6 +20,7 @@ wgpu-types = { version = "30", default-features = false }
 serde = { version = "1", features = ["derive"] }
 thiserror = { version = "2", default-features = false }
 wesl = { version = "0.6.0", features = ["naga-ext"] }
+wgsl-parse = { version = "0.6.0", features = ["wesl"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [lints]
