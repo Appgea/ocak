@@ -79,14 +79,21 @@ The largest cost of the engine is testing objects against the view, and after it
 - Boxes and spheres are tested against four planes of the view at a time.
 - The sorted light list and its GPU buffer stay as they are while no light changes.
 
-| Light scene, all threads, idle graphics card | Old | New | New | Old |
-| --- | ---: | ---: | ---: | ---: |
-| Frame | 4.42 | 3.47 | 2.45 | 3.13 |
-| Main | 2.67 | 2.40 | 1.62 | 1.93 |
-| Extract | 0.56 | 0.51 | 0.36 | 0.41 |
-| Render | 3.81 | 2.90 | 2.05 | 2.67 |
+Every picture stays byte-identical. The mesh scene uses a little less CPU. In the light scene no gain is shown.
 
-That is 21% less in the first pair and 22% less in the second. All four pictures are the same file. The mesh scene also gives the same picture on both sides, but its timing ran on a busy PC and proves nothing yet.
+Each row is eight pairs of runs, old and new in turns, with no run left out. The PC was not quiet, so frame times swing by a factor of two. The CPU cycles of the whole process swing less, but they also count threads that spin while they wait.
+
+| Old to new | Median cycles | Lowest cycles | Pairs with fewer cycles | Median frame |
+| --- | ---: | ---: | ---: | ---: |
+| Mesh scene, all threads | 154.5 to 151.1 M (-2%) | -7.5% | 7 of 8 | 9.26 to 8.15 ms (-12%) |
+| Mesh scene, 4 threads | 120.4 to 109.5 M (-9%) | -0.2% | 7 of 8 | 14.74 to 17.32 ms (+18%) |
+| Light scene, all threads | 72.7 to 75.4 M (+4%) | +34% | 2 of 8 | 3.97 to 3.92 ms (-1%) |
+| Light scene, 4 threads | 61.8 to 58.0 M (-6%) | -15% | 5 of 8 | 6.40 to 6.12 ms (-4%) |
+
+- Mesh scene: fewer cycles in 14 of 16 pairs. The size of the gain is open, and a shorter frame is not shown.
+- Light scene: fewer cycles in 7 of 16 pairs. No gain shown.
+
+An earlier version of this page, and the title of commit 22d754bb7, said the light scene takes about a fifth less time. That came from two pairs: 4.42, 3.47, 2.45 and 3.13 ms, in the order old, new, new, old. The eight pairs did not confirm it.
 
 The benchmarks now keep their window hidden, because they draw into a picture. Set `BENCH_THREADS=4` to share four threads between the task pools, which is closer to a phone.
 
