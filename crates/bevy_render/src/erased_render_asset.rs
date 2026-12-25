@@ -13,7 +13,7 @@ use bevy_ecs::{
 };
 use bevy_log::{debug, error};
 use bevy_platform::collections::{HashMap, HashSet};
-use bevy_render::render_asset::RenderAssetBytesPerFrameLimiter;
+use bevy_render::render_asset::{sorted, RenderAssetBytesPerFrameLimiter};
 use core::marker::PhantomData;
 use thiserror::Error;
 
@@ -330,7 +330,7 @@ pub(crate) fn extract_erased_render_asset<A: ErasedRenderAsset>(
                 }
             }
 
-            for id in needs_extracting.drain() {
+            for id in sorted(&mut needs_extracting) {
                 if let Some(asset) = assets.get(id) {
                     let asset_usage = A::asset_usage(asset);
                     if asset_usage.contains(RenderAssetUsages::RENDER_WORLD) {
@@ -418,7 +418,7 @@ pub fn prepare_erased_assets<A: ErasedRenderAsset>(
         }
     }
 
-    for removed in extracted_assets.removed.drain() {
+    for removed in sorted(&mut extracted_assets.removed) {
         render_assets.remove(removed);
         A::unload_asset(removed, &mut param);
     }

@@ -637,18 +637,23 @@ impl MeshAllocator {
         // the new ones, so it's exactly that set. This catches a mesh
         // removed from `Assets` and reinserted under the same ID, which arrives as
         // `Removed` then `Added` and so never appears in `modified`.
-        let meshes_to_free = extracted_meshes
+        let mut meshes_to_free: Vec<_> = extracted_meshes
             .removed
             .iter()
             .chain(extracted_meshes.modified.iter())
-            .chain(extracted_meshes.added.iter());
+            .chain(extracted_meshes.added.iter())
+            .copied()
+            .collect();
+        // The order of the sets changes from build to build, and with it the
+        // places that new meshes get.
+        meshes_to_free.sort_unstable();
 
         for mesh_id in meshes_to_free {
-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
+            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Metadata));
+            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Vertex));
+            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Index));
             #[cfg(feature = "morph")]
-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget));
+            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::MorphTarget));
         }
 
         deallocation_stage.commit();

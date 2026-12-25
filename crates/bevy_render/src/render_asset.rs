@@ -288,6 +288,17 @@ fn collect_render_assets_to_reextract<A: RenderAsset>(
     }
 }
 
+/// Empties `ids` and returns them in the order in which they were given out.
+///
+/// The order of the set itself changes from build to build, because the hash of an [`AssetId`]
+/// includes its type. Assets would get their places on the GPU in that order, so surfaces at
+/// the same depth would cover each other differently in every build.
+pub(crate) fn sorted<A: Asset>(ids: &mut HashSet<AssetId<A>>) -> Vec<AssetId<A>> {
+    let mut ids: Vec<_> = ids.drain().collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Extracts all created or modified assets of the corresponding [`RenderAsset::SourceAsset`] type
 /// into the "render world", including any assets invalidated by device recovery.
 pub(crate) fn extract_render_asset<A: RenderAsset>(
@@ -343,7 +354,7 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
                 }
             }
 
-            for id in needs_extracting.drain() {
+            for id in sorted(&mut needs_extracting) {
                 if let Some(asset) = assets.get(id) {
                     let asset_usage = A::asset_usage(asset);
                     if asset_usage.contains(RenderAssetUsages::RENDER_WORLD) {
@@ -440,7 +451,7 @@ pub fn prepare_assets<A: RenderAsset>(
         }
     }
 
-    for removed in extracted_assets.removed.drain() {
+    for removed in sorted(&mut extracted_assets.removed) {
         render_assets.remove(removed);
         A::unload_asset(removed, &mut param);
     }
@@ -578,5 +589,22 @@ impl RenderAssetBytesPerFrameLimiter {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_asset::AssetIndex;
+    use bevy_image::Image;
+
+    #[test]
+    fn assets_come_in_the_order_of_their_ids() {
+        let ids: Vec<AssetId<Image>> = (0..100)
+            .map(|index| AssetIndex::from_bits(index).into())
+            .collect();
+        let mut set: HashSet<_> = ids.iter().rev().copied().collect();
+        assert_eq!(sorted(&mut set), ids);
+        assert!(set.is_empty());
     }
 }
