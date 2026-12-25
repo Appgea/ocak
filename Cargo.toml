@@ -169,6 +169,21 @@ ocak = [
   "hdr",
 ]
 
+# COLLECTION: Ocak for phones: `ocak` without raytraced light. `ocak/pack_textures.py` presses model textures into what phones read directly. An Android app adds `android-native-activity` or `android-game-activity`, whichever it is.
+ocak_phone = [
+  "default_app",
+  "std",
+  "multi_threaded",
+  "bevy_winit",
+  "default_font",
+  "3d_bevy_render",
+  "ui_api",
+  "ui_bevy_render",
+  "scene",
+  "jpeg",
+  "hdr",
+]
+
 # Live controls for native development builds.
 ocak_dev = ["ocak", "png", "bevy_remote", "reflect_auto_register", "bevy_internal/ocak_dev"]
 

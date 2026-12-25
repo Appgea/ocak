@@ -51,6 +51,7 @@ collections to build your own "profile" equivalent, without needing to manually 
 |ui_api|Features used to build UI Bevy apps (does not include a render backend). You generally don't need to worry about this unless you are using a custom renderer. **Feature set:** `default_app`, `common_api`, `bevy_input_focus`, `bevy_ui`.|
 |ui_bevy_render|Bevy's built-in UI renderer, built on top of `bevy_render`. **Feature set:** `ui_api`, `bevy_render`, `bevy_core_pipeline`, `bevy_ui_render`.|
 |default_no_std|Recommended defaults for `no_std` applications. **Feature set:** `libm`, `critical-section`, `bevy_color`, `bevy_state`.|
+|ocak_phone|Ocak for phones: `ocak` without raytraced light. `ocak/pack_textures.py` presses model textures into what phones read directly. An Android app adds `android-native-activity` or `android-game-activity`, whichever it is. **Feature set:** `default_app`, `std`, `multi_threaded`, `bevy_winit`, `default_font`, `3d_bevy_render`, `ui_api`, `ui_bevy_render`, `scene`, `jpeg`, `hdr`.|
 
 ### Feature List
 

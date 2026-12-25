@@ -1,18 +1,62 @@
 //! Demonstrates compressing textures and generating mipmaps using `CompressedImageSaver`.
+//!
+//! With `--pack IN OUT` it opens no window: it compresses the images of one folder into another and
+//! ends. `ocak/pack_textures.py` uses that for the textures of glTF models.
 
 use bevy::{
+    app::ScheduleRunnerPlugin,
+    asset::processor::{AssetProcessor, ProcessorState},
     camera::Hdr,
+    image::{CompressedImageFormats, ImageLoader},
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
+    log::LogPlugin,
     mesh::SphereKind,
     prelude::*,
+    tasks::block_on,
 };
 use std::{
-    fs,
+    env, fs,
     io::{self, Read},
     path::Path,
+    time::Duration,
 };
 
+/// Runs the asset processor over a folder, without a window or a graphics device.
+fn pack(from: String, to: String) {
+    App::new()
+        .add_plugins((
+            MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_millis(20))),
+            LogPlugin::default(),
+            AssetPlugin {
+                file_path: from,
+                processed_file_path: to,
+                mode: AssetMode::Processed,
+                watch_for_changes_override: Some(false),
+                use_asset_processor_override: Some(true),
+                ..default()
+            },
+            ImagePlugin::default(),
+        ))
+        .register_asset_loader(ImageLoader::new(CompressedImageFormats::NONE))
+        .add_systems(
+            Update,
+            |processor: Res<AssetProcessor>, mut exit: MessageWriter<AppExit>| {
+                if block_on(processor.get_state()) == ProcessorState::Finished {
+                    exit.write(AppExit::Success);
+                }
+            },
+        )
+        .run();
+}
+
 fn main() {
+    let mut words = env::args().skip(1);
+    if words.next().as_deref() == Some("--pack") {
+        let mut folder = || words.next().expect("--pack needs two folders: IN OUT");
+        let (from, to) = (folder(), folder());
+        return pack(from, to);
+    }
+
     download_assets().expect("failed to download GroundSand005 textures");
 
     App::new()
