@@ -293,6 +293,12 @@ where
     LargeObject(LargeObjectSlab<I>),
 }
 
+// Most layouts hold just a few meshes. Start with 32 KiB of allocation
+// metadata instead of 4 MiB. A live range can have a gap on each side, so
+// leave room for n live ranges, n + 1 gaps and the allocator's spare node.
+const INITIAL_NODES: u32 = 1024;
+const INITIAL_LIVE_LIMIT: usize = (INITIAL_NODES as usize - 2) / 2;
+
 /// A resizable slab that can contain multiple objects.
 ///
 /// This is the normal type of slab used for objects that are below the
@@ -304,6 +310,9 @@ where
 {
     /// The [`Allocator`] that manages the objects in this slab.
     allocator: Allocator,
+
+    /// Original slot limit while the slab still has its small allocation table.
+    compact_capacity: Option<u32>,
 
     /// The GPU buffer that backs this slab.
     ///
@@ -716,7 +725,7 @@ where
                 unreachable!("Slab not found")
             };
 
-            let Some(allocation) = slab.allocator.allocate(data_slot_count) else {
+            let Some(allocation) = slab.allocate_slots(data_slot_count) else {
                 continue;
             };
 
@@ -1105,7 +1114,8 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(max_slab_slot_capacity, INITIAL_NODES),
+            compact_capacity: Some(max_slab_slot_capacity),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
@@ -1126,6 +1136,57 @@ where
         }
 
         new_slab
+    }
+
+    fn allocate_slots(&mut self, count: u32) -> Option<Allocation> {
+        if let Some(capacity) = self.compact_capacity
+            && self.resident_allocations.len() + self.pending_allocations.len()
+                >= INITIAL_LIVE_LIMIT
+        {
+            self.expand_table(capacity)?;
+        }
+        self.allocator.allocate(count)
+    }
+
+    /// Expand the CPU table once without moving GPU data or changing any offsets.
+    #[cold]
+    fn expand_table(&mut self, capacity: u32) -> Option<()> {
+        let mut live: Vec<_> = self
+            .resident_allocations
+            .values_mut()
+            .chain(self.pending_allocations.values_mut())
+            .collect();
+        live.sort_unstable_by_key(|range| (range.allocation.offset, range.slot_count));
+
+        let mut table = Allocator::new(capacity);
+        let mut gaps = Vec::new();
+        let mut handles = Vec::with_capacity(live.len());
+        let mut cursor = 0;
+        for range in &live {
+            // Hold each gap until every live range is back at its old address.
+            // Powers of two fit the allocator's bins exactly, even near the end.
+            while cursor < range.allocation.offset {
+                let part = 1 << (range.allocation.offset - cursor).ilog2();
+                gaps.push(table.allocate(part)?);
+                cursor += part;
+            }
+            let handle = table.allocate(range.slot_count)?;
+            if handle.offset != range.allocation.offset {
+                return None;
+            }
+            handles.push(handle);
+            cursor += range.slot_count;
+        }
+        for gap in gaps {
+            table.free(gap);
+        }
+        // Only replace handles after the entire layout has been reproduced.
+        for (range, handle) in live.into_iter().zip(handles) {
+            range.allocation = handle;
+        }
+        self.allocator = table;
+        self.compact_capacity = None;
+        Some(())
     }
 
     /// Checks to see if the size of this slab is at least `new_size_in_slots`
@@ -1249,6 +1310,58 @@ mod tests {
         for key in keys {
             allocator.copy_element_data(&key, byte_len as usize, |_| {}, device, queue);
         }
+    }
+
+    #[test]
+    fn growing_the_table_preserves_resident_and_pending_ranges_and_holes() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let limit = INITIAL_LIVE_LIMIT as u32;
+        allocate_round(&mut allocator, 0..limit - 2, 4, &device, &queue);
+        allocate_round(&mut allocator, limit..limit + 1, 31 * 4, &device, &queue);
+        allocate_round(&mut allocator, limit + 1..limit + 2, 4, &device, &queue);
+        let slab_id = allocator.key_to_slab[&0];
+        let last = allocator
+            .slab_allocation_slice(&(limit + 1), slab_id)
+            .unwrap()
+            .range;
+        let mut free = allocator.stage_deallocation();
+        free.free(&limit);
+        free.commit();
+
+        // The first new key is still waiting for its upload when the table grows.
+        allocate_round(&mut allocator, limit + 2..1026, 4, &device, &queue);
+        assert_eq!(allocator.slab_count(), 1);
+        assert_eq!(
+            allocator
+                .slab_allocation_slice(&(limit + 1), slab_id)
+                .unwrap()
+                .range,
+            last
+        );
+        let mut offsets: Vec<_> = allocator
+            .key_to_slab
+            .keys()
+            .map(|key| {
+                allocator
+                    .slab_allocation_slice(key, slab_id)
+                    .unwrap()
+                    .range
+                    .start
+            })
+            .collect();
+        offsets.sort_unstable();
+        assert!(offsets.into_iter().eq(0..1023));
+
+        // Both old and new handles must still release their own slots.
+        allocate_round(
+            &mut allocator,
+            (0..limit - 2).chain(limit + 2..1026),
+            4,
+            &device,
+            &queue,
+        );
+        assert_eq!(allocator.slab_count(), 1);
     }
 
     /// Reallocating a key that's still live must free its previous allocation
