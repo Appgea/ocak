@@ -537,7 +537,6 @@ impl ParticlePool {
         };
         let [first, count, serial] = self.clock.advance(self.key.capacity, e.rate, dt, burst);
         self.time += dt;
-        let (centre, half) = e.volume_bounds();
         let book = e.flipbook.filter(|_| self.key.flipbook.is_some());
         let params = Parameters {
             view,
@@ -558,6 +557,7 @@ impl ParticlePool {
             light_position: lights.position,
             light_color: lights.color,
             volume: if self.key.volume {
+                let (centre, half) = e.volume_bounds();
                 pack(centre, half)
             } else {
                 [0.; 4]

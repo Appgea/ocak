@@ -174,17 +174,20 @@ fn extract(
 
 /// The three lights that matter most at `at`, scaled to the camera's exposure.
 fn nearest_lights(scene: &Scene, at: Vec3, exposure: f32) -> Lights {
-    let mut ranked: Vec<(f32, &SceneLight)> = scene
-        .lights
-        .iter()
-        .map(|l| {
-            let d2 = l.position.distance_squared(at) + 0.25;
-            (l.radiance.max_element() / d2, l)
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut ranked: [Option<(f32, &SceneLight)>; 3] = [None; 3];
+    for l in &scene.lights {
+        let d2 = l.position.distance_squared(at) + 0.25;
+        let score = l.radiance.max_element() / d2;
+        if let Some(slot) = ranked
+            .iter()
+            .position(|prev| prev.is_none_or(|(s, _)| score.total_cmp(&s).is_gt()))
+        {
+            ranked[slot..].rotate_right(1);
+            ranked[slot] = Some((score, l));
+        }
+    }
     let mut lights = Lights::default();
-    for (slot, (_, l)) in ranked.into_iter().take(3).enumerate() {
+    for (slot, (_, l)) in ranked.into_iter().flatten().enumerate() {
         lights.position[slot] = l.position.extend(l.range).to_array();
         lights.color[slot] = (l.radiance * exposure).extend(0.).to_array();
         lights.count += 1;
@@ -279,11 +282,15 @@ fn draw(
             let entry = create(pools);
             pools.pools.insert((entity, *id), entry);
         }
-        let lights = nearest_lights(
-            &scene,
-            Vec3::from_array(e.volume_bounds().0),
-            camera.exposure,
-        );
+        let lights = if key.sorted() && !scene.lights.is_empty() {
+            nearest_lights(
+                &scene,
+                Vec3::from_array(e.volume_bounds().0),
+                camera.exposure,
+            )
+        } else {
+            Lights::default()
+        };
         let slot = pools.pools.get_mut(&(entity, *id)).unwrap();
         let targets = Targets {
             color: target.main_texture_view(),
@@ -395,5 +402,20 @@ mod tests {
         let visible = frame(&mut app);
         assert_ne!(visible.sun, Vec3::ZERO);
         assert_eq!(visible.lights.len(), 1);
+    }
+
+    #[test]
+    fn stronger_light_keeps_tied_neighbors_in_their_original_order() {
+        let mut scene = Scene::default();
+        for (i, strength) in [1., 1., 1., 1., 2.].into_iter().enumerate() {
+            scene.lights.push(SceneLight {
+                position: Vec3::ZERO,
+                range: i as f32 + 1.,
+                radiance: Vec3::splat(strength),
+            });
+        }
+        let lights = nearest_lights(&scene, Vec3::ZERO, 0.25);
+        assert_eq!(lights.position.map(|p| p[3]), [5., 1., 2.]);
+        assert_eq!(lights.color.map(|c| c[0]), [0.5, 0.25, 0.25]);
     }
 }
