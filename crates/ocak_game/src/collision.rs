@@ -264,22 +264,27 @@ pub fn capsule_vs_box(capsule: &Capsule, solid: &SolidBox, walkable_y: f32) -> O
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Solid;
 
-/// Collect every `Solid` entity into the `CollisionWorld`. Runs when any solid moved.
+/// Collect the active `Solid` entities whenever the level changes.
 pub fn build_world(
-    solids: Query<&GlobalTransform, With<Solid>>,
-    changed: Query<(), (With<Solid>, Changed<GlobalTransform>)>,
+    solids: Query<(Entity, Ref<GlobalTransform>), With<Solid>>,
+    mut built: Local<Vec<Entity>>,
     mut world: ResMut<CollisionWorld>,
 ) {
-    if changed.is_empty() && !world.boxes.is_empty() {
+    if solids.count() == built.len()
+        && (built.is_empty() || built.len() == world.boxes.len())
+        && solids.iter().zip(built.iter()).all(|((entity, transform), id)| {
+            entity == *id && !transform.is_changed()
+        })
+    {
         return;
     }
-    world.boxes = solids
-        .iter()
-        .map(|g| {
-            let (scale, rotation, translation) = g.to_scale_rotation_translation();
-            SolidBox::new(translation, rotation, scale)
-        })
-        .collect();
+    built.clear();
+    world.boxes.clear();
+    for (entity, transform) in &solids {
+        let (scale, rotation, translation) = transform.to_scale_rotation_translation();
+        built.push(entity);
+        world.boxes.push(SolidBox::new(translation, rotation, scale.abs()));
+    }
 }
 
 #[cfg(test)]
@@ -441,5 +446,94 @@ mod tests {
         // Past the radius there is nothing left to hit.
         let far = Capsule { bottom: Vec3::new(0.0, 0.5, 0.0), top: Vec3::new(0.0, 1.5, 0.0), radius: 0.4 };
         assert!(capsule_vs_box(&far, &zero, 0.7).is_none());
+    }
+
+    fn level() -> App {
+        let mut app = App::new();
+        app.init_resource::<CollisionWorld>().add_systems(Update, build_world);
+        app.world_mut().spawn((Solid, GlobalTransform::from(
+            Transform::from_xyz(0.0, -0.5, 0.0).with_scale(Vec3::new(20.0, 1.0, 20.0)),
+        )));
+        app
+    }
+
+    fn door(z: f32, width: f32) -> GlobalTransform {
+        Transform::from_xyz(0.0, 1.5, z).with_scale(Vec3::new(width, 3.0, 0.5)).into()
+    }
+
+    fn view_distance(app: &App) -> Option<f32> {
+        app.world().resource::<CollisionWorld>().ray_cast(Vec3::Y, -Vec3::Z, 8.0, 0.25)
+    }
+
+    #[test]
+    fn opening_a_door_lets_the_player_through() {
+        use crate::controller::{CharacterInput, CharacterState, ControllerConfig, step_character};
+        let mut app = level();
+        let gate = app.world_mut().spawn((Solid, door(-3.0, 6.0))).id();
+        app.update();
+        let mut hero = CharacterState::at(Vec3::ZERO);
+        let move_ahead = |app: &App, hero: &mut CharacterState| {
+            let input = CharacterInput { wish: -Vec3::Z, ..default() };
+            let cfg = ControllerConfig::default();
+            let world = app.world().resource::<CollisionWorld>();
+            for _ in 0..60 {
+                step_character(hero, &input, &cfg, world, 1.0 / 60.0);
+            }
+        };
+        move_ahead(&app, &mut hero);
+        assert!(hero.feet.z > -2.75 && hero.feet.z < -2.3);
+        app.world_mut().entity_mut(gate).remove::<Solid>();
+        app.update();
+        move_ahead(&app, &mut hero);
+        assert!(hero.feet.z < -5.0, "still blocked at {:?}", hero.feet);
+        assert!(hero.grounded);
+    }
+
+    #[test]
+    fn closing_a_stationary_door_stops_the_camera() {
+        let mut app = level();
+        let gate = app.world_mut().spawn(door(-3.0, 6.0)).id();
+        app.update();
+        assert_eq!(view_distance(&app), None);
+        app.world_mut().entity_mut(gate).insert(Solid);
+        app.update();
+        assert_eq!(view_distance(&app), Some(2.5));
+    }
+
+    #[test]
+    fn despawning_the_last_wall_clears_the_way() {
+        let mut app = App::new();
+        app.init_resource::<CollisionWorld>().add_systems(Update, build_world);
+        let gate = app.world_mut().spawn((Solid, door(-2.0, 6.0))).id();
+        app.update();
+        assert_eq!(view_distance(&app), Some(1.5));
+        app.world_mut().despawn(gate);
+        app.update();
+        assert_eq!(view_distance(&app), None);
+    }
+
+    #[test]
+    fn swapping_active_doors_preserves_only_the_current_wall() {
+        use bevy::ecs::entity_disabling::Disabled;
+        let mut app = level();
+        let near = app.world_mut().spawn((Solid, door(-2.0, 6.0))).id();
+        let far = app.world_mut().spawn((Solid, door(-5.0, 6.0), Disabled)).id();
+        app.update();
+        assert_eq!(view_distance(&app), Some(1.5));
+        app.world_mut().entity_mut(near).insert(Disabled);
+        app.world_mut().entity_mut(far).remove::<Disabled>();
+        app.update();
+        assert_eq!(view_distance(&app), Some(4.5));
+        app.world_mut().entity_mut(far).insert(door(-4.0, 6.0));
+        app.update();
+        assert_eq!(view_distance(&app), Some(3.5));
+    }
+
+    #[test]
+    fn a_mirrored_door_still_blocks_the_camera() {
+        let mut app = level();
+        app.world_mut().spawn((Solid, door(-3.0, -6.0)));
+        app.update();
+        assert_eq!(view_distance(&app), Some(2.5));
     }
 }
