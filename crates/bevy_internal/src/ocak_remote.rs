@@ -5,6 +5,11 @@ use self::std::{
     io::Cursor,
     path::{Component, Path},
     string::{String, ToString},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
     vec::Vec,
 };
 use crate::{
@@ -34,9 +39,8 @@ impl Plugin for OcakRemotePlugin {
         }
         app.init_resource::<Steps>()
             .init_resource::<Capture>()
-            .init_resource::<Offscreen>()
             .add_systems(First, tick.before(TimeSystems))
-            .add_systems(Update, advance_offscreen)
+            .add_systems(Update, advance_capture)
             .add_plugins((
                 RemotePlugin::default()
                     .with_method_main("ocak.screenshot", screenshot)
@@ -51,7 +55,7 @@ impl Plugin for OcakRemotePlugin {
                     .with_method_main("ocak.stats", stats),
                 RemoteHttpPlugin::default(),
             ));
-        let counts = DrawCounts::default();
+        let counts = FrameStats::default();
         if let Some(render) = app.get_sub_app_mut(crate::render::RenderApp) {
             render.insert_resource(counts.clone()).add_systems(
                 RenderGraph,
@@ -63,13 +67,26 @@ impl Plugin for OcakRemotePlugin {
 }
 
 #[derive(Resource, Clone, Default)]
-struct DrawCounts(std::sync::Arc<core::sync::atomic::AtomicU32>);
+struct FrameStats {
+    draws: Arc<AtomicU32>,
+    compiling_frames: Arc<AtomicU32>,
+}
 
-fn finish_draws(counts: Res<DrawCounts>) {
-    counts.0.store(
+fn finish_draws(stats: Res<FrameStats>, cache: Res<crate::render::render_resource::PipelineCache>) {
+    stats.draws.store(
         crate::render::render_phase::take_tracked_draw_calls(),
-        core::sync::atomic::Ordering::Relaxed,
+        Ordering::Relaxed,
     );
+    // A cold target can draw the HUD alone while its mesh pipelines are compiling.
+    use crate::render::render_resource::CachedPipelineState;
+    if cache.waiting_pipelines().any(|id| {
+        cache
+            .pipelines()
+            .nth(id)
+            .is_some_and(|p| matches!(p.state, CachedPipelineState::Creating(_)))
+    }) {
+        stats.compiling_frames.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn error(message: &str) -> BrpError {
@@ -306,14 +323,18 @@ fn stats(_: In<Option<Value>>, world: &World) -> BrpResult {
         }
     }
     Ok(
-        json!({"entities":world.entity_count(),"frame_ms":world.resource::<Time<Real>>().delta_secs_f64()*1000.0,"gpu_ms":gpu,"draw_calls":world.resource::<DrawCounts>().0.load(core::sync::atomic::Ordering::Relaxed)}),
+        json!({"entities":world.entity_count(),"frame_ms":world.resource::<Time<Real>>().delta_secs_f64()*1000.0,"gpu_ms":gpu,"draw_calls":world.resource::<FrameStats>().draws.load(Ordering::Relaxed)}),
     )
 }
+
+// Keep the same deadline as the development client in ocak/remote.py.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Resource, Default)]
 struct Capture {
     ticket: u64,
     result: Option<Result<(String, bool), String>>,
+    pending: Option<PendingCapture>,
 }
 
 fn screenshot(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
@@ -334,95 +355,375 @@ fn screenshot(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
         .get::<RenderTarget>(id)
         .ok_or_else(|| error("Camera has no render target"))?
         .clone();
-    if world.resource::<Offscreen>().0.is_some() {
-        return Err(error("An offscreen capture is in progress"));
+    if matches!(target, RenderTarget::None { .. }) {
+        return Err(error("Camera has no color target"));
+    }
+    let offscreen = p["offscreen"].as_bool() == Some(true);
+    if let RenderTarget::Window(window) = &target {
+        use crate::window::{PrimaryWindow, WindowRef};
+        let available = match window {
+            WindowRef::Primary => world
+                .query_filtered::<&Window, With<PrimaryWindow>>()
+                .iter(world)
+                .next()
+                .is_some(),
+            WindowRef::Entity(entity) => world.get::<Window>(*entity).is_some(),
+        };
+        if !available && !offscreen {
+            return Err(error("Camera window is unavailable"));
+        }
     }
     let mut capture = world.resource_mut::<Capture>();
+    if capture
+        .pending
+        .as_ref()
+        .is_some_and(|job| job.redirect.is_some())
+    {
+        return Err(error("An offscreen capture is in progress"));
+    }
     capture.ticket += 1;
     capture.result = None;
     let ticket = capture.ticket;
-    if p["offscreen"].as_bool() == Some(true) && matches!(target, RenderTarget::Window(_)) {
-        use crate::render::render_resource::TextureFormat;
-        let size = world
-            .get::<Camera>(id)
-            .and_then(Camera::physical_target_size)
-            .filter(|s| s.x > 0 && s.y > 0)
-            .unwrap_or(UVec2::new(1280, 720));
-        let image = Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
-        let temporary: RenderTarget = world.resource_mut::<Assets<Image>>().add(image).into();
-        world.entity_mut(id).insert(temporary.clone());
-        world.resource_mut::<Offscreen>().0 = Some(Redirect {
-            id,
-            original: target,
-            temporary,
-            frames: 3,
-            ticket,
-        });
-    } else {
-        request_capture(world, target, ticket);
+    if let Some(entity) = capture.pending.take().and_then(|job| job.submitted) {
+        let _ = world.try_despawn(entity);
     }
+    let mut pending = PendingCapture {
+        target: target.clone(),
+        started: Instant::now(),
+        redirect: None,
+        submitted: None,
+        frames: 0,
+    };
+    if offscreen && matches!(target, RenderTarget::Window(_)) {
+        let (temporary, redirect) = redirect_window(world, id, target);
+        pending.target = temporary;
+        pending.frames = 3;
+        pending.redirect = Some(redirect);
+    } else {
+        pending.submitted = Some(request_capture(world, target, ticket));
+    }
+    world.resource_mut::<Capture>().pending = Some(pending);
     Ok(json!({"ticket":ticket}))
 }
 
-#[derive(Resource, Default)]
-struct Offscreen(Option<Redirect>);
+struct PendingCapture {
+    target: RenderTarget,
+    started: Instant,
+    redirect: Option<Redirect>,
+    submitted: Option<Entity>,
+    frames: u8,
+}
 
 struct Redirect {
     id: Entity,
     original: RenderTarget,
-    temporary: RenderTarget,
-    frames: u8,
-    ticket: u64,
+    added_origin: bool,
+    #[cfg(feature = "bevy_ui")]
+    added_ui: bool,
 }
 
-fn advance_offscreen(world: &mut World) {
-    let Some(mut pending) = world.resource_mut::<Offscreen>().0.take() else {
+fn redirect_window(
+    world: &mut World,
+    id: Entity,
+    original: RenderTarget,
+) -> (RenderTarget, Redirect) {
+    use crate::render::render_resource::TextureFormat;
+    let size = world
+        .get::<Camera>(id)
+        .and_then(Camera::physical_target_size)
+        .filter(|s| s.x > 0 && s.y > 0)
+        .unwrap_or(UVec2::new(1280, 720));
+    let image = Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
+    let temporary = RenderTarget::Image(crate::camera::ImageRenderTarget {
+        handle: world.resource_mut::<Assets<Image>>().add(image),
+        scale_factor: world
+            .get::<Camera>(id)
+            .and_then(Camera::target_scaling_factor)
+            .unwrap_or(1.0),
+    });
+    // The implicit UI camera is chosen from window targets. Keep it during the redirect.
+    #[cfg(feature = "bevy_ui")]
+    let added_ui = {
+        use crate::ui::{DefaultUiCamera, IsDefaultUiCamera};
+        let mut cameras = bevy_ecs::system::SystemState::<DefaultUiCamera>::new(world);
+        let add = cameras.get(world).ok().and_then(|camera| camera.get()) == Some(id)
+            && world.get::<IsDefaultUiCamera>(id).is_none();
+        if add {
+            world.entity_mut(id).insert(IsDefaultUiCamera);
+        }
+        add
+    };
+    // Preserve the implicit window origin for point and spot light shadow LOD.
+    use crate::camera::ShadowLodOrigin;
+    let added_origin = world
+        .query_filtered::<Entity, With<ShadowLodOrigin>>()
+        .iter(world)
+        .next()
+        .is_none()
+        && world
+            .query_filtered::<(Entity, &RenderTarget), With<Camera>>()
+            .iter(world)
+            .filter_map(|(entity, target)| {
+                matches!(target, RenderTarget::Window(_)).then_some(entity)
+            })
+            .min()
+            == Some(id);
+    if added_origin {
+        world.entity_mut(id).insert(ShadowLodOrigin);
+    }
+    world.entity_mut(id).insert(temporary.clone());
+    (
+        temporary,
+        Redirect {
+            id,
+            original,
+            added_origin,
+            #[cfg(feature = "bevy_ui")]
+            added_ui,
+        },
+    )
+}
+
+fn advance_capture(world: &mut World) {
+    let Some(mut pending) = world.resource_mut::<Capture>().pending.take() else {
         return;
     };
-    if pending.frames == 0 {
-        if let Some(mut target) = world.get_mut::<RenderTarget>(pending.id) {
-            if target.as_image() == pending.temporary.as_image() {
-                *target = pending.original;
+    let changed = pending.redirect.as_ref().is_some_and(|redirect| {
+        world
+            .get::<RenderTarget>(redirect.id)
+            .and_then(RenderTarget::as_image)
+            != pending.target.as_image()
+    });
+    let mut capture = world.resource_mut::<Capture>();
+    let ticket = capture.ticket;
+    if capture.result.is_none() {
+        if changed {
+            capture.result = Some(Err("Camera target changed during capture".into()));
+        } else if pending.started.elapsed() >= CAPTURE_TIMEOUT {
+            capture.result = Some(Err("Screenshot timed out".into()));
+        } else {
+            pending.frames = pending.frames.saturating_sub(1);
+            if pending.frames == 0 && pending.submitted.is_none() {
+                pending.submitted = Some(request_capture(world, pending.target.clone(), ticket));
+            }
+            world.resource_mut::<Capture>().pending = Some(pending);
+            return;
+        }
+    }
+    if let Some(entity) = pending.submitted {
+        let _ = world.try_despawn(entity);
+    }
+    if let Some(redirect) = pending.redirect {
+        if let Ok(mut camera) = world.get_entity_mut(redirect.id) {
+            if !changed {
+                camera.insert(redirect.original);
+            }
+            if redirect.added_origin {
+                camera.remove::<crate::camera::ShadowLodOrigin>();
+            }
+            #[cfg(feature = "bevy_ui")]
+            if redirect.added_ui {
+                camera.remove::<IsDefaultUiCamera>();
             }
         }
-        return;
     }
-    pending.frames -= 1;
-    if pending.frames == 0 {
-        request_capture(world, pending.temporary.clone(), pending.ticket);
-    }
-    world.resource_mut::<Offscreen>().0 = Some(pending);
 }
 
-fn request_capture(world: &mut World, target: RenderTarget, ticket: u64) {
-    world.spawn(Screenshot(target)).observe(
-        move |event: On<ScreenshotCaptured>, mut capture: ResMut<Capture>| {
-            if capture.ticket != ticket {
-                return;
-            }
-            capture.result = Some((|| {
-                let rgb = event
-                    .image
-                    .clone()
-                    .try_into_dynamic()
-                    .map_err(|e| e.to_string())?
-                    .to_rgb8();
-                let mut bytes = Cursor::new(Vec::new());
-                rgb.write_to(&mut bytes, png_image::ImageFormat::Png)
-                    .map_err(|e| e.to_string())?;
-                Ok((
-                    STANDARD.encode(bytes.into_inner()),
-                    rgb.as_raw().iter().all(|v| *v == 0),
-                ))
-            })());
-        },
-    );
+fn request_capture(world: &mut World, target: RenderTarget, ticket: u64) -> Entity {
+    let start = world
+        .resource::<FrameStats>()
+        .compiling_frames
+        .load(Ordering::Relaxed);
+    world
+        .spawn(Screenshot(target))
+        .observe(
+            move |event: On<ScreenshotCaptured>,
+                  mut capture: ResMut<Capture>,
+                  stats: Res<FrameStats>| {
+                if capture.ticket != ticket {
+                    return;
+                }
+                let Some(job) = capture.pending.as_mut() else {
+                    return;
+                };
+                if job.submitted != Some(event.entity) {
+                    return;
+                }
+                job.submitted = None;
+                // Do not let unrelated shader work consume the client's ten-second timeout.
+                if start != stats.compiling_frames.load(Ordering::Relaxed)
+                    && job.started.elapsed() < CAPTURE_TIMEOUT / 2
+                {
+                    return;
+                }
+                capture.result = Some((|| {
+                    let rgb = event
+                        .image
+                        .clone()
+                        .try_into_dynamic()
+                        .map_err(|e| e.to_string())?
+                        .to_rgb8();
+                    let mut bytes = Cursor::new(Vec::new());
+                    rgb.write_to(&mut bytes, png_image::ImageFormat::Png)
+                        .map_err(|e| e.to_string())?;
+                    Ok((
+                        STANDARD.encode(bytes.into_inner()),
+                        rgb.as_raw().iter().all(|v| *v == 0),
+                    ))
+                })());
+            },
+        )
+        .id()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bevy_ecs::system::RunSystemOnce;
+
+    fn capture_world() -> World {
+        let mut world = World::new();
+        world.init_resource::<Capture>();
+        world.init_resource::<FrameStats>();
+        world.init_resource::<Assets<Image>>();
+        world
+    }
+
+    #[test]
+    fn unavailable_targets_do_not_start_captures() {
+        let mut world = capture_world();
+        let id = world.spawn(Camera::default()).id();
+        let before = world.entity_count();
+        assert!(screenshot(In(None), &mut world).is_err());
+        world
+            .entity_mut(id)
+            .insert(RenderTarget::None { size: UVec2::ONE });
+        assert!(screenshot(In(Some(json!({"entity": id}))), &mut world).is_err());
+        assert_eq!(world.entity_count(), before);
+        assert!(world.resource::<Capture>().pending.is_none());
+    }
+
+    #[test]
+    fn capture_retries_incomplete_frames_and_restores_window_and_ui() {
+        let mut world = capture_world();
+        let id = world.spawn(Camera::default()).id();
+        let reply = screenshot(In(Some(json!({"offscreen":true}))), &mut world).unwrap();
+        assert!(world.get::<RenderTarget>(id).unwrap().as_image().is_some());
+        #[cfg(feature = "bevy_ui")]
+        assert!(world.get::<IsDefaultUiCamera>(id).is_some());
+        assert!(world.get::<crate::camera::ShadowLodOrigin>(id).is_some());
+        for _ in 0..3 {
+            advance_capture(&mut world);
+        }
+        let submitted = |world: &World| {
+            world
+                .resource::<Capture>()
+                .pending
+                .as_ref()
+                .unwrap()
+                .submitted
+                .unwrap()
+        };
+        let first = submitted(&world);
+        world
+            .resource::<FrameStats>()
+            .compiling_frames
+            .fetch_add(1, Ordering::Relaxed);
+        world.trigger(ScreenshotCaptured {
+            entity: first,
+            image: Image::default(),
+        });
+        assert!(world.resource::<Capture>().result.is_none());
+        advance_capture(&mut world);
+        let retry = submitted(&world);
+        assert_ne!(first, retry);
+        world.trigger(ScreenshotCaptured {
+            entity: retry,
+            image: Image::default(),
+        });
+        advance_capture(&mut world);
+        assert!(screenshot(In(Some(reply)), &mut world).unwrap()["png"].is_string());
+        assert!(matches!(
+            world.get::<RenderTarget>(id),
+            Some(RenderTarget::Window(_))
+        ));
+        #[cfg(feature = "bevy_ui")]
+        assert!(world.get::<IsDefaultUiCamera>(id).is_none());
+        assert!(world.get::<crate::camera::ShadowLodOrigin>(id).is_none());
+    }
+
+    #[test]
+    fn interrupted_redirect_preserves_app_changes_and_explicit_markers() {
+        let mut world = capture_world();
+        let id = world
+            .spawn((Camera::default(), crate::camera::ShadowLodOrigin))
+            .id();
+        #[cfg(feature = "bevy_ui")]
+        world.entity_mut(id).insert(IsDefaultUiCamera);
+        let reply = screenshot(In(Some(json!({"offscreen":true}))), &mut world).unwrap();
+        world
+            .entity_mut(id)
+            .insert(RenderTarget::None { size: UVec2::ONE });
+        advance_capture(&mut world);
+        assert!(screenshot(In(Some(reply)), &mut world).is_err());
+        assert!(matches!(
+            world.get::<RenderTarget>(id),
+            Some(RenderTarget::None { .. })
+        ));
+        #[cfg(feature = "bevy_ui")]
+        assert!(world.get::<IsDefaultUiCamera>(id).is_some());
+        assert!(world.get::<crate::camera::ShadowLodOrigin>(id).is_some());
+    }
+
+    #[test]
+    fn late_readback_after_replacement_cannot_complete_the_new_ticket() {
+        use self::std::sync::{mpsc, Mutex};
+        use crate::render::view::screenshot::{
+            trigger_screenshots, CapturedScreenshots, Capturing,
+        };
+        let mut world = capture_world();
+        let (sender, receiver) = mpsc::channel();
+        world.insert_resource(CapturedScreenshots(Arc::new(Mutex::new(receiver))));
+        let image = world.resource_mut::<Assets<Image>>().add(Image::default());
+        world.spawn((Camera::default(), RenderTarget::from(image)));
+        let old = screenshot(In(None), &mut world).unwrap();
+        let first = world
+            .resource::<Capture>()
+            .pending
+            .as_ref()
+            .unwrap()
+            .submitted
+            .unwrap();
+        world.entity_mut(first).insert(Capturing);
+        let current = screenshot(In(None), &mut world).unwrap();
+        sender.send((first, Image::default())).unwrap();
+        world.run_system_once(trigger_screenshots).unwrap();
+        assert!(screenshot(In(Some(old)), &mut world).is_err());
+        assert_eq!(
+            screenshot(In(Some(current.clone())), &mut world).unwrap(),
+            current
+        );
+    }
+
+    #[test]
+    fn timed_out_capture_restores_the_original_target() {
+        let mut world = capture_world();
+        let id = world.spawn(Camera::default()).id();
+        let reply = screenshot(In(Some(json!({"offscreen":true}))), &mut world).unwrap();
+        world
+            .resource_mut::<Capture>()
+            .pending
+            .as_mut()
+            .unwrap()
+            .started -= CAPTURE_TIMEOUT;
+        advance_capture(&mut world);
+        assert!(screenshot(In(Some(reply)), &mut world).is_err());
+        assert!(matches!(
+            world.get::<RenderTarget>(id),
+            Some(RenderTarget::Window(_))
+        ));
+        assert!(world.resource::<Capture>().pending.is_none());
+    }
 
     #[test]
     fn edit_a_named_light_and_reject_duplicate_names() {
@@ -448,9 +749,9 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(TimePlugin)
             .init_resource::<Steps>()
-            .insert_resource(TimeUpdateStrategy::ManualDuration(
-                core::time::Duration::from_millis(20),
-            ))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                20,
+            )))
             .add_systems(First, tick.before(TimeSystems));
         app.update();
         app.world_mut()
@@ -468,7 +769,7 @@ mod tests {
         }
         assert_eq!(
             app.world().resource::<Time<Virtual>>().elapsed() - start,
-            core::time::Duration::from_millis(60)
+            Duration::from_millis(60)
         );
     }
 }

@@ -262,8 +262,14 @@ pub fn trigger_screenshots(
 ) {
     let captured_screenshots = captured_screenshots.lock().unwrap();
     while let Ok((entity, image)) = captured_screenshots.try_recv() {
-        commands.entity(entity).insert(Captured);
-        commands.trigger(ScreenshotCaptured { image, entity });
+        // The requester may have cancelled while the GPU readback was in flight.
+        commands
+            .entity(entity)
+            .queue_silenced(move |mut target: EntityWorldMut| {
+                target
+                    .insert(Captured)
+                    .trigger(|entity| ScreenshotCaptured { image, entity });
+            });
     }
 }
 

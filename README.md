@@ -35,7 +35,7 @@ See the [daylight comparison](docs/swarm/ocak-realism.md) for the fixed views an
 
 Use `ocak_dev` for a native development build that uses `DefaultPlugins`. It serves JSON-RPC on loopback at port 15702. Use `ocak` for shipping builds.
 
-Start the lighting example from the repository root and leave it running.
+Start the lighting example from the repository root and leave it running. On Linux, include the window backend in the features, for example `--features ocak_dev,x11`.
 
 ```sh
 cargo run --example lighting --no-default-features --features ocak_dev
@@ -57,7 +57,7 @@ python ocak/remote.py scale 1
 
 - `query [Component]` returns entity IDs, optional names and registered component names. Use an ID when names repeat. Field values use JSON. Nested fields use Bevy reflection paths.
 - `camera` edits the active camera with the highest order. Use `--entity ID` to choose another. Positions, look-at coordinates and xyzw rotations are local to the parent.
-- `shot FILE` captures the selected camera target, including an existing offscreen image. For a covered window, `shot FILE --offscreen` temporarily renders the camera to an image of the same size. The client retries an all-black window capture this way.
+- `shot FILE` captures the selected camera target, including an existing offscreen image. For a covered window, `shot FILE --offscreen` temporarily renders the camera to an image with the same size, scale and HUD. The first shot may take longer while shaders compile. The client retries an all-black window capture this way.
 - `pause` freezes virtual time. `step N` schedules N rendered-loop updates with virtual time running, then pauses it. Systems that ignore virtual time still run. `scale FACTOR` resumes at the requested speed.
 - `spawn models/torus/torus.gltf --position 0 1 0` starts loading scene zero from the asset directory and returns its root entity ID. Use `despawn ID` to remove it.
 - `stats` reports real frame milliseconds, live entities, GPU pass milliseconds where timestamps are available, and draw submissions through Bevy's tracked render passes. A multidraw counts once. Direct wgpu commands bypass the counter.
