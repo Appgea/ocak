@@ -23,6 +23,9 @@ bevy = { path = "../..", version = "0.20.1", default-features = false, features 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+bevy = { path = "../..", version = "0.20.1", default-features = false, features = ["x11"] }
+
 # The playable starter lives with the other examples. Run it with:
 #   cargo run -p ocak_game --release --example ocak_starter
 [[example]]
