@@ -123,24 +123,40 @@ fn query(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
     let filter = params["component"].as_str();
     let registry = world.resource::<AppTypeRegistry>().clone();
     let registry = registry.read();
+    // A component list belongs to an archetype. Resolve its reflected names and
+    // filter once, without caching across edits or changing the query's order.
+    let components: Vec<_> = world
+        .archetypes()
+        .iter()
+        .map(|archetype| {
+            if archetype.is_empty() {
+                return None;
+            }
+            let names: Vec<_> = archetype
+                .iter_components()
+                .filter_map(|id| {
+                    let info = world.components().get_info(id)?;
+                    registry
+                        .get(info.type_id()?)
+                        .map(|r| r.type_info().type_path_table().short_path())
+                })
+                .collect();
+            filter.is_none_or(|f| names.contains(&f)).then_some(names)
+        })
+        .collect();
     let mut rows = Vec::new();
     for (entity, name) in world.query::<(Entity, Option<&Name>)>().iter(world) {
-        let components: Vec<_> = world
-            .inspect_entity(entity)
-            .map_err(BrpError::internal)?
-            .filter_map(|(_, info)| {
-                registry
-                    .get(info.type_id()?)
-                    .map(|r| r.type_info().type_path_table().short_path())
-            })
-            .collect();
-        if filter.is_none_or(|f| components.contains(&f)) {
+        let location = world
+            .entities()
+            .get_spawned(entity)
+            .map_err(BrpError::internal)?;
+        if let Some(components) = &components[location.archetype_id.index()] {
             rows.push(
                 json!({"entity":entity,"name":name.map(Name::as_str),"components":components}),
             );
         }
     }
-    Ok(json!(rows))
+    Ok(Value::Array(rows))
 }
 
 fn set(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
@@ -723,6 +739,39 @@ mod tests {
             Some(RenderTarget::Window(_))
         ));
         assert!(world.resource::<Capture>().pending.is_none());
+    }
+
+    #[test]
+    fn component_filter_follows_edits_and_keeps_each_name() {
+        let mut app = App::new();
+        app.register_type::<DirectionalLight>();
+        let world = app.world_mut();
+        let left = world
+            .spawn((Name::new("Left"), DirectionalLight::default()))
+            .id();
+        let right = world
+            .spawn((Name::new("Right"), DirectionalLight::default()))
+            .id();
+        world.spawn(Name::new("Other"));
+        let filter = json!({"component": "DirectionalLight"});
+        let rows = query(In(Some(filter.clone())), world).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (entity, name) in [(left, "Left"), (right, "Right")] {
+            let row = rows
+                .iter()
+                .find(|row| row["entity"] == json!(entity))
+                .unwrap();
+            assert_eq!(row["name"], name);
+            assert!(row["components"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("DirectionalLight")));
+        }
+        world.entity_mut(left).remove::<DirectionalLight>();
+        let changed = query(In(Some(filter)), world).unwrap();
+        assert_eq!(changed.as_array().unwrap().len(), 1);
+        assert_eq!(changed[0]["entity"], json!(right));
     }
 
     #[test]
