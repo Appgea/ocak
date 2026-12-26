@@ -304,8 +304,7 @@ fn handle_menu_commands(
                 stats.0 = StatsSave::default();
                 events.write(GameEvent::StartGame);
             }
-            MenuCommand::Continue => {
-                events.write(GameEvent::StartGame);
+            MenuCommand::Continue | MenuCommand::LoadGame => {
                 load.write(LoadRequest(SaveSlot::Quick));
             }
             MenuCommand::Resume => {
@@ -313,10 +312,6 @@ fn handle_menu_commands(
             }
             MenuCommand::SaveGame => {
                 save.write(SaveRequest(SaveSlot::Quick));
-            }
-            MenuCommand::LoadGame => {
-                load.write(LoadRequest(SaveSlot::Quick));
-                events.write(GameEvent::Resume);
             }
             MenuCommand::QuitToMenu => {
                 events.write(GameEvent::QuitToMenu);
@@ -331,6 +326,8 @@ fn handle_menu_commands(
 fn handle_save_load(
     mut saves: MessageReader<SaveRequest>,
     mut loads: MessageReader<LoadRequest>,
+    mut menu: MessageReader<MenuCommand>,
+    mut events: MessageWriter<GameEvent>,
     dir: Res<DataDir>,
     mut toast: ResMut<Toast>,
     mut stats: ResMut<PlayStats>,
@@ -348,19 +345,36 @@ fn handle_save_load(
             }
         }
     }
+    // Only the menu asks to start or resume. An ordinary load request keeps the current state.
+    let mut after_load = menu.read().filter_map(|command| match command {
+        MenuCommand::Continue => Some(GameEvent::StartGame),
+        MenuCommand::LoadGame => Some(GameEvent::Resume),
+        _ => None,
+    }).last();
     for LoadRequest(slot) in loads.read() {
         match SaveData::load(&dir.0, *slot) {
             Ok(data) => {
+                if players.is_empty() || cameras.is_empty() {
+                    toast.show("Game not ready to load");
+                    continue;
+                }
                 for (mut state, mut facing) in &mut players {
                     for mut rig in &mut cameras {
                         apply_save(&data, &mut state, &mut facing, &mut rig, &mut stats.0);
                     }
                 }
+                if *slot == SaveSlot::Quick && let Some(event) = after_load.take() {
+                    events.write(event);
+                }
                 toast.show("Game loaded");
             }
             Err(e) => {
                 warn!("load failed: {e}");
-                toast.show("No save to load");
+                toast.show(match e {
+                    settings::FileError::TooNew { .. } => "This save needs a newer game version",
+                    settings::FileError::Parse(_) => "Could not read the save",
+                    settings::FileError::Io(_) => "No save to load",
+                });
             }
         }
     }
@@ -392,6 +406,7 @@ fn persist_settings(
     time: Res<Time<Real>>,
     settings: Res<Settings>,
     dir: Res<DataDir>,
+    exit: MessageReader<AppExit>,
     mut pending: Local<Option<f32>>,
     mut first: Local<bool>,
 ) {
@@ -405,11 +420,115 @@ fn persist_settings(
     }
     if let Some(left) = pending.as_mut() {
         *left -= time.delta_secs();
-        if *left <= 0.0 {
+        if *left <= 0.0 || !exit.is_empty() {
             if let Err(e) = settings.save(&dir.0) {
                 warn!("settings not saved: {e}");
             }
             *pending = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod menu_file_tests {
+    use super::*;
+    use std::{fs, time::Duration};
+
+    fn menu(name: &str, state: GameState) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ocak_menu_{name}_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(state)
+            .insert_resource(DataDir(dir.clone()))
+            .init_resource::<Time<Real>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ActionState>()
+            .init_resource::<Settings>()
+            .init_resource::<MenuView>()
+            .init_resource::<Toast>()
+            .init_resource::<SpawnPoint>()
+            .init_resource::<PlayStats>()
+            .add_message::<GameEvent>()
+            .add_message::<MenuCommand>()
+            .add_message::<SaveRequest>()
+            .add_message::<LoadRequest>()
+            .add_systems(Update, (
+                state::apply_events,
+                ui::sync_menu_with_state.run_if(state_changed::<GameState>),
+                ui::menu_input.run_if(menu_visible),
+                handle_menu_commands,
+                handle_save_load,
+                persist_settings,
+            ).chain());
+        app.world_mut().spawn(PlayerBundle::default());
+        app.world_mut().spawn(OrbitCamera::default());
+        app.update();
+        (app, dir)
+    }
+
+    #[test]
+    fn choosing_new_game_does_not_save_unedited_controls() {
+        let (mut app, dir) = menu("new_game", GameState::Menu);
+        app.world_mut().resource_mut::<ActionState>().set(Action::MenuConfirm, 1.0);
+        app.update();
+        app.world_mut().resource_mut::<ActionState>().begin_frame();
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs(1));
+        app.update();
+        app.update();
+        assert_eq!(*app.world().resource::<State<GameState>>().get(), GameState::Playing);
+        assert!(!dir.join(settings::SETTINGS_FILE).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_real_slider_edit_is_saved_after_the_delay() {
+        let (mut app, dir) = menu("slider", GameState::Menu);
+        app.world_mut().resource_mut::<MenuView>().model = Some(menu::MenuModel::new(menu::MenuPage::Settings, false));
+        app.world_mut().resource_mut::<ActionState>().set(Action::MenuLeft, 1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Settings>().master, 0.7);
+        assert!(!dir.join(settings::SETTINGS_FILE).exists());
+        app.world_mut().resource_mut::<ActionState>().begin_frame();
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_millis(450));
+        app.update();
+        assert_eq!(Settings::load(&dir).0.master, 0.7);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quitting_during_the_save_delay_keeps_the_last_edit() {
+        let (mut app, dir) = menu("quit", GameState::Menu);
+        app.world_mut().resource_mut::<Settings>().master = 0.3;
+        app.update();
+        assert!(!dir.join(settings::SETTINGS_FILE).exists());
+        app.world_mut().resource_mut::<Settings>().master = 0.25;
+        app.world_mut().write_message(MenuCommand::QuitApp);
+        app.update();
+        assert_eq!(Settings::load(&dir).0.master, 0.25);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_successful_menu_load_resumes_play() {
+        for (start, command) in [(GameState::Menu, MenuCommand::Continue), (GameState::Paused, MenuCommand::LoadGame)] {
+            let (mut app, dir) = menu(&format!("load_{start:?}"), start);
+            fs::write(dir.join(SaveSlot::Quick.file_name()), b"broken").unwrap();
+            let load = |app: &mut App| {
+                app.world_mut().write_message(command);
+                for _ in 0..3 {
+                    app.update();
+                }
+                *app.world().resource::<State<GameState>>().get()
+            };
+            assert_eq!(load(&mut app), start);
+            let mut save = SaveData::default();
+            save.stats.jumps = 7;
+            save.save(&dir, SaveSlot::Quick).unwrap();
+            assert_eq!(load(&mut app), GameState::Playing);
+            assert_eq!(app.world().resource::<PlayStats>().0.jumps, 7);
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }

@@ -241,11 +241,11 @@ pub fn menu_input(
         changed = true;
     }
     if actions.just_pressed(Action::MenuLeft) {
-        settings_changed |= model.adjust(-1, &mut settings);
+        settings_changed |= model.adjust(-1, settings.bypass_change_detection());
         changed = true;
     }
     if actions.just_pressed(Action::MenuRight) {
-        settings_changed |= model.adjust(1, &mut settings);
+        settings_changed |= model.adjust(1, settings.bypass_change_detection());
         changed = true;
     }
 
@@ -275,14 +275,14 @@ pub fn menu_input(
 
     let confirm = actions.just_pressed(Action::MenuConfirm) || click == Some(1);
     if confirm {
-        let (command, changed_settings) = model.confirm(&mut settings);
+        let (command, changed_settings) = model.confirm(settings.bypass_change_detection());
         settings_changed |= changed_settings;
         changed = true;
         if let Some(command) = command {
             commands_out.write(command);
         }
     } else if click == Some(-1) {
-        settings_changed |= model.adjust(-1, &mut settings);
+        settings_changed |= model.adjust(-1, settings.bypass_change_detection());
         changed = true;
     }
 
@@ -302,6 +302,10 @@ pub fn menu_input(
         changed = true;
     }
 
+    // Merely opening a page or starting a game must not schedule a settings write.
+    if settings_changed {
+        settings.set_changed();
+    }
     if changed || settings_changed {
         view.dirty = true;
     }
