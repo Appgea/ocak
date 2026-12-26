@@ -11,8 +11,12 @@ pub fn two_bone(hip: Vec3, ankle: Vec3, pole: Vec3, upper: f32, lower: f32) -> (
         return (hip + (pole - hip).normalize_or(Vec3::Z) * upper, hip);
     }
     let along = (upper * upper - lower * lower + d * d) / (2.0 * d);
-    let bend =
-        ((pole - hip) - axis * (pole - hip).dot(axis)).normalize_or(axis.any_orthonormal_vector());
+    // Subtracting a nearly parallel projection can leave roundoff along the leg.
+    // Use the bend plane so the knee offset stays perpendicular to the leg.
+    let bend = delta
+        .cross(pole - hip)
+        .cross(axis)
+        .normalize_or(axis.any_orthonormal_vector());
     let height = (upper * upper - along * along).max(0.0).sqrt();
     (hip + axis * along + bend * height, hip + axis * d)
 }
@@ -163,6 +167,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn bones_keep_length_as_the_pole_crosses_an_oblique_leg() {
+        let hip = Vec3::new(0.5, 1.0, -0.5);
+        let leg = Vec3::new(0.25, -0.25, 0.25);
+        let sideways = Vec3::new(1.0, 1.0, 0.0);
+        let target = hip + leg;
+        for offset in [0.0, 1e-6, -1e-6, 0.1, -0.1] {
+            let pole = hip + leg * 0.5 + sideways * offset;
+            for (a, b) in [(0.5, 0.5), (0.4, 0.5)] {
+                let (knee, foot) = two_bone(hip, target, pole, a, b);
+                let upper = hip.distance(knee);
+                let lower = knee.distance(foot);
+                assert!((upper - a).abs() < 1e-5, "{offset}: {upper}, {lower}");
+                assert!((lower - b).abs() < 1e-5, "{offset}: {upper}, {lower}");
+                assert!(target.distance(foot) < 1e-5);
+                if offset != 0.0 {
+                    assert!((knee - hip).dot(sideways) * offset > 0.0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn query_normalizes_units_and_breaks_ties() {
         let row = |x, y| {
