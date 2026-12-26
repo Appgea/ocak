@@ -1331,11 +1331,67 @@ impl Image {
         UVec2::new(self.width(), self.height())
     }
 
+    /// Distance in pixels between layers of the base level.
+    fn base_layer_stride(&self) -> usize {
+        let desc = &self.texture_descriptor;
+        let mut stride = desc.size.width as usize * desc.size.height as usize;
+        if desc.dimension == TextureDimension::D2 && self.data_order == TextureDataOrder::LayerMajor
+        {
+            for level in 1..desc.mip_level_count {
+                let size = desc.size.mip_level_size(level, desc.dimension);
+                stride += size.width as usize * size.height as usize;
+            }
+        }
+        stride
+    }
+
+    fn base_level_only(&mut self) {
+        if self.texture_descriptor.mip_level_count > 1 {
+            self.texture_descriptor.mip_level_count = 1;
+            if let Some(view) = &mut self.texture_view_descriptor {
+                view.base_mip_level = 0;
+                view.mip_level_count = None;
+            }
+        }
+    }
+
+    /// The smaller images belong to the old shape. Keep each layer's pixels together.
+    fn discard_mipmaps(&mut self) {
+        if self.texture_descriptor.mip_level_count <= 1 {
+            return;
+        }
+        let Ok(bytes) = self.texture_descriptor.format.pixel_size() else {
+            return;
+        };
+        let stride = self.base_layer_stride() * bytes;
+        let size = self.texture_descriptor.size;
+        let base = size.width as usize * size.height as usize * bytes;
+        let layers = size.depth_or_array_layers as usize;
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        if stride != base && data.len() >= stride * layers {
+            for layer in 1..layers {
+                let from = stride * layer;
+                data.copy_within(from..from + base, base * layer);
+            }
+        }
+        data.truncate(base * layers);
+        self.base_level_only();
+    }
+
     /// Resizes the image to the new size, by removing information or appending 0 to the `data`.
     /// Does not properly scale the contents of the image.
     ///
     /// If you need to keep pixel data intact, use [`Image::resize_in_place`].
+    /// Changing shape drops precomputed mipmaps for uncompressed CPU images.
     pub fn resize(&mut self, size: Extent3d) {
+        if self.texture_descriptor.mip_level_count > 1 {
+            if self.texture_descriptor.size == size {
+                return;
+            }
+            self.discard_mipmaps();
+        }
         self.texture_descriptor.size = size;
         if let Some(ref mut data) = self.data
             && let Ok(pixel_size) = self.texture_descriptor.format.pixel_size()
@@ -1346,6 +1402,7 @@ impl Image {
 
     /// Changes the `size` if the total number of data elements (pixels) remains the same.
     /// If not, returns [`TextureReinterpretationError::IncompatibleSizes`].
+    /// Changing shape drops precomputed mipmaps for uncompressed CPU images.
     pub fn reinterpret_size(
         &mut self,
         new_size: Extent3d,
@@ -1357,7 +1414,10 @@ impl Image {
             });
         }
 
-        self.texture_descriptor.size = new_size;
+        if self.texture_descriptor.size != new_size {
+            self.discard_mipmaps();
+            self.texture_descriptor.size = new_size;
+        }
         Ok(())
     }
 
@@ -1365,10 +1425,15 @@ impl Image {
     /// When growing, the new space is filled with 0. When shrinking, the image is clipped.
     ///
     /// For faster resizing when keeping pixel data intact is not important, use [`Image::resize`].
+    /// Changing shape drops precomputed mipmaps for uncompressed CPU images.
     pub fn resize_in_place(&mut self, new_size: Extent3d) {
         if let Ok(pixel_size) = self.texture_descriptor.format.pixel_size() {
             let old_size = self.texture_descriptor.size;
+            if old_size == new_size && self.data.is_some() {
+                return;
+            }
             let byte_len = pixel_size * pixel_count(new_size);
+            let old_layer_stride = self.base_layer_stride() * pixel_size;
             self.texture_descriptor.size = new_size;
 
             let Some(ref mut data) = self.data else {
@@ -1385,7 +1450,6 @@ impl Image {
                 .min(new_size.depth_or_array_layers) as usize;
 
             let old_row_stride = old_size.width as usize * pixel_size;
-            let old_layer_stride = old_size.height as usize * old_row_stride;
 
             let new_row_stride = new_size.width as usize * pixel_size;
             let new_layer_stride = new_size.height as usize * new_row_stride;
@@ -1403,6 +1467,7 @@ impl Image {
             }
 
             self.data = Some(new);
+            self.base_level_only();
         }
     }
 
@@ -1460,7 +1525,10 @@ impl Image {
     ) -> Result<Image, TextureReinterpretationError> {
         // In a texture 2d array, there must be at least 2 textures or else a render validation
         // error will be thrown.
-        if rows * columns < 2 {
+        let layers = rows
+            .checked_mul(columns)
+            .ok_or(TextureReinterpretationError::InvalidLayerCount)?;
+        if layers < 2 {
             return Err(TextureReinterpretationError::NotEnoughLayers);
         }
         // Must be a grid image, and the image height and width must be divisible by the rows and columns.
@@ -1492,7 +1560,6 @@ impl Image {
         let tiles_x = columns as usize;
         let tiles_y = rows as usize;
         let image_width = self.width() as usize;
-        let total_tiles = tiles_x * tiles_y;
 
         let new_data = match &self.data {
             Some(pixels) => {
@@ -1535,7 +1602,7 @@ impl Image {
                 size: Extent3d {
                     width: tile_width,
                     height: tile_height,
-                    depth_or_array_layers: total_tiles as u32,
+                    depth_or_array_layers: layers,
                 },
                 ..self.texture_descriptor.clone()
             },
@@ -1544,12 +1611,8 @@ impl Image {
             asset_usage: self.asset_usage,
             copy_on_resize: self.copy_on_resize,
         };
-        if new_image.data.is_some() && new_image.texture_descriptor.mip_level_count > 1 {
-            new_image.texture_descriptor.mip_level_count = 1;
-            if let Some(view) = &mut new_image.texture_view_descriptor {
-                view.base_mip_level = 0;
-                view.mip_level_count = None;
-            }
+        if new_image.data.is_some() {
+            new_image.base_level_only();
         }
 
         Ok(new_image)
@@ -1754,20 +1817,12 @@ impl Image {
                         z: coords.z,
                     });
                 }
-                let mut stride = width as usize * height as usize;
-                if coords.z != 0
-                    && self.texture_descriptor.dimension == TextureDimension::D2
-                    && self.data_order == TextureDataOrder::LayerMajor
-                {
-                    for level in 1..self.texture_descriptor.mip_level_count {
-                        let size = self
-                            .texture_descriptor
-                            .size
-                            .mip_level_size(level, TextureDimension::D2);
-                        stride += size.width as usize * size.height as usize;
-                    }
-                }
-                coords.z as usize * stride + coords.y as usize * width as usize + coords.x as usize
+                let layer_start = if coords.z == 0 {
+                    0
+                } else {
+                    coords.z as usize * self.base_layer_stride()
+                };
+                layer_start + coords.y as usize * width as usize + coords.x as usize
             }
             TextureDimension::D1 => {
                 if coords.x >= width {
@@ -2736,6 +2791,80 @@ mod test {
             pixels[start..start + 4].fill(255);
             assert_eq!(image.data.unwrap(), pixels);
         }
+    }
+
+    fn terrain(order: TextureDataOrder) -> Image {
+        let mut image = Image::new_uninit(
+            UVec3::new(2, 2, 2).to_extents(),
+            TextureDimension::D2,
+            TextureFormat::R8Unorm,
+            RenderAssetUsages::all(),
+        );
+        image.texture_descriptor.mip_level_count = 2;
+        image.texture_view_descriptor = Some(TextureViewDescriptor {
+            base_mip_level: 1,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        image.data_order = order;
+        image.data = Some(match order {
+            TextureDataOrder::LayerMajor => vec![1, 2, 3, 4, 99, 5, 6, 7, 8, 77],
+            TextureDataOrder::MipMajor => vec![1, 2, 3, 4, 5, 6, 7, 8, 99, 77],
+        });
+        image
+    }
+
+    #[test]
+    fn resize_in_place_keeps_each_terrain_layer_and_does_not_expose_missing_levels() {
+        for order in [TextureDataOrder::LayerMajor, TextureDataOrder::MipMajor] {
+            let mut image = terrain(order);
+            image.resize_in_place(UVec3::new(3, 2, 2).to_extents());
+            assert_eq!(image.data.unwrap(), [1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8, 0]);
+            assert_eq!(image.texture_descriptor.mip_level_count, 1);
+            let view = image.texture_view_descriptor.unwrap();
+            assert_eq!(view.base_mip_level, 0);
+            assert_eq!(view.mip_level_count, None);
+        }
+    }
+
+    #[test]
+    fn reshaping_terrain_does_not_move_mips_into_the_picture() {
+        for order in [TextureDataOrder::LayerMajor, TextureDataOrder::MipMajor] {
+            let mut image = terrain(order);
+            image
+                .reinterpret_size(UVec3::new(2, 4, 1).to_extents())
+                .unwrap();
+            assert_eq!(image.data.unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(image.texture_descriptor.mip_level_count, 1);
+
+            let mut image = terrain(order);
+            image.resize(UVec3::new(2, 3, 2).to_extents());
+            assert_eq!(image.data.unwrap(), [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]);
+            assert_eq!(image.texture_descriptor.mip_level_count, 1);
+        }
+    }
+
+    #[test]
+    fn unchanged_terrain_keeps_its_levels() {
+        let mut image = terrain(TextureDataOrder::LayerMajor);
+        let before = image.data.clone();
+        let size = image.texture_descriptor.size;
+        image.resize_in_place(size);
+        image.resize(size);
+        image.reinterpret_size(size).unwrap();
+        assert_eq!(image.texture_descriptor.mip_level_count, 2);
+        assert_eq!(image.data, before);
+    }
+
+    #[test]
+    fn stacked_terrain_uses_only_the_base_level_of_the_strip() {
+        let mut strip = terrain(TextureDataOrder::LayerMajor);
+        strip.texture_descriptor.size = UVec3::new(2, 4, 1).to_extents();
+        strip.data = Some((1..=10).collect());
+        strip.reinterpret_stacked_2d_as_array(2).unwrap();
+        assert_eq!(strip.pixel_bytes(UVec3::new(0, 0, 1)).unwrap(), &[5]);
+        assert_eq!(strip.data.unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(strip.texture_descriptor.mip_level_count, 1);
     }
 
     #[test]

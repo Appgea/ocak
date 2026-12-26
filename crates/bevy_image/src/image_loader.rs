@@ -129,6 +129,49 @@ pub enum ImageArrayLayout {
     },
 }
 
+impl ImageArrayLayout {
+    fn apply(self, mut image: Image) -> Result<Image, TextureReinterpretationError> {
+        let height = image.height();
+        let rows = |pixels| {
+            if pixels == 0 || !height.is_multiple_of(pixels) {
+                return Err(
+                    TextureReinterpretationError::GridHeightNotDivisibleByTileHeight {
+                        height,
+                        tile_count_y: pixels,
+                    },
+                );
+            }
+            Ok(height / pixels)
+        };
+        match self {
+            Self::RowCount { rows } => image.reinterpret_stacked_2d_as_array(rows)?,
+            Self::RowHeight { pixels } => image.reinterpret_stacked_2d_as_array(rows(pixels)?)?,
+            Self::GridCount { columns, rows } => {
+                return image.create_stacked_array_from_2d_grid(rows, columns)
+            }
+            Self::GridSize {
+                tile_width_pixels,
+                tile_height_pixels,
+            } => {
+                let width = image.width();
+                if tile_width_pixels == 0 || !width.is_multiple_of(tile_width_pixels) {
+                    return Err(
+                        TextureReinterpretationError::GridWidthNotDivisibleByTileWidth {
+                            width,
+                            tile_count_x: tile_width_pixels,
+                        },
+                    );
+                }
+                return image.create_stacked_array_from_2d_grid(
+                    rows(tile_height_pixels)?,
+                    width / tile_width_pixels,
+                );
+            }
+        }
+        Ok(image)
+    }
+}
+
 /// Settings for loading an [`Image`] using an [`ImageLoader`].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ImageLoaderSettings {
@@ -257,27 +300,7 @@ impl AssetLoader for ImageLoader {
         }
 
         if let Some(array_layout) = settings.array_layout {
-            let image = match array_layout {
-                ImageArrayLayout::RowCount { rows } => {
-                    image.reinterpret_stacked_2d_as_array(rows)?;
-                    image
-                }
-                ImageArrayLayout::RowHeight { pixels } => {
-                    image.reinterpret_stacked_2d_as_array(image.height() / pixels)?;
-                    image
-                }
-                ImageArrayLayout::GridCount { columns, rows } => {
-                    image.create_stacked_array_from_2d_grid(rows, columns)?
-                }
-                ImageArrayLayout::GridSize {
-                    tile_width_pixels,
-                    tile_height_pixels,
-                } => image.create_stacked_array_from_2d_grid(
-                    image.height() / tile_height_pixels,
-                    image.width() / tile_width_pixels,
-                )?,
-            };
-            return Ok(image);
+            return Ok(array_layout.apply(image)?);
         }
         Ok(image)
     }
@@ -297,7 +320,51 @@ pub struct FileTextureError {
 
 #[cfg(test)]
 mod tests {
-    use super::ImageLoaderSettings;
+    use super::{ImageArrayLayout, ImageLoaderSettings};
+    use crate::{Image, ToExtents};
+
+    #[test]
+    fn split_sprite_strips_only_at_exact_frame_boundaries() {
+        let mut sheet = Image::default();
+        sheet.resize(bevy_math::UVec2::new(168, 24).to_extents());
+        let grid = |width, height| {
+            ImageArrayLayout::GridSize {
+                tile_width_pixels: width,
+                tile_height_pixels: height,
+            }
+            .apply(sheet.clone())
+        };
+        let frames = grid(24, 24).unwrap();
+        assert_eq!(frames.width(), 24);
+        assert_eq!(frames.texture_descriptor.size.depth_or_array_layers, 7);
+        // Rounding 168 / 25 down to six would silently give the artist 28px frames.
+        assert!(grid(25, 24).is_err());
+        assert!(grid(24, 11).is_err());
+        assert!(ImageArrayLayout::RowHeight { pixels: 11 }
+            .apply(sheet)
+            .is_err());
+    }
+
+    #[test]
+    fn empty_frame_sizes_are_reported_without_dividing_by_zero() {
+        for layout in [
+            ImageArrayLayout::RowHeight { pixels: 0 },
+            ImageArrayLayout::GridSize {
+                tile_width_pixels: 0,
+                tile_height_pixels: 2,
+            },
+            ImageArrayLayout::GridSize {
+                tile_width_pixels: 2,
+                tile_height_pixels: 0,
+            },
+            ImageArrayLayout::GridCount {
+                rows: 65536,
+                columns: 65536,
+            },
+        ] {
+            assert!(layout.apply(Image::default()).is_err());
+        }
+    }
 
     #[test]
     fn missing_expand_grayscale_defaults_to_true() {
