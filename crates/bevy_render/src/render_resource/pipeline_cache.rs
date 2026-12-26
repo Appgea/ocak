@@ -344,7 +344,7 @@ impl PipelineCache {
             let disk = disk.clone();
             // Serialization may block on the GPU, so it goes to a thread.
             std::thread::spawn(move || {
-                disk.save();
+                disk.save_in_background();
             });
         }
     }
@@ -1321,6 +1321,33 @@ mod pipeline_cache_disk_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn saving_does_not_replace_another_players_open_file() {
+        use std::io::Write;
+        let Some((device, adapter_info)) = vulkan_device() else {
+            eprintln!("no adapter with Features::PIPELINE_CACHE; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ocak_two_players_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let load = || load_from(&device, &adapter_info, dir.clone()).unwrap();
+        let disk = load();
+        let mut name = disk.path.clone().into_os_string();
+        name.push(".tmp");
+        let mut other = std::fs::File::create_new(&name).unwrap();
+        other.write_all(b"first game").unwrap();
+
+        let saved = disk.save();
+        other.write_all(b" still saving").unwrap();
+        drop(other);
+        let kept = std::fs::read(&name);
+        let usable = load().loaded();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(saved.is_some());
+        assert!(usable, "the second game's cache must still load");
+        assert_eq!(kept.unwrap(), b"first game still saving");
+    }
+
     /// A failed write must leave the old file exactly as it was, and must not
     /// rename a half-written temporary file over it.
     #[test]
@@ -1336,7 +1363,8 @@ mod pipeline_cache_disk_tests {
         let old = b"the old cache file".to_vec();
         std::fs::write(&path, &old).unwrap();
         // Make the write fail: the temporary file's name is taken by a folder.
-        std::fs::create_dir(dir.join(format!("{key}.tmp"))).unwrap();
+        let blocked = dir.join(format!("{key}.tmp"));
+        std::fs::create_dir(&blocked).unwrap();
         // SAFETY: test-only, no data is handed to the driver.
         let cache = unsafe {
             device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
@@ -1351,13 +1379,17 @@ mod pipeline_cache_disk_tests {
             // Differ from what get_data returns, so a write is attempted.
             Some(b"not the same".to_vec()),
         );
-        let saved = disk.save();
+        let saved = disk.save_at(&blocked, |_| ());
         assert!(saved.is_none(), "the write must fail");
+        assert!(blocked.is_dir());
         assert_eq!(
             std::fs::read(&path).unwrap(),
             old,
             "the old file must survive"
         );
+        disk.save_in_background();
+        assert_ne!(std::fs::read(&path).unwrap(), old, "a retry can publish");
+        assert!(disk.save().is_none(), "unchanged bytes should not be written");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

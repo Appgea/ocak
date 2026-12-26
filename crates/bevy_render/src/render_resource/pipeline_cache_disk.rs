@@ -8,7 +8,9 @@ use crate::{renderer::RenderDevice, RenderAdapterInfo};
 use alloc::{sync::Arc, vec::Vec};
 use bevy_log::debug;
 use core::time::Duration;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// The folder for the pipeline cache file is given by the game through this
@@ -29,6 +31,7 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// What goes into the file: our checksum, then the cache bytes.
+#[cfg(test)]
 fn file_bytes(data: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(data.len() + 8);
     bytes.extend_from_slice(&fnv1a64(data).to_le_bytes());
@@ -38,9 +41,13 @@ fn file_bytes(data: &[u8]) -> Vec<u8> {
 
 /// The cache bytes of a file. Without a checksum, or with a wrong one, the
 /// file is garbage and counts as no file.
-fn read_data(file: &[u8]) -> Option<Vec<u8>> {
+fn read_data(mut file: Vec<u8>) -> Option<Vec<u8>> {
     let (sum, data) = file.split_at_checked(8)?;
-    (sum == fnv1a64(data).to_le_bytes()).then(|| data.to_vec())
+    if sum != fnv1a64(data).to_le_bytes() {
+        return None;
+    }
+    file.drain(..8);
+    Some(file)
 }
 
 /// A wgpu pipeline cache backed by one file on disk.
@@ -86,39 +93,55 @@ impl DiskPipelineCache {
     /// Runs on the calling thread; spawn a thread for it if `get_data` could
     /// block on the GPU.
     pub fn save(&self) -> Option<Vec<u8>> {
-        let Some(data) = self.cache.get_data() else {
-            return None;
-        };
-        if self.last.lock().unwrap().as_deref() == Some(data.as_slice()) {
-            return None; // Nothing new; leave the file alone.
-        }
-        let bytes = file_bytes(&data);
-        // The folder may not exist yet.
-        let _ = std::fs::create_dir_all(self.path.parent().unwrap_or(PathBuf::from(".").as_path()));
-        let mut temp = self.path.clone().into_os_string();
-        temp.push(".tmp");
-        let temp = PathBuf::from(temp);
-        // Rename only after a successful write: a full disk must not replace
-        // a good file with a cut-off one.
-        match std::fs::write(&temp, &bytes) {
-            Ok(()) => match std::fs::rename(&temp, &self.path) {
-                Ok(()) => {
-                    *self.last.lock().unwrap() = Some(data.clone());
-                    Some(data)
-                }
-                Err(err) => {
-                    let _ = std::fs::remove_file(&temp);
-                    debug!("pipeline cache: could not rename cache file: {err:?}");
-                    None
-                }
-            },
-            Err(err) => {
-                let _ = std::fs::remove_file(&temp);
-                debug!("pipeline cache: could not write cache file: {err:?}");
-                None
-            }
-        }
+        self.save_at(&self.temp_path(), <[u8]>::to_vec)
     }
+
+    /// The automatic save has no caller waiting for a copy of the driver's bytes.
+    pub(super) fn save_in_background(&self) {
+        self.save_at(&self.temp_path(), |_| ());
+    }
+
+    fn temp_path(&self) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut path = self.path.clone().into_os_string();
+        path.push(format!(".{}.{id}.tmp", std::process::id()));
+        path.into()
+    }
+
+    pub(super) fn save_at<T>(&self, temp: &Path, saved: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        // Keep clones in order, including capturing the driver's snapshot.
+        let mut last = self.last.lock().unwrap();
+        let data = self.cache.get_data()?;
+        if last.as_deref() == Some(data.as_slice()) {
+            return None;
+        }
+        if let Err(err) = write_cache(&self.path, temp, &data) {
+            debug!("pipeline cache: could not save cache file: {err:?}");
+            return None;
+        }
+        let result = saved(&data);
+        *last = Some(data);
+        Some(result)
+    }
+}
+
+fn write_cache(path: &Path, temp: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // A different player may still have its temporary file open. Never truncate
+    // or remove a name we did not create, even after a crash and a reused PID.
+    let mut file = std::fs::File::create_new(temp)?;
+    let written = file
+        .write_all(&fnv1a64(data).to_le_bytes())
+        .and_then(|()| file.write_all(data));
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 /// Reads the cache file named by [`wgpu::util::pipeline_cache_key`] and hands
@@ -156,8 +179,7 @@ pub(crate) fn load_from(
     };
     let path = dir.join(key);
     // A missing, cut-off or random-bytes file behaves like no file at all.
-    let file = std::fs::read(&path).ok();
-    let data = file.as_deref().and_then(read_data);
+    let data = std::fs::read(&path).ok().and_then(read_data);
     debug!(
         "pipeline cache: {} bytes from {:?}",
         data.as_ref().map_or(0, Vec::len),
@@ -197,10 +219,14 @@ mod tests {
         let good = file_bytes(&data);
         let mut flipped = good.clone();
         flipped[100] ^= 0xff;
-        assert!(read_data(&flipped).is_none());
-        // The same bytes with a matching checksum load again.
-        assert_eq!(read_data(&good).as_deref(), Some(data.as_slice()));
-        // A file shorter than the 8-byte checksum is no file too.
-        assert!(read_data(&good[..9]).is_none());
+        assert!(read_data(flipped).is_none());
+        assert!(read_data(good[..7].to_vec()).is_none());
+        assert!(read_data(good[..9].to_vec()).is_none());
+
+        // The validated payload reuses the allocation that held the file.
+        let buffer = good.as_ptr();
+        let loaded = read_data(good).unwrap();
+        assert_eq!(loaded, data);
+        assert_eq!(loaded.as_ptr(), buffer);
     }
 }
