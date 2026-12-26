@@ -1,4 +1,4 @@
-use crate::{blit::BlitPipeline, upscaling::ViewUpscalingPipeline};
+use crate::{blit::BlitPipeline, joined_passes::JoinedViews, upscaling::ViewUpscalingPipeline};
 use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
 use bevy_ecs::prelude::*;
 use bevy_render::{
@@ -23,10 +23,16 @@ pub fn upscaling(
     pipeline_cache: Res<PipelineCache>,
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
+    joined: Res<JoinedViews>,
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
+    let view_entity = view.entity();
     let (target, upscaling_target, camera) = view.into_inner();
+    if joined.output.contains_key(&view_entity) && target.needs_present() {
+        // The last pass drew on the target itself.
+        return;
+    }
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {

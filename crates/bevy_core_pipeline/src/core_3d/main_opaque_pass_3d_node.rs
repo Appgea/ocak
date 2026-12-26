@@ -1,6 +1,6 @@
 use crate::{
     core_3d::{Opaque3d, Transparent3d},
-    joined_passes::JoinedViews,
+    joined_passes::{JoinedViews, LastPass},
     skybox::{SkyboxBindGroup, SkyboxPipelineId},
 };
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -64,7 +64,11 @@ pub fn main_opaque_pass_3d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let color_attachments = [Some(target.get_color_attachment())];
+    let color_attachments = [if joined.ends_with(view_entity, LastPass::Main) {
+        target.output_color_attachment()
+    } else {
+        Some(target.get_color_attachment())
+    }];
     let joined = joined.main.contains(&view_entity);
     let depth_stencil_attachment = Some(depth.get_attachment(if joined {
         StoreOp::Discard

@@ -4,11 +4,12 @@ use super::{ImageNodeBindGroups, UiBatch, UiMeta, UiViewTarget};
 
 use crate::UiCameraView;
 use bevy_core_pipeline::{
-    joined_passes::{nothing_between, JoinedPasses, JoinedViews},
+    core_2d::{AlphaMask2d, Opaque2d, Transparent2d},
+    joined_passes::{nothing_between, JoinedPasses, JoinedViews, LastPass},
     tonemapping::{tonemapping, Tonemapper, Tonemapping, TonemappingView},
 };
 use bevy_ecs::{
-    entity::EntityHash,
+    entity::{EntityHash, EntityHashSet},
     prelude::*,
     system::{lifetimeless::*, SystemParamItem},
 };
@@ -25,11 +26,18 @@ use bevy_render::{
 use indexmap::IndexMap;
 use tracing::error;
 
-/// Finds the views whose tonemapping [`ui_pass`] draws, see [`JoinedPasses`].
+/// Finds the views whose tonemapping [`ui_pass`] draws, and those that end with it, see
+/// [`JoinedPasses`].
 pub(crate) fn join_tonemapping_and_ui(
     world: &mut World,
     views: &mut QueryState<
-        (Entity, &ExtractedCamera, &Tonemapping, &UiCameraView),
+        (
+            Entity,
+            &ExtractedCamera,
+            &ExtractedView,
+            &Tonemapping,
+            &UiCameraView,
+        ),
         With<JoinedPasses>,
     >,
     ui_views: &mut QueryState<&ExtractedView>,
@@ -38,27 +46,55 @@ pub(crate) fn join_tonemapping_and_ui(
     ui_views.update_archetypes(world);
     let world_ref = &*world;
     let phases = world_ref.resource::<ViewSortedRenderPhases<TransparentUi>>();
-    let joined = views
-        .iter_manual(world_ref)
-        .filter(|(view, camera, view_tonemapping, ui_view)| {
-            camera.hdr
-                && view_tonemapping.is_enabled()
-                && ui_views
-                    .get_manual(world_ref, ui_view.0)
-                    .ok()
-                    .and_then(|ui_view| phases.get(&ui_view.retained_view_entity))
-                    .is_some_and(|phase| !phase.items.is_empty())
-                && nothing_between(
-                    world_ref,
-                    camera.schedule,
-                    *view,
-                    tonemapping.system_type_id(),
-                    ui_pass.system_type_id(),
-                )
-        })
-        .map(|(view, ..)| view)
-        .collect();
-    world.resource_mut::<JoinedViews>().tonemapping = joined;
+    let mut joined = EntityHashSet::default();
+    let mut output = world_ref.resource::<JoinedViews>().output.clone();
+    for (view, camera, extracted_view, view_tonemapping, ui_view) in views.iter_manual(world_ref) {
+        let has_ui = ui_views
+            .get_manual(world_ref, ui_view.0)
+            .ok()
+            .and_then(|ui_view| phases.get(&ui_view.retained_view_entity))
+            .is_some_and(|phase| !phase.items.is_empty());
+        if !has_ui {
+            continue;
+        }
+        // The pipelines of the UI fit the main texture. After the main pass the target is like it.
+        if output.remove(&view) == Some(LastPass::Main)
+            && draws_nothing_2d(world_ref, &extracted_view.retained_view_entity)
+        {
+            output.insert(view, LastPass::Ui);
+        }
+        if camera.hdr
+            && view_tonemapping.is_enabled()
+            && nothing_between(
+                world_ref,
+                camera.schedule,
+                view,
+                tonemapping.system_type_id(),
+                ui_pass.system_type_id(),
+            )
+        {
+            joined.insert(view);
+        }
+    }
+    let mut views = world.resource_mut::<JoinedViews>();
+    views.tonemapping = joined;
+    views.output = output;
+}
+
+/// Whether the main pass of a [`Camera2d`](bevy_camera::Camera2d) only clears.
+fn draws_nothing_2d(world: &World, view: &RetainedViewEntity) -> bool {
+    world
+        .resource::<ViewBinnedRenderPhases<Opaque2d>>()
+        .get(view)
+        .is_some_and(BinnedRenderPhase::is_empty)
+        && world
+            .resource::<ViewBinnedRenderPhases<AlphaMask2d>>()
+            .get(view)
+            .is_some_and(BinnedRenderPhase::is_empty)
+        && world
+            .resource::<ViewSortedRenderPhases<Transparent2d>>()
+            .get(view)
+            .is_some_and(|phase| phase.items.is_empty())
 }
 
 pub fn ui_pass(
@@ -100,13 +136,16 @@ pub fn ui_pass(
         .filter(|_| draws_tonemapping)
         .and_then(|view| tonemapper.prepare(ctx.render_device(), view));
     let color_attachment = match &tonemapping_draw {
-        Some(draw) => draw.color_attachment(),
-        None => target.get_unsampled_color_attachment(),
+        Some(draw) => Some(draw.color_attachment.clone()),
+        None if joined.ends_with(ui_view_target.0, LastPass::Ui) => {
+            target.output_color_attachment()
+        }
+        None => Some(target.get_unsampled_color_attachment()),
     };
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("ui"),
-        color_attachments: &[Some(color_attachment)],
+        color_attachments: &[color_attachment],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -117,6 +156,9 @@ pub fn ui_pass(
     if let Some(draw) = &tonemapping_draw {
         render_pass.set_render_pipeline(draw.pipeline);
         render_pass.set_bind_group(0, &draw.bind_group, &[draw.view_uniform_offset]);
+        if let Some(glow) = draw.glow {
+            render_pass.set_bind_group(1, glow, &[]);
+        }
         render_pass.draw(0..3, 0..1);
     }
 
