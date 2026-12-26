@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 #[cfg(any(feature = "flate2", feature = "zstd_rust"))]
 use std::io::Read;
 
@@ -49,7 +50,13 @@ pub fn ktx2_buffer_to_image(
     let depth = depth.max(1);
 
     // Handle supercompression
-    let mut levels: Vec<Vec<u8>>;
+    // A decoder can leave nearly twice the payload in its growable buffer.
+    // Release that spare space before requesting the next mip.
+    let owned = |mut bytes: Vec<u8>| {
+        bytes.shrink_to_fit();
+        Cow::Owned(bytes)
+    };
+    let mut levels: Vec<Cow<'_, [u8]>>;
     if let Some(supercompression_scheme) = supercompression_scheme {
         match supercompression_scheme {
             #[cfg(feature = "flate2")]
@@ -63,7 +70,7 @@ pub fn ktx2_buffer_to_image(
                             "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
                         ))
                     })?;
-                    levels.push(decompressed);
+                    levels.push(owned(decompressed));
                 }
             }
             #[cfg(all(feature = "zstd_rust", not(feature = "zstd_c")))]
@@ -79,18 +86,19 @@ pub fn ktx2_buffer_to_image(
                             "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
                         ))
                     })?;
-                    levels.push(decompressed);
+                    levels.push(owned(decompressed));
                 }
             }
             #[cfg(feature = "zstd_c")]
             SupercompressionScheme::Zstandard => {
                 levels = Vec::with_capacity(ktx2.levels().len());
                 for (level_index, level) in ktx2.levels().enumerate() {
-                    levels.push(zstd::decode_all(level.data).map_err(|err| {
+                    let decompressed = zstd::decode_all(level.data).map_err(|err| {
                         TextureError::SuperDecompressionError(format!(
                             "Failed to decompress {supercompression_scheme:?} for mip {level_index}: {err:?}",
                         ))
-                    })?);
+                    })?;
+                    levels.push(owned(decompressed));
                 }
             }
             _ => {
@@ -100,7 +108,10 @@ pub fn ktx2_buffer_to_image(
             }
         }
     } else {
-        levels = ktx2.levels().map(|level| level.data.to_vec()).collect();
+        levels = ktx2
+            .levels()
+            .map(|level| Cow::Borrowed(level.data))
+            .collect();
     }
 
     // Identify the format
@@ -234,13 +245,12 @@ pub fn ktx2_buffer_to_image(
                     if !supported_compressed_formats.supports(texture_format) {
                         return Err(error);
                     }
-                    transcoded = levels.to_vec();
-                    texture_format
+                    return Ok(texture_format);
                 }
                 #[cfg(not(feature = "basis-universal"))]
                 _ => return Err(error),
             };
-            levels = transcoded;
+            levels = transcoded.into_iter().map(owned).collect();
             Ok(texture_format)
         }
         _ => Err(error),
@@ -251,10 +261,16 @@ pub fn ktx2_buffer_to_image(
         )));
     }
 
-    // Collect all level data into a contiguous buffer
-    let mut image_data = Vec::new();
-    image_data.reserve_exact(levels.iter().map(Vec::len).sum());
-    levels.iter().for_each(|level| image_data.extend(level));
+    // Mips are largest first. Reuse the first decoded buffer when possible
+    // and copy raw levels directly from the file into their final positions.
+    let mut image_data = match levels.first_mut() {
+        Some(Cow::Owned(bytes)) => core::mem::take(bytes),
+        _ => Vec::new(),
+    };
+    image_data.reserve_exact(levels.iter().map(|level| level.len()).sum());
+    for level in levels {
+        image_data.extend_from_slice(&level);
+    }
 
     // Assign the data and fill in the rest of the metadata now the possible
     // error cases have been handled
@@ -1563,7 +1579,7 @@ mod tests {
     #[test]
     fn test_ktx_levels() {
         // R8UnormSrgb texture with 4x4 pixels data and 3 levels of mipmaps
-        let buffer = vec![
+        let mut buffer = vec![
             0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 10, 0x1a, 10, 0x0f, 0, 0, 0, 1,
             0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0,
             0, 0, 0x98, 0, 0, 0, 0x2c, 0, 0, 0, 0xc4, 0, 0, 0, 0x5c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1582,7 +1598,15 @@ mod tests {
             0x4a,
         ];
         let supported_compressed_formats = CompressedImageFormats::empty();
-        let result = ktx2_buffer_to_image(&buffer, supported_compressed_formats, true);
-        assert!(result.is_ok());
+        // Distinguish the three mips and their file padding. The smallest is stored first.
+        buffer[288] = 255;
+        buffer[292..296].fill(0);
+        for (srgb, large) in [(false, 0x4a), (true, 17)] {
+            let image = ktx2_buffer_to_image(&buffer, supported_compressed_formats, srgb).unwrap();
+            let data = image.data.unwrap();
+            assert_eq!(image.texture_descriptor.mip_level_count, 3);
+            assert_eq!(&data[..16], &[large; 16]);
+            assert_eq!(&data[16..], &[0, 0, 0, 0, 255]);
+        }
     }
 }
