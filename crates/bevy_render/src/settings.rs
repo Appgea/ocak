@@ -144,6 +144,19 @@ impl Default for WgpuSettings {
         // intending to use vulkan even if backends may contain DX12
         instance_flags.remove(InstanceFlags::VALIDATION_INDIRECT_CALL);
 
+        // Ranchu's Vulkan driver can crash while naming a descriptor set layout.
+        // Skip driver labels, keeping the debug messenger and validation enabled.
+        #[cfg(target_os = "android")]
+        if instance_flags.contains(InstanceFlags::DEBUG)
+            && backends.is_some_and(|backends| backends.contains(Backends::VULKAN))
+            && android_system_properties::AndroidSystemProperties::new()
+                .get("ro.hardware.vulkan")
+                .as_deref()
+                == Some("ranchu")
+        {
+            instance_flags.insert(InstanceFlags::DISCARD_HAL_LABELS);
+        }
+
         instance_flags = instance_flags.with_env();
 
         Self {
