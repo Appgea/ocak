@@ -1,5 +1,6 @@
 """Run from the checkout with python -m pytest ocak/test_pack_textures.py. Needs no build of the engine."""
 
+import base64
 import io
 import json
 import struct
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -99,6 +101,54 @@ class PackTextures(unittest.TestCase):
         self.assertEqual(pack.view_bytes(fresh, 1, binary), ktx2([64, 16, 16, 16]))
         self.assertEqual(fresh['images'], [{'bufferView': 1, 'mimeType': 'image/ktx2'}])
         self.assertIn('is_normal_map: true', self.metas[0][1])
+
+    def test_a_glb_with_external_images_keeps_geometry_and_resolves_every_reference(self):
+        names = ['body.png', 'metal 1.png', 'paint.png']
+        for name in names:
+            (self.folder / name).write_bytes(png())
+        scene = model([{'uri': name.replace(' ', '%20')} for name in names])
+        scene['buffers'] = [{'byteLength': 12}]
+        scene['bufferViews'] = [{'buffer': 0, 'byteLength': 12}]
+        pack.write_glb(self.folder / 'hero.glb', scene, b'character123', {})
+        _, old = pack.read_model(self.folder / 'hero.glb')
+        out = self.root / 'out'
+        pack.pack(self.folder, out, run=self.engine)
+        result, buf = pack.read_model(out / 'hero.glb')
+        self.assertEqual(buf, old)
+        self.assertEqual([i['uri'] for i in result['images']], ['body.ktx2', 'metal%201.ktx2', 'paint.ktx2'])
+        for image in result['images']:
+            self.assertEqual(pack.image_bytes(result, image, out, buf), ktx2([64, 16, 16, 16]))
+
+    def test_reserves_existing_files_for_inline_and_shared_pictures(self):
+        inline = 'data:image/png;base64,' + base64.b64encode(png()).decode()
+        scene = model([{'uri': 'tile.png'}, {'uri': inline}, {'uri': 'sign.png'}])
+        (self.folder / 'wall.gltf').write_text(json.dumps(scene))
+        (self.folder / 'sign.png').write_bytes(png())
+        (self.folder / 'tile.png').write_bytes(png())
+        for name in ('tile.ktx2', 'wall_1.ktx2'):
+            (self.folder / name).write_bytes(ktx2([32]))
+        out = self.root / 'out'
+        got = pack.pack(self.folder, out, run=self.engine)
+        for name in ('tile.ktx2', 'wall_1.ktx2'):
+            self.assertEqual((out / name).read_bytes(), ktx2([32]))
+        result, _ = pack.read_model(out / 'wall.gltf')
+        self.assertEqual([i['uri'] for i in result['images']], ['tile.png', inline, 'sign.ktx2'])
+        self.assertEqual(got['pictures'], 1)
+
+    def test_shared_images_are_packed_once_and_unmodified_references_still_load(self):
+        self.write()
+        first = self.folder / 'wall.gltf'
+        (self.folder / 'wall2.gltf').write_bytes(first.read_bytes())
+        unused = {'asset': {'version': '2.0'}, 'images': [{'uri': 'wall%20orm.png'}]}
+        (self.folder / 'unused.gltf').write_text(json.dumps(unused))
+        out = self.root / 'out'
+        with patch.object(pack, 'image_bytes', wraps=pack.image_bytes) as read:
+            pack.pack(self.folder, out, run=self.engine)
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual((out / 'wall.gltf').read_bytes(), (out / 'wall2.gltf').read_bytes())
+        self.assertEqual(len(self.metas), 3)
+        self.assertEqual((out / 'wall orm.png').read_bytes(), png())
+        self.assertTrue((out / 'wall orm.ktx2').is_file())
 
     def test_a_picture_that_is_not_whole_blocks_is_left(self):
         self.write((10, 8))

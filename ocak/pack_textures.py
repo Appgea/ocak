@@ -14,6 +14,7 @@ from file names. A picture that cannot be compressed safely is left as it was, a
 """
 import argparse
 import base64
+import io
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import unquote, unquote_to_bytes
+from urllib.parse import quote, unquote, unquote_to_bytes
 
 from PIL import Image
 
@@ -112,12 +113,28 @@ def write_glb(path, gltf, binary, fresh):
     out += bytes(-len(out) % 4)
     if gltf.get('buffers'):
         gltf['buffers'][0]['byteLength'] = len(out)
+    write_glb_chunks(path, gltf, struct.pack('<I4s', len(out), b'BIN\0') + out)
+
+
+def write_glb_chunks(path, gltf, tail):
     text = json.dumps(gltf, separators=(',', ':')).encode()
     text += b' ' * (-len(text) % 4)
-    path.write_bytes(
-        struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(out))
-        + struct.pack('<I4s', len(text), b'JSON') + text
-        + struct.pack('<I4s', len(out), b'BIN\0') + out)
+    with path.open('wb') as file:
+        file.write(struct.pack('<4sIII4s', b'glTF', 2, 20 + len(text) + len(tail), len(text), b'JSON'))
+        file.write(text)
+        file.write(tail)
+
+
+def update_glb_uris(path, gltf):
+    """External images changed. Keep the geometry and all other chunks byte for byte."""
+    with path.open('rb') as file:
+        file.seek(12)
+        length, kind = struct.unpack('<I4s', file.read(8))
+        if kind != b'JSON':
+            raise SystemExit(f'{path.name}: expected a JSON chunk first')
+        file.seek(length, os.SEEK_CUR)
+        tail = file.read()
+    write_glb_chunks(path, gltf, tail)
 
 
 def image_bytes(gltf, image, folder, binary):
@@ -156,9 +173,13 @@ def engine(before, after, astc, exe):
     env.pop('BEVY_COMPRESSED_IMAGE_SAVER_ASTC', None)
     if astc:
         env['BEVY_COMPRESSED_IMAGE_SAVER_ASTC'] = astc
+    features = 'ocak_phone,png,webp,asset_processor,compressed_image_saver'
+    # The shared example also has a windowed mode. Winit needs a backend at compile time.
+    if sys.platform.startswith('linux'):
+        features += ',x11'
     program = [str(exe)] if exe else [
         'cargo', 'run', '--release', '--example', 'compressed_image_saver', '--no-default-features',
-        '--features', 'ocak_phone,png,webp,asset_processor,compressed_image_saver', '--']
+        '--features', features, '--']
     done = subprocess.run([*program, '--pack', str(before), str(after)], cwd=ROOT, env=env)
     if done.returncode:
         raise SystemExit('the engine could not compress the pictures')
@@ -166,6 +187,7 @@ def engine(before, after, astc, exe):
 
 def pack(folder, out, astc=None, exe=None, run=engine):
     """Packs a folder of models. Returns bytes: on disk old and new, on the chip old, old with mips and new."""
+    folder = folder.resolve()
     models = sorted(path for path in folder.rglob('*') if path.suffix.lower() in ('.gltf', '.glb'))
     if not models:
         raise SystemExit(f'{folder} holds no .gltf or .glb file')
@@ -173,15 +195,21 @@ def pack(folder, out, astc=None, exe=None, run=engine):
         raise SystemExit(f'{out} is there already')
     block = [int(side) for side in (astc or '4x4').split('x')]
     # Several models may share a picture, so a picture on disk is known by its path.
-    jobs, opened, whys = {}, [], {}
+    jobs, opened, whys, keep = {}, [], {}, set()
     for number, path in enumerate(models):
         gltf, binary = read_model(path)
         opened.append((path, gltf, binary))
-        for image, uses in roles(gltf).items():
+        used = roles(gltf)
+        # Another model may still name the original even though no material uses its image.
+        for image, source in enumerate(gltf.get('images', [])):
+            uri = source.get('uri', 'data:')
+            if image not in used and not uri.startswith('data:'):
+                keep.add((path.parent / unquote(uri)).resolve())
+        for image, uses in used.items():
             source = gltf['images'][image]
-            inside = 'bufferView' in source or source['uri'].startswith('data:')
-            key = (number, image) if inside else (path.parent / unquote(source['uri'])).resolve()
-            job = jobs.setdefault(key, {'uses': set(), 'places': [], 'bytes': image_bytes(gltf, source, path.parent, binary)})
+            uri = source.get('uri', 'data:')
+            key = (number, image) if uri.startswith('data:') else (path.parent / unquote(uri)).resolve()
+            job = jobs.setdefault(key, {'uses': set(), 'places': []})
             job['uses'] |= uses
             job['places'].append((number, image))
     disk_old = disk_new = chip_old = chip_mips = chip_new = 0
@@ -190,19 +218,27 @@ def pack(folder, out, astc=None, exe=None, run=engine):
         before.mkdir()
         taken = set()
         for name, (key, job) in enumerate(jobs.items()):
-            shown = key.name if isinstance(key, Path) else f'{models[key[0]].name} image {key[1]}'
-            if job['bytes'][:7] == b'\xabKTX 20':
+            number, image = job['places'][0]
+            path, gltf, binary = opened[number]
+            source = gltf['images'][image]
+            shown = key.name if isinstance(key, Path) else f'{path.name} image {image}'
+            if isinstance(key, Path):
+                if not key.is_relative_to(folder):
+                    whys[shown] = 'lies outside the folder'
+                    continue
+                dest = key.with_suffix('.ktx2')
+            elif 'bufferView' in source and binary is not None:
+                dest = None
+            else:
+                dest = path.with_name(f'{path.stem}_{image}.ktx2')
+            data = image_bytes(gltf, source, path.parent, binary)
+            if data[:7] == b'\xabKTX 20':
                 continue
-            with tempfile.TemporaryFile() as file:
-                file.write(job['bytes'])
-                with Image.open(file) as picture:
-                    kind, size = picture.format, picture.size
+            with Image.open(io.BytesIO(data)) as picture:
+                kind, size = picture.format, picture.size
             settings = meta(job['uses'])
-            fresh_path = key.with_suffix('.ktx2') if isinstance(key, Path) else key
-            if isinstance(key, Path) and not key.is_relative_to(folder.resolve()):
-                whys[shown] = 'lies outside the folder'
-            elif fresh_path in taken:
-                whys[shown] = 'has the name of another picture, apart from its ending'
+            if dest is not None and (dest in taken or dest.exists()):
+                whys[shown] = f'would overwrite {dest.name}'
             elif settings is None:
                 whys[shown] = 'is used as a colour and as data'
             elif kind not in READS:
@@ -210,9 +246,11 @@ def pack(folder, out, astc=None, exe=None, run=engine):
             elif size[0] % block[0] or size[1] % block[1]:
                 whys[shown] = f'is {size[0]}x{size[1]}, not whole blocks of {block[0]}x{block[1]}'
             else:
-                taken.add(fresh_path)
+                if dest is not None:
+                    taken.add(dest)
+                job['dest'], job['old_size'] = dest, len(data)
                 job['file'], job['size'] = f'{name}.{READS[kind]}', size
-                (before / job['file']).write_bytes(job['bytes'])
+                (before / job['file']).write_bytes(data)
                 (before / f'{job["file"]}.meta').write_text(settings, encoding='utf-8')
         todo = [job for job in jobs.values() if 'file' in job]
         if not todo:
@@ -223,7 +261,7 @@ def pack(folder, out, astc=None, exe=None, run=engine):
             if not path.exists():
                 raise SystemExit(f'the engine did not write {path.name}, see its messages above')
             job['fresh'] = path.read_bytes()
-            disk_old += len(job['bytes'])
+            disk_old += job['old_size']
             disk_new += len(job['fresh'])
             chip_old += plain_bytes(*job['size'], mips=False)
             chip_mips += plain_bytes(*job['size'], mips=True)
@@ -235,24 +273,26 @@ def pack(folder, out, astc=None, exe=None, run=engine):
         if 'fresh' in job:
             for number, image in job['places']:
                 fresh[number][image] = job
-            if isinstance(key, Path) and key.is_relative_to(folder.resolve()):
-                (out / key.relative_to(folder.resolve())).unlink()
+            if job['dest'] is not None:
+                (out / job['dest'].relative_to(folder)).write_bytes(job['fresh'])
+            if isinstance(key, Path) and key not in keep:
+                (out / key.relative_to(folder)).unlink()
     for (path, gltf, binary), images in zip(opened, fresh):
         here, views = out / path.relative_to(folder), {}
         for image, job in images.items():
             source = gltf['images'][image]
-            if 'bufferView' in source and binary is not None:
+            if job['dest'] is None:
                 views[source['bufferView']] = job['fresh']
                 source['mimeType'] = 'image/ktx2'
                 continue
-            uri = source.get('uri', 'data:')
-            uri = f'{path.stem}_{image}.ktx2' if uri.startswith('data:') else str(Path(uri).with_suffix('.ktx2')).replace('\\', '/')
-            (here.parent / unquote(uri)).write_bytes(job['fresh'])
+            uri = quote(Path(os.path.relpath(job['dest'], path.parent)).as_posix())
             gltf['images'][image] = {**{key: value for key, value in source.items() if key not in ('bufferView', 'mimeType')}, 'uri': uri}
         if binary is None:
             here.write_text(json.dumps(gltf, indent=2), encoding='utf-8')
         elif views:
             write_glb(here, gltf, binary, views)
+        elif images:
+            update_glb_uris(here, gltf)
     for shown, why in whys.items():
         print(f'left as it was: {shown} {why}')
     return {'pictures': len(todo), 'disk_old': disk_old, 'disk_new': disk_new, 'chip_old': chip_old, 'chip_mips': chip_mips, 'chip_new': chip_new}
