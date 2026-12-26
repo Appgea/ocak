@@ -208,8 +208,7 @@ pub fn create_monitors(
                 physical_position: IVec2::new(position.x, position.y),
                 refresh_rate_millihertz: monitor.refresh_rate_millihertz(),
                 scale_factor: monitor.scale_factor(),
-                video_modes: monitor
-                    .video_modes()
+                video_modes: crate::winit_windows::video_modes(&monitor)
                     .map(|v| {
                         let size = v.size();
                         VideoMode {

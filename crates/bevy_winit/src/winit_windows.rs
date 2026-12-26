@@ -361,6 +361,17 @@ impl WinitWindows {
     }
 }
 
+/// Some virtual Windows displays report a zero refresh rate and omit the rate
+/// from their modes. Winit 0.30 asserts on those entries. Keep the monitor and
+/// let exclusive requests take the usual borderless fallback.
+pub(crate) fn video_modes(monitor: &MonitorHandle) -> impl Iterator<Item = VideoModeHandle> {
+    let no_rate = cfg!(target_os = "windows") && monitor.refresh_rate_millihertz() == Some(0);
+    (!no_rate)
+        .then(|| monitor.video_modes())
+        .into_iter()
+        .flatten()
+}
+
 /// Returns some [`winit::monitor::VideoModeHandle`] given a [`MonitorHandle`] and a
 /// [`VideoModeSelection`] or None if no valid matching video mode was found.
 pub fn get_selected_videomode(
@@ -369,7 +380,7 @@ pub fn get_selected_videomode(
 ) -> Option<VideoModeHandle> {
     match selection {
         VideoModeSelection::Current => get_current_videomode(monitor),
-        VideoModeSelection::Specific(specified) => monitor.video_modes().find(|mode| {
+        VideoModeSelection::Specific(specified) => video_modes(monitor).find(|mode| {
             mode.size().width == specified.physical_size.x
                 && mode.size().height == specified.physical_size.y
                 && mode.refresh_rate_millihertz() == specified.refresh_rate_millihertz
@@ -412,8 +423,7 @@ pub(crate) fn resolve_exclusive_fullscreen(
 // TODO: When Winit 0.31 releases this function can be removed and replaced with
 // `MonitorHandle::current_video_mode()`
 fn get_current_videomode(monitor: &MonitorHandle) -> Option<VideoModeHandle> {
-    monitor
-        .video_modes()
+    video_modes(monitor)
         .filter(|mode| {
             mode.size() == monitor.size()
                 && Some(mode.refresh_rate_millihertz()) == monitor.refresh_rate_millihertz()
