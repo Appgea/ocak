@@ -304,7 +304,14 @@ struct ParticlePipelines {
     render: wgpu::RenderPipeline,
 }
 
+struct ParticleBindings {
+    depth: wgpu::TextureView,
+    simulate: wgpu::BindGroup,
+    draw: wgpu::BindGroup,
+}
+
 pub struct ParticlePool {
+    bindings: Option<ParticleBindings>,
     sort: Option<sort::AlphaSort>,
     state: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -412,11 +419,13 @@ impl ParticlePipelines {
             })
         };
         let compute = compute_pipeline("simulate");
-        let volume = key.volume.then(|| [
-            compute_pipeline("vol_clear"),
-            compute_pipeline("vol_splat"),
-            compute_pipeline("vol_march"),
-        ]);
+        let volume = key.volume.then(|| {
+            [
+                compute_pipeline("vol_clear"),
+                compute_pipeline("vol_splat"),
+                compute_pipeline("vol_march"),
+            ]
+        });
         let (target_format, blend, fragment) = if key.haze {
             let add = BlendComponent {
                 src_factor: BlendFactor::One,
@@ -542,10 +551,12 @@ impl ParticlePool {
                 buffer("Unused light grid", 16, BufferUsages::STORAGE),
             )
         };
-        let sort = pipelines.sort.as_ref().map(|sort| {
-            sort::AlphaSort::new(device, key.capacity.get(), &params, &state, sort)
-        });
+        let sort = pipelines
+            .sort
+            .as_ref()
+            .map(|sort| sort::AlphaSort::new(device, key.capacity.get(), &params, &state, sort));
         Self {
+            bindings: None,
             state,
             params,
             density,
@@ -556,6 +567,67 @@ impl ParticlePool {
             key,
             clock: Default::default(),
             time: 0.,
+        }
+    }
+
+    fn create_bindings(
+        &self,
+        device: &wgpu::Device,
+        depth: &wgpu::TextureView,
+    ) -> ParticleBindings {
+        use wgpu::*;
+        let uniform = BindGroupEntry {
+            binding: 0,
+            resource: self.params.as_entire_binding(),
+        };
+        let depth_entry = BindGroupEntry {
+            binding: 1,
+            resource: BindingResource::TextureView(depth),
+        };
+        let simulate = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Simulate particles"),
+            layout: &self.pipelines.sim_layout,
+            entries: &[
+                uniform.clone(),
+                depth_entry.clone(),
+                BindGroupEntry {
+                    binding: 2,
+                    resource: self.state.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: self.density.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: self.lit.as_entire_binding(),
+                },
+            ],
+        });
+        let draw = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Draw particles"),
+            layout: &self.pipelines.draw_layout,
+            entries: &[
+                uniform,
+                depth_entry,
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&self.atlas.view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(&self.pipelines.sampler),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: self.lit.as_entire_binding(),
+                },
+            ],
+        });
+        ParticleBindings {
+            depth: depth.clone(),
+            simulate,
+            draw,
         }
     }
 
@@ -626,34 +698,15 @@ impl ParticlePool {
             fx: [e.distort, 1.7, 0., 0.],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-        let uniform = BindGroupEntry {
-            binding: 0,
-            resource: self.params.as_entire_binding(),
-        };
-        let depth_entry = BindGroupEntry {
-            binding: 1,
-            resource: BindingResource::TextureView(targets.depth),
-        };
-        let group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Simulate particles"),
-            layout: &self.pipelines.sim_layout,
-            entries: &[
-                uniform.clone(),
-                depth_entry.clone(),
-                BindGroupEntry {
-                    binding: 2,
-                    resource: self.state.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: self.density.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 6,
-                    resource: self.lit.as_entire_binding(),
-                },
-            ],
-        });
+        // A pool owns all of the bound resources except the camera depth view.
+        if self
+            .bindings
+            .as_ref()
+            .is_none_or(|b| &b.depth != targets.depth)
+        {
+            self.bindings = Some(self.create_bindings(device, targets.depth));
+        }
+        let bindings = self.bindings.as_ref().unwrap();
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: Some("Particle simulation"),
@@ -663,7 +716,7 @@ impl ParticlePool {
                     end_of_pass_write_index: Some(1),
                 }),
             });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(0, &bindings.simulate, &[]);
             pass.set_pipeline(&self.pipelines.compute);
             pass.dispatch_workgroups(self.key.capacity.get().div_ceil(128), 1, 1);
             if let Some([clear, splat, march]) = &self.pipelines.volume {
@@ -679,26 +732,6 @@ impl ParticlePool {
         if let Some(sort) = &self.sort {
             sort.encode(encoder);
         }
-        let group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Draw particles"),
-            layout: &self.pipelines.draw_layout,
-            entries: &[
-                uniform,
-                depth_entry,
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(&self.atlas.view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(&self.pipelines.sampler),
-                },
-                BindGroupEntry {
-                    binding: 7,
-                    resource: self.lit.as_entire_binding(),
-                },
-            ],
-        });
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("Particle drawing"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -718,7 +751,7 @@ impl ParticlePool {
             ..Default::default()
         });
         pass.set_pipeline(&self.pipelines.render);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, &bindings.draw, &[]);
         pass.set_vertex_buffer(
             0,
             self.sort

@@ -38,7 +38,11 @@ impl SortPipelines {
         let initial = pipeline("initial");
         let merge = pipeline("merge");
         let gather = pipeline("gather");
-        Self { initial, merge, gather }
+        Self {
+            initial,
+            merge,
+            gather,
+        }
     }
 }
 
@@ -69,7 +73,11 @@ impl AlphaSort {
             u64::from(capacity) * 32,
             BufferUsages::STORAGE | BufferUsages::VERTEX,
         );
-        let SortPipelines { initial, merge, gather } = pipelines.clone();
+        let SortPipelines {
+            initial,
+            merge,
+            gather,
+        } = pipelines.clone();
         let bind = |pipe: &ComputePipeline, entries: &[BindGroupEntry]| {
             device.create_bind_group(&BindGroupDescriptor {
                 label: Some("Particle sort"),

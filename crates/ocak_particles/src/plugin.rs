@@ -100,6 +100,7 @@ struct Scene {
 struct PoolEntry {
     pool: ParticlePool,
     burst_seen: u32,
+    drawn: bool,
     format: wgpu::TextureFormat,
 }
 
@@ -114,7 +115,14 @@ struct Pools {
 
 fn extract(
     cameras: Extract<Query<Entity, With<ParticleCamera>>>,
-    effects: Extract<Query<(Entity, &ParticleEffect, &GlobalTransform, &InheritedVisibility)>>,
+    effects: Extract<
+        Query<(
+            Entity,
+            &ParticleEffect,
+            &GlobalTransform,
+            &InheritedVisibility,
+        )>,
+    >,
     suns: Extract<Query<(&DirectionalLight, &GlobalTransform, &InheritedVisibility)>>,
     points: Extract<Query<(&PointLight, &GlobalTransform, &InheritedVisibility)>>,
     ambient: Extract<Option<Res<GlobalAmbientLight>>>,
@@ -141,9 +149,14 @@ fn extract(
     scene
         .effects
         .sort_by_key(|(id, e, _)| (e.distort > 0., e.emissive, *id));
-    pools
-        .pools
-        .retain(|(camera, effect), _| scene.cameras.contains(camera) && effects.contains(*effect));
+    pools.pools.retain(|(camera, effect), slot| {
+        // Hidden effects and inactive cameras may stop drawing indefinitely.
+        // Release their old depth textures without restarting the simulation.
+        if !std::mem::take(&mut slot.drawn) {
+            slot.pool.bindings = None;
+        }
+        scene.cameras.contains(camera) && effects.contains(*effect)
+    });
     let cameras = std::mem::take(&mut scene.cameras);
     pools.haze.retain(|camera, _| cameras.contains(camera));
     scene.cameras = cameras;
@@ -230,7 +243,16 @@ fn draw(
         sunlight: (scene.sun * camera.exposure).extend(0.).to_array(),
         ambient: (scene.ambient * camera.exposure).extend(0.).to_array(),
     };
-    let depth_view = depth.texture().create_view(&Default::default());
+    // A pure depth texture already owns a cached default view. Combined
+    // attachments must expose the depth aspect alone to particle shaders.
+    let depth_view = if depth.texture().format().has_stencil_aspect() {
+        let Some(view) = depth.attachment.depth_stencil_views().depth_only_view() else {
+            return;
+        };
+        view
+    } else {
+        &depth.attachment.texture.default_view
+    };
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), "particles");
@@ -274,6 +296,7 @@ fn draw(
             PoolEntry {
                 pool: ParticlePool::with_pipelines(device.wgpu_device(), key, atlas, pipelines),
                 burst_seen: 0,
+                drawn: false,
                 format,
             }
         };
@@ -301,7 +324,7 @@ fn draw(
         let slot = pools.pools.get_mut(&(entity, *id)).unwrap();
         let targets = Targets {
             color: target.main_texture_view(),
-            depth: &depth_view,
+            depth: depth_view,
             haze: pools.haze.get(&entity).map(|o| &o.view),
         };
         slot.pool.frame(
@@ -317,6 +340,7 @@ fn draw(
             None,
         );
         slot.burst_seen = *burst;
+        slot.drawn = true;
     }
     if haze_used {
         let resolve = pools
@@ -389,7 +413,9 @@ mod tests {
         let hidden = frame(&mut app);
         assert_eq!(hidden.effects.len(), 1);
         assert!(hidden.lights.is_empty());
-        app.world_mut().entity_mut(root).insert(Visibility::Inherited);
+        app.world_mut()
+            .entity_mut(root)
+            .insert(Visibility::Inherited);
         let visible = frame(&mut app);
         assert_eq!(visible.effects.len(), layers + 1);
         assert_eq!(visible.lights.len(), 1);
@@ -402,7 +428,8 @@ mod tests {
             .effect()
             .spawn_in(app.world_mut(), Transform::default());
         let room = app.world_mut().spawn(Visibility::Hidden).id();
-        app.world_mut().spawn((PointLight::default(), ChildOf(room)));
+        app.world_mut()
+            .spawn((PointLight::default(), ChildOf(room)));
         app.world_mut()
             .spawn((DirectionalLight::default(), ChildOf(room)));
         let hidden = frame(&mut app);
