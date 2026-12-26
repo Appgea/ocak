@@ -543,4 +543,43 @@ mod test {
                 .unwrap();
         }
     }
+
+    #[test]
+    fn swapping_executors_still_applies_extracted_commands_after_returning_the_main_world() {
+        use super::{ExtractSchedule, MainWorld};
+        use bevy_ecs::schedule::SingleThreadedExecutor;
+
+        #[derive(Resource)]
+        struct AppliedDuringExtract(bool);
+
+        for replace in [false, true] {
+            let mut app = App::new();
+            app.add_plugins(ExtractPlugin::<ExtractApp>::new(
+                |_, _| {},
+                MySchedule::base_schedule,
+                MySchedule.intern(),
+                MyScheduleSystems::ExtractCommands.intern(),
+                MyScheduleSystems::PostCleanup.intern(),
+            ));
+            let sub = app.get_sub_app_mut(ExtractApp).unwrap();
+            sub.update_schedule = Some(MySchedule.intern());
+            sub.add_systems(ExtractSchedule, |mut commands: Commands| {
+                commands.queue(|world: &mut World| {
+                    let during = world.contains_resource::<MainWorld>();
+                    world.insert_resource(AppliedDuringExtract(during));
+                });
+            });
+            if replace {
+                sub.get_schedule_mut(ExtractSchedule)
+                    .unwrap()
+                    .set_executor(SingleThreadedExecutor::new());
+            }
+            app.update();
+            let world = app.get_sub_app(ExtractApp).unwrap().world();
+            assert!(
+                !world.resource::<AppliedDuringExtract>().0,
+                "replace={replace}"
+            );
+        }
+    }
 }

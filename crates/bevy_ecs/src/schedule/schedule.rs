@@ -396,6 +396,7 @@ pub struct Schedule {
     executable: SystemSchedule,
     executor: Box<dyn SystemExecutor>,
     executor_initialized: bool,
+    apply_final_deferred: Option<bool>,
 }
 
 #[derive(ScheduleLabel, Hash, PartialEq, Eq, Debug, Clone)]
@@ -420,6 +421,7 @@ impl Schedule {
             executable: SystemSchedule::new(),
             executor: default_executor(),
             executor_initialized: false,
+            apply_final_deferred: None,
         };
         // Call `set_build_settings` to add any default build passes
         this.set_build_settings(Default::default());
@@ -552,8 +554,13 @@ impl Schedule {
     }
 
     /// Replaces the schedule's executor.
+    ///
+    /// Preserves any explicit [`Self::set_apply_final_deferred`] setting.
     pub fn set_executor(&mut self, executor: impl SystemExecutor + 'static) -> &mut Self {
         self.executor = Box::new(executor);
+        if let Some(value) = self.apply_final_deferred {
+            self.executor.set_apply_final_deferred(value);
+        }
         self.executor_initialized = false;
         self
     }
@@ -563,6 +570,7 @@ impl Schedule {
     /// [`ApplyDeferred`]. By default this
     /// setting is true, but may be disabled if needed.
     pub fn set_apply_final_deferred(&mut self, apply_final_deferred: bool) -> &mut Self {
+        self.apply_final_deferred = Some(apply_final_deferred);
         self.executor.set_apply_final_deferred(apply_final_deferred);
         self
     }
@@ -1966,6 +1974,32 @@ mod tests {
 
     #[derive(Resource)]
     struct Resource2;
+
+    #[test]
+    fn executor_replacement_keeps_explicit_final_deferred_setting() {
+        use crate::schedule::{SingleThreadedExecutor, SystemExecutor};
+
+        for (setting, executor_default) in [(None, false), (Some(true), false), (Some(false), true)] {
+            let mut world = World::default();
+            let mut schedule = Schedule::default();
+            schedule.add_systems(|mut commands: Commands| commands.insert_resource(Resource1));
+            if let Some(value) = setting {
+                schedule.set_apply_final_deferred(value);
+            }
+
+            let mut executor = SingleThreadedExecutor::new();
+            executor.set_apply_final_deferred(executor_default);
+            schedule.set_executor(executor);
+            schedule.run(&mut world);
+
+            assert_eq!(
+                world.contains_resource::<Resource1>(),
+                setting.unwrap_or(executor_default)
+            );
+            schedule.apply_deferred(&mut world);
+            assert!(world.contains_resource::<Resource1>());
+        }
+    }
 
     #[test]
     fn unchanged_auto_insert_apply_deferred_has_no_effect() {
