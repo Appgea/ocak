@@ -38,8 +38,7 @@ impl SolidBox {
 
     /// Signed distance from a point to the box surface. Negative inside.
     pub fn signed_distance(&self, p: Vec3) -> f32 {
-        let q = self.to_local(p).abs() - self.half;
-        q.max(Vec3::ZERO).length() + q.max_element().min(0.0)
+        box_distance(self.to_local(p).abs() - self.half)
     }
 
     /// Outward direction at a point: away from the box outside, towards the nearest face inside.
@@ -217,6 +216,27 @@ impl CollisionWorld {
     }
 }
 
+// q is the signed gap on each axis. Outside, measure the distance to the nearest
+// point. Inside, use the signed gap to the nearest face.
+fn box_distance(q: Vec3) -> f32 {
+    q.max(Vec3::ZERO).length() + q.max_element().min(0.0)
+}
+
+#[inline]
+fn closest_fraction(distance: impl Fn(f32) -> f32) -> f32 {
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..22 {
+        let a = lo + (hi - lo) / 3.0;
+        let b = hi - (hi - lo) / 3.0;
+        if distance(a) < distance(b) {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    (lo + hi) * 0.5
+}
+
 /// Overlap of a capsule with one box, found by minimising the box's signed distance along the capsule axis.
 /// The signed distance of a convex set is convex, so a ternary search finds the closest point.
 pub fn capsule_vs_box(capsule: &Capsule, solid: &SolidBox, walkable_y: f32) -> Option<Contact> {
@@ -227,17 +247,23 @@ pub fn capsule_vs_box(capsule: &Capsule, solid: &SolidBox, walkable_y: f32) -> O
     if (solid.center - capsule.bottom).length_squared() > reach * reach {
         return None;
     }
-    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-    for _ in 0..22 {
-        let a = lo + (hi - lo) / 3.0;
-        let b = hi - (hi - lo) / 3.0;
-        if solid.signed_distance(at(a)) < solid.signed_distance(at(b)) {
-            hi = b;
-        } else {
-            lo = a;
+    // An upright capsule over an aligned box keeps the same X and Z distances.
+    // Test the nearest height first, but keep the same search and tie breaking on contact.
+    let fraction = if solid.rotation == Quat::IDENTITY && axis.x == 0.0 && axis.z == 0.0 {
+        let q = (capsule.bottom - solid.center).abs() - solid.half;
+        let distance = |height: f32| box_distance(Vec3::new(q.x, height - solid.half.y, q.z));
+        let y0 = capsule.bottom.y - solid.center.y;
+        let y1 = at(1.0).y - solid.center.y;
+        // Project the centre onto the segment, including a reversed or zero-length axis.
+        let nearest = 0.0_f32.max(y0.min(y1)).min(y0.max(y1)).abs();
+        if distance(nearest) >= capsule.radius {
+            return None;
         }
-    }
-    let point = at((lo + hi) * 0.5);
+        closest_fraction(|t| distance((at(t).y - solid.center.y).abs()))
+    } else {
+        closest_fraction(|t| solid.signed_distance(at(t)))
+    };
+    let point = at(fraction);
     let distance = solid.signed_distance(point);
     let depth = capsule.radius - distance;
     if depth <= 0.0 {
@@ -344,6 +370,19 @@ mod tests {
         // The wall face is at x = 0.9, the capsule axis at 0.7 with radius 0.35.
         assert!((c.depth - 0.15).abs() < 1e-3);
         assert!(!c.top_support, "a wall face is not ground");
+    }
+
+    #[test]
+    fn upright_contacts_keep_the_same_point_as_the_oriented_box_search() {
+        let block = SolidBox::aligned(Vec3::new(1.0, -0.5, 2.0), Vec3::new(2.0, 1.0, 2.0));
+        // q and -q represent the same rotation. The second takes the general path.
+        let oriented = SolidBox { rotation: -Quat::IDENTITY, ..block };
+        for (x, z) in [(0.8, 2.1), (2.12, 1.89), (2.2, 3.2), (2.4, 3.4)] {
+            for (lo, hi) in [(0.1, 1.4), (-1.6, -1.2), (-2.0, 0.6), (0.6, -2.0), (-0.4, -0.4)] {
+                let capsule = Capsule { bottom: Vec3::new(x, lo, z), top: Vec3::new(x, hi, z), radius: 0.35 };
+                assert_eq!(capsule_vs_box(&capsule, &block, 0.7), capsule_vs_box(&capsule, &oriented, 0.7));
+            }
+        }
     }
 
     #[test]
