@@ -139,13 +139,59 @@ impl From<std::io::Error> for FileError {
 
 /// Write a file so a crash never leaves half of it: write a temporary file, then rename over the target.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    let parent = path.parent().filter(|_| path.file_name().is_some())
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "expected a file name"))?;
+    std::fs::create_dir_all(parent)?;
+    // Concurrent saves and files left by an interrupted write must not share a staging file.
+    let (tmp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".ocak-{}-{id}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
+        }
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    result.map_err(FileError::Io)
+}
+
+/// Do not let an older build overwrite progress or controls it cannot read.
+pub(crate) fn write_versioned(path: &Path, data: &impl Serialize, supported: u32) -> Result<(), FileError> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u64,
+    }
+
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            match serde_json::from_reader::<_, Header>(std::io::BufReader::new(file)) {
+                Ok(header) if header.version > u64::from(supported) => {
+                    let found = u32::try_from(header.version)
+                        .map_err(|_| FileError::Parse("invalid version".to_string()))?;
+                    return Err(FileError::TooNew { found, supported });
+                }
+                Err(e) if e.is_io() => return Err(std::io::Error::from(e).into()),
+                _ => {}
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let bytes = serde_json::to_vec_pretty(data).map_err(|e| FileError::Parse(e.to_string()))?;
+    write_atomic(path, &bytes)
 }
 
 impl Settings {
@@ -182,7 +228,13 @@ impl Settings {
 
     /// Save to `dir/settings.json`.
     pub fn save(&self, dir: &Path) -> Result<(), FileError> {
-        write_atomic(&dir.join(SETTINGS_FILE), self.to_json().as_bytes())
+        if self.version > SETTINGS_VERSION {
+            return Err(FileError::TooNew { found: self.version, supported: SETTINGS_VERSION });
+        }
+        if ![self.master, self.music, self.sfx, self.mouse_sensitivity].into_iter().all(f32::is_finite) {
+            return Err(FileError::Parse("non-finite player setting".to_string()));
+        }
+        write_versioned(&dir.join(SETTINGS_FILE), self, SETTINGS_VERSION)
     }
 
     /// Load from `dir/settings.json`. A missing or broken file gives the defaults and says why.
@@ -307,6 +359,57 @@ mod tests {
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
         assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_does_not_consume_an_unrelated_temporary_file() {
+        let dir = temp_dir("neighbour");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sibling = dir.join("settings.tmp");
+        std::fs::write(&sibling, b"other work").unwrap();
+        Settings::default().save(&dir).unwrap();
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"other work");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_controls_leave_saved_bindings_intact() {
+        let dir = temp_dir("controls");
+        let mut settings = Settings::default();
+        settings.bindings.rebind(Action::Jump, Binding::Key(KeyCode::KeyJ));
+        settings.save(&dir).unwrap();
+        let mut bad = settings.clone();
+        bad.mouse_sensitivity = f32::NAN;
+        assert!(bad.save(&dir).is_err());
+        assert_eq!(Settings::load(&dir).0, settings);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_no_staging_file() {
+        let dir = temp_dir("failed_rename");
+        let target = dir.join("already_a_directory");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(write_atomic(&target, b"cannot replace a directory").is_err());
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn editing_defaults_does_not_replace_a_newer_settings_file() {
+        let dir = temp_dir("future");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SETTINGS_FILE);
+        let future = br#"{"version":99,"customControls":"shortcuts"}"#;
+        std::fs::write(&path, future).unwrap();
+        let (mut settings, error) = Settings::load(&dir);
+        assert!(matches!(error, Some(FileError::TooNew { found: 99, .. })));
+        settings.invert_y = true;
+        assert!(matches!(settings.save(&dir), Err(FileError::TooNew { found: 99, .. })));
+        assert_eq!(std::fs::read(path).unwrap(), future);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

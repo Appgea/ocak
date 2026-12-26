@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::settings::{FileError, write_atomic};
+use crate::settings::{FileError, write_versioned};
 
 /// The newest save format this build writes and reads.
 pub const SAVE_VERSION: u32 = 2;
@@ -48,7 +48,7 @@ pub struct StatsSave {
 }
 
 /// One save game.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SaveData {
     /// Format version. Always `SAVE_VERSION` for data this build writes.
     pub version: u32,
@@ -58,6 +58,12 @@ pub struct SaveData {
     pub camera: CameraSave,
     /// The counters.
     pub stats: StatsSave,
+}
+
+impl Default for SaveData {
+    fn default() -> Self {
+        Self::new(PlayerSave::default(), CameraSave::default(), StatsSave::default())
+    }
 }
 
 /// A named place to save.
@@ -96,7 +102,8 @@ impl SaveData {
         let found = value
             .get("version")
             .and_then(Value::as_u64)
-            .ok_or_else(|| FileError::Parse("missing version".to_string()))? as u32;
+            .ok_or_else(|| FileError::Parse("missing version".to_string()))?;
+        let found = u32::try_from(found).map_err(|_| FileError::Parse("invalid version".to_string()))?;
         if found > SAVE_VERSION {
             return Err(FileError::TooNew { found, supported: SAVE_VERSION });
         }
@@ -112,17 +119,33 @@ impl SaveData {
             version += 1;
         }
         let mut data: SaveData = serde_json::from_value(value).map_err(|e| FileError::Parse(e.to_string()))?;
-        if !data.player.position.iter().all(|v| v.is_finite()) || !data.player.yaw.is_finite() {
+        data.version = SAVE_VERSION;
+        data.validate()?;
+        Ok(data)
+    }
+
+    fn validate(&self) -> Result<(), FileError> {
+        if self.version != SAVE_VERSION {
+            return Err(FileError::Parse(format!("expected save version {SAVE_VERSION}")));
+        }
+        if !self.player.position.iter().all(|v| v.is_finite()) || !self.player.yaw.is_finite() {
             return Err(FileError::Parse("position is not a number".to_string()));
         }
-        data.version = SAVE_VERSION;
-        Ok(data)
+        if !self.camera.yaw.is_finite() || !self.camera.pitch.is_finite() {
+            return Err(FileError::Parse("camera angle is not a number".to_string()));
+        }
+        if !self.stats.play_time.is_finite() {
+            return Err(FileError::Parse("play time is not a number".to_string()));
+        }
+        Ok(())
     }
 
     /// Write to `dir` in `slot`.
     pub fn save(&self, dir: &Path, slot: SaveSlot) -> Result<PathBuf, FileError> {
+        // A non-finite float becomes JSON null, which a later load cannot read.
+        self.validate()?;
         let path = dir.join(slot.file_name());
-        write_atomic(&path, self.to_json().as_bytes())?;
+        write_versioned(&path, self, SAVE_VERSION)?;
         Ok(path)
     }
 
@@ -172,6 +195,56 @@ mod tests {
     fn round_trip_in_memory() {
         let data = sample();
         assert_eq!(SaveData::from_json(&data.to_json()).unwrap(), data);
+    }
+
+    #[test]
+    fn a_fresh_save_uses_the_current_format() {
+        let fresh = SaveData::default();
+        assert_eq!(SaveData::from_json(&fresh.to_json()).unwrap(), fresh);
+    }
+
+    #[test]
+    fn a_bad_frame_cannot_replace_the_last_good_quicksave() {
+        let dir = temp_dir("bad_frame");
+        let slot = SaveSlot::Quick;
+        let good = sample();
+        let path = good.save(&dir, slot).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut bad = [good; 3];
+        bad[0].player.position[0] = f32::NAN;
+        bad[1].camera.pitch = f32::INFINITY;
+        bad[2].stats.play_time = f64::NAN;
+        for frame in bad {
+            assert!(frame.save(&dir, slot).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(SaveData::load(&dir, slot).unwrap(), good);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_oversized_version_cannot_wrap_to_a_legacy_save() {
+        assert!(SaveData::from_json(r#"{"version":4294967297}"#).is_err());
+    }
+
+    #[test]
+    fn an_overflowing_camera_cannot_enter_the_game() {
+        let mut value = serde_json::to_value(sample()).unwrap();
+        value["camera"]["yaw"] = json!(1e80);
+        assert!(SaveData::from_json(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_quicksave_from_a_newer_build_stays_intact() {
+        let dir = temp_dir("future");
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot = SaveSlot::Quick;
+        let path = dir.join(slot.file_name());
+        let future = br#"{"version":99,"level":"chapter 3"}"#;
+        std::fs::write(&path, future).unwrap();
+        assert!(matches!(sample().save(&dir, slot), Err(FileError::TooNew { found: 99, .. })));
+        assert_eq!(std::fs::read(path).unwrap(), future);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
