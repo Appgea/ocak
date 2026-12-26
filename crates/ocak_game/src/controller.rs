@@ -334,7 +334,7 @@ fn perch_gap(c: &crate::collision::Contact) -> f32 {
 fn depenetrate(world: &CollisionWorld, cfg: &ControllerConfig, mut feet: Vec3) -> Vec3 {
     let walkable = cfg.min_ground_normal_y();
     for _ in 0..6 {
-        let contacts = world.contacts(&cfg.capsule(feet), walkable);
+        let contacts = world.iter_contacts(cfg.capsule(feet), walkable);
         let mut moved = false;
         for c in contacts {
             if c.depth < SKIN {
@@ -390,9 +390,8 @@ fn ground_below(world: &CollisionWorld, cfg: &ControllerConfig, feet: Vec3, reac
     let walkable = cfg.min_ground_normal_y();
     let touching = |d: f32| {
         world
-            .contacts(&cfg.capsule(feet - Vec3::Y * d), walkable)
-            .iter()
-            .any(|c| c.depth > SKIN * 0.5 && supports(c, cfg))
+            .iter_contacts(cfg.capsule(feet - Vec3::Y * d), walkable)
+            .any(|c| c.depth > SKIN * 0.5 && supports(&c, cfg))
     };
     // Find the first lowered position that overlaps something.
     let mut free = 0.0_f32;
@@ -431,8 +430,7 @@ fn ground_below(world: &CollisionWorld, cfg: &ControllerConfig, feet: Vec3, reac
     // Normal of the deepest walkable contact just inside the surface.
     let probe = cfg.capsule(feet - Vec3::Y * (distance + 0.01));
     world
-        .contacts(&probe, walkable)
-        .into_iter()
+        .iter_contacts(probe, walkable)
         .filter(|c| supports(c, cfg))
         .max_by(|a, b| a.depth.total_cmp(&b.depth))
         .map(|c| (distance, if c.normal.y >= walkable { c.normal } else { Vec3::Y }))

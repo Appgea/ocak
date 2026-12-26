@@ -183,21 +183,16 @@ impl CollisionWorld {
     /// Find where `capsule` overlaps the level. At most one contact per box.
     /// `walkable_y` is the smallest face normal height that counts as walkable ground.
     pub fn contacts(&self, capsule: &Capsule, walkable_y: f32) -> Vec<Contact> {
-        let mut out = Vec::new();
-        for solid in &self.boxes {
-            if let Some(contact) = capsule_vs_box(capsule, solid, walkable_y) {
-                out.push(contact);
-            }
-        }
-        out
+        self.iter_contacts(*capsule, walkable_y).collect()
+    }
+
+    pub(crate) fn iter_contacts(&self, capsule: Capsule, walkable_y: f32) -> impl Iterator<Item = Contact> + '_ {
+        self.boxes.iter().filter_map(move |solid| capsule_vs_box(&capsule, solid, walkable_y))
     }
 
     /// True if the capsule overlaps anything by more than `tolerance`.
     pub fn overlaps(&self, capsule: &Capsule, tolerance: f32) -> bool {
-        self.boxes
-            .iter()
-            .filter_map(|b| capsule_vs_box(capsule, b, 2.0))
-            .any(|c| c.depth > tolerance)
+        self.iter_contacts(*capsule, 2.0).any(|c| c.depth > tolerance)
     }
 
     /// The highest surface straight below `origin` within `max`, with its normal. Used to measure a ledge.
