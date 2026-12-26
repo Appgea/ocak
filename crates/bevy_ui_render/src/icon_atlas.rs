@@ -93,6 +93,19 @@ impl Icon {
     }
 }
 
+fn same_sampler(a: &ImageSampler, b: &ImageSampler) -> bool {
+    match (a, b) {
+        (ImageSampler::Descriptor(a), ImageSampler::Descriptor(b)) => {
+            let mut a = a.as_wgpu();
+            let mut b = b.as_wgpu();
+            a.label = None;
+            b.label = None;
+            a == b
+        }
+        _ => a == b,
+    }
+}
+
 impl UiIconAtlas {
     fn new(max_icon_size: u32, atlas_size: u32) -> Self {
         assert!(
@@ -180,7 +193,7 @@ impl UiIconAtlas {
         let page = self
             .pages
             .iter()
-            .position(|page| page.format == format && page.sampler == image.sampler);
+            .position(|page| page.format == format && same_sampler(&page.sampler, &image.sampler));
         let page = match page {
             Some(page) => page,
             None => {
@@ -233,7 +246,7 @@ impl UiIconAtlas {
             builder,
         } = &mut self.pages[icon.page];
         if image.texture_descriptor.format != *format
-            || image.sampler != *sampler
+            || !same_sampler(sampler, &image.sampler)
             || image.size().as_vec2() != icon.rect().size()
         {
             return false;
@@ -608,6 +621,37 @@ mod tests {
         assert_eq!(locate(&world, &waiting), Some(freed));
         assert_eq!(shade(&world, &waiting, -2), 9);
         assert!(world.resource::<UiIconAtlas>().waiting.is_empty());
+    }
+
+    #[test]
+    fn sampler_labels_do_not_split_an_inventory_across_textures() {
+        let mut world = world();
+        world.insert_resource(UiIconAtlas::new(12, 128));
+        let named = |shade: u8, name: String| {
+            let mut image = icon(12, shade);
+            let mut sampler = bevy_image::ImageSamplerDescriptor::linear();
+            sampler.label = Some(name);
+            image.sampler = ImageSampler::Descriptor(sampler);
+            image
+        };
+        let icons: Vec<_> = (0..64)
+            .map(|n| show(&mut world, named(n, format!("item-{n}"))))
+            .collect();
+        update(&mut world);
+        let id = icons[0].id();
+        let initial = locate(&world, &icons[0]).unwrap();
+        world
+            .resource_mut::<Assets<Image>>()
+            .insert(id, named(127, "upgraded".into()))
+            .unwrap();
+        world.write_message(AssetEvent::Modified { id });
+        update(&mut world);
+        let pages: HashSet<_> = icons.iter().map(|h| locate(&world, h).unwrap().0).collect();
+        for (i, h) in icons.iter().enumerate() {
+            assert_eq!(shade(&world, h, 0), if i == 0 { 127 } else { i as u8 });
+        }
+        assert_eq!(pages.len(), 1);
+        assert_eq!(locate(&world, &icons[0]), Some(initial));
     }
 
     #[test]
