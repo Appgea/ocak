@@ -131,6 +131,10 @@ impl UiIconAtlas {
     fn accepts(&self, id: AssetId<Image>, image: &Image) -> bool {
         let descriptor = &image.texture_descriptor;
         let size = descriptor.size;
+        // The border needs at least one source pixel in each direction.
+        if size.width == 0 || size.height == 0 || size.width.max(size.height) > self.max_icon_size {
+            return false;
+        }
         let clamps = match &image.sampler {
             ImageSampler::Default => true,
             ImageSampler::Descriptor(sampler) => {
@@ -146,7 +150,6 @@ impl UiIconAtlas {
         id != AssetId::default()
             && id != TRANSPARENT_IMAGE_HANDLE.id()
             && clamps
-            && size.width.max(size.height) <= self.max_icon_size
             && size.depth_or_array_layers == 1
             && descriptor.dimension == TextureDimension::D2
             && descriptor.mip_level_count == 1
@@ -244,7 +247,6 @@ impl UiIconAtlas {
             return false;
         };
         self.pages[icon.page].builder.remove(icon.slot);
-        self.without_space.clear();
         true
     }
 }
@@ -319,11 +321,19 @@ fn update_icon_atlas(
         }
     }
 
+    // So far only an image that gave up its slot can have moved. Retry the
+    // waiting images in the existing pass over live nodes, once per image.
+    let mut waiting = if moved.is_empty() {
+        HashSet::default()
+    } else {
+        core::mem::take(&mut atlas.without_space)
+    };
     for node in &nodes.p0() {
         let id = node.image.id();
         if !node.image_mode.uses_slices()
             && !atlas.icons.contains_key(&id)
             && !atlas.without_space.contains(&id)
+            && !waiting.contains(&id)
             && atlas.insert(id, &mut images)
         {
             moved.insert(id);
@@ -332,7 +342,15 @@ fn update_icon_atlas(
 
     if !moved.is_empty() {
         for mut node in &mut nodes.p1() {
-            if moved.contains(&node.image.id()) {
+            let id = node.image.id();
+            if !waiting.is_empty()
+                && !node.image_mode.uses_slices()
+                && waiting.remove(&id)
+                && atlas.insert(id, &mut images)
+            {
+                moved.insert(id);
+            }
+            if moved.contains(&id) {
                 node.set_changed();
             }
         }
@@ -490,6 +508,43 @@ mod tests {
         assert_eq!(locate(&world, &icons[2]), None);
         assert_eq!(locate(&world, &next), Some(freed));
         assert_eq!(shade(&world, &next, 0), 9);
+    }
+
+    #[test]
+    fn empty_images_have_no_edge_to_copy() {
+        let mut world = world();
+        for size in [UVec2::new(0, 10), UVec2::new(10, 0)] {
+            show(&mut world, new_image(size, Vec::new(), FORMAT));
+        }
+        update(&mut world);
+        assert!(world.resource::<UiIconAtlas>().pages.is_empty());
+    }
+
+    #[test]
+    fn an_unchanged_icon_takes_the_freed_slot() {
+        let mut world = world();
+        let icons: Vec<_> = (0..4)
+            .map(|shade| show(&mut world, icon(10, shade)))
+            .collect();
+        update(&mut world);
+        let freed = locate(&world, &icons[2]).unwrap();
+
+        let gone = world.resource_mut::<Assets<Image>>().add(icon(10, 8));
+        let node = world.spawn(ImageNode::new(gone.clone())).id();
+        let waiting = show(&mut world, icon(10, 9));
+        update(&mut world);
+        assert_eq!(locate(&world, &waiting), None);
+        assert_eq!(world.resource::<UiIconAtlas>().without_space.len(), 2);
+
+        world.despawn(node);
+        let id = icons[2].id();
+        world.resource_mut::<Assets<Image>>().remove(id);
+        world.write_message(AssetEvent::Removed { id });
+        update(&mut world);
+        assert_eq!(locate(&world, &gone), None);
+        assert_eq!(locate(&world, &waiting), Some(freed));
+        assert_eq!(shade(&world, &waiting, -2), 9);
+        assert!(world.resource::<UiIconAtlas>().without_space.is_empty());
     }
 
     #[test]
