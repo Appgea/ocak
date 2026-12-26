@@ -28,7 +28,7 @@ pub struct ParticleCamera;
 
 /// World-space effects can move with an entity. Increase burst_total to emit once.
 #[derive(Component)]
-#[require(Transform)]
+#[require(Transform, Visibility)]
 pub struct ParticleEffect {
     pub emitter: Emitter,
     pub burst_total: u32,
@@ -113,9 +113,9 @@ struct Pools {
 
 fn extract(
     cameras: Extract<Query<Entity, With<ParticleCamera>>>,
-    effects: Extract<Query<(Entity, &ParticleEffect, &GlobalTransform)>>,
-    suns: Extract<Query<(&DirectionalLight, &GlobalTransform)>>,
-    points: Extract<Query<(&PointLight, &GlobalTransform)>>,
+    effects: Extract<Query<(Entity, &ParticleEffect, &GlobalTransform, &InheritedVisibility)>>,
+    suns: Extract<Query<(&DirectionalLight, &GlobalTransform, &InheritedVisibility)>>,
+    points: Extract<Query<(&PointLight, &GlobalTransform, &InheritedVisibility)>>,
     ambient: Extract<Option<Res<GlobalAmbientLight>>>,
     time: Extract<Res<Time>>,
     mut scene: ResMut<Scene>,
@@ -125,7 +125,10 @@ fn extract(
     scene.cameras.extend(cameras.iter());
     scene.dt = time.delta_secs();
     scene.effects.clear();
-    for (entity, effect, transform) in &effects {
+    for (entity, effect, transform, visible) in &effects {
+        if !visible.get() {
+            continue;
+        }
         let mut e = effect.emitter.clone();
         e.origin = transform
             .transform_point(Vec3::from_array(e.origin))
@@ -145,8 +148,9 @@ fn extract(
     scene.cameras = cameras;
     scene.sun = Vec3::ZERO;
     scene.sun_dir = Vec3::Y;
-    if let Some((sun, transform)) = suns
+    if let Some((sun, transform, _)) = suns
         .iter()
+        .filter(|(_, _, visible)| visible.get())
         .max_by(|a, b| a.0.illuminance.total_cmp(&b.0.illuminance))
     {
         scene.sun_dir = *transform.back();
@@ -159,8 +163,8 @@ fn extract(
     scene.lights.extend(
         points
             .iter()
-            .filter(|(l, _)| l.intensity > 0.)
-            .map(|(l, t)| SceneLight {
+            .filter(|(l, _, visible)| visible.get() && l.intensity > 0.)
+            .map(|(l, t, _)| SceneLight {
                 position: t.translation(),
                 range: l.range,
                 radiance: l.color.to_linear().to_vec3() * l.intensity / (4. * PI) / PI,
@@ -319,4 +323,77 @@ fn draw(
         span.end(ctx.command_encoder());
     }
     span.end(ctx.command_encoder());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::{
+        camera::visibility::VisibilityPlugin,
+        ecs::schedule::ScheduleLabel,
+        mesh::skinning::SkinnedMeshInverseBindposes,
+        render::{extract_plugin::ExtractPlugin, Render, RenderSystems},
+    };
+
+    fn scene_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+            .add_plugins((
+                VisibilityPlugin,
+                ExtractPlugin::<RenderApp>::new(
+                    |_, _| {},
+                    Render::base_schedule,
+                    Render.intern(),
+                    RenderSystems::ExtractCommands.intern(),
+                    RenderSystems::PostCleanup.intern(),
+                ),
+                ParticlePlugin,
+            ));
+        app
+    }
+
+    fn frame(app: &mut App) -> &Scene {
+        app.update();
+        app.sub_app(RenderApp).world().resource::<Scene>()
+    }
+
+    #[test]
+    fn fire_follows_its_parent_without_hiding_other_emitters() {
+        let mut app = scene_app();
+        let fire = crate::Preset::Fire.effect();
+        let layers = fire.layers.len();
+        let root = fire.spawn_in(app.world_mut(), Transform::default());
+        let rain = crate::Preset::Rain.effect();
+        rain.spawn_in(app.world_mut(), Transform::default());
+        assert_eq!(frame(&mut app).effects.len(), layers + 1);
+        app.world_mut().entity_mut(root).insert(Visibility::Hidden);
+        let hidden = frame(&mut app);
+        assert_eq!(hidden.effects.len(), 1);
+        assert!(hidden.lights.is_empty());
+        app.world_mut().entity_mut(root).insert(Visibility::Inherited);
+        let visible = frame(&mut app);
+        assert_eq!(visible.effects.len(), layers + 1);
+        assert_eq!(visible.lights.len(), 1);
+    }
+
+    #[test]
+    fn hidden_lights_do_not_shade_visible_smoke() {
+        let mut app = scene_app();
+        crate::Preset::Smoke
+            .effect()
+            .spawn_in(app.world_mut(), Transform::default());
+        let room = app.world_mut().spawn(Visibility::Hidden).id();
+        app.world_mut().spawn((PointLight::default(), ChildOf(room)));
+        app.world_mut()
+            .spawn((DirectionalLight::default(), ChildOf(room)));
+        let hidden = frame(&mut app);
+        assert_eq!(hidden.sun, Vec3::ZERO);
+        assert!(hidden.lights.is_empty());
+        app.world_mut().entity_mut(room).insert(Visibility::Visible);
+        let visible = frame(&mut app);
+        assert_ne!(visible.sun, Vec3::ZERO);
+        assert_eq!(visible.lights.len(), 1);
+    }
 }
