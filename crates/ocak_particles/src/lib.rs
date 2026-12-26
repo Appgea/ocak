@@ -273,6 +273,37 @@ pub struct Targets<'a> {
     pub haze: Option<&'a wgpu::TextureView>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipelineKey {
+    format: wgpu::TextureFormat,
+    points: bool,
+    haze: bool,
+    volume: bool,
+    sorted: bool,
+}
+
+impl PipelineKey {
+    fn new(format: wgpu::TextureFormat, key: PoolKey) -> Self {
+        Self {
+            format,
+            points: key.points,
+            haze: key.haze,
+            volume: key.volume,
+            sorted: key.sorted(),
+        }
+    }
+}
+
+struct ParticlePipelines {
+    sampler: wgpu::Sampler,
+    sim_layout: wgpu::BindGroupLayout,
+    draw_layout: wgpu::BindGroupLayout,
+    compute: wgpu::ComputePipeline,
+    volume: Option<[wgpu::ComputePipeline; 3]>,
+    sort: Option<sort::SortPipelines>,
+    render: wgpu::RenderPipeline,
+}
+
 pub struct ParticlePool {
     sort: Option<sort::AlphaSort>,
     state: wgpu::Buffer,
@@ -280,14 +311,7 @@ pub struct ParticlePool {
     density: wgpu::Buffer,
     lit: wgpu::Buffer,
     atlas: Arc<Atlas>,
-    sampler: wgpu::Sampler,
-    sim_layout: wgpu::BindGroupLayout,
-    draw_layout: wgpu::BindGroupLayout,
-    compute: wgpu::ComputePipeline,
-    vol_clear: wgpu::ComputePipeline,
-    vol_splat: wgpu::ComputePipeline,
-    vol_march: wgpu::ComputePipeline,
-    render: wgpu::RenderPipeline,
+    pipelines: Arc<ParticlePipelines>,
     pub key: PoolKey,
     clock: SpawnClock,
     time: f32,
@@ -318,15 +342,10 @@ fn storage(read_only: bool) -> wgpu::BindingType {
     }
 }
 
-impl ParticlePool {
-    pub fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        emitter: &Emitter,
-        atlas: Arc<Atlas>,
-    ) -> Self {
+impl ParticlePipelines {
+    fn new(device: &wgpu::Device, key: PipelineKey) -> Self {
         use wgpu::{ShaderStages as S, *};
-        let key = PoolKey::of(emitter);
+        let format = key.format;
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Ocak particles"),
             source: ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
@@ -393,9 +412,11 @@ impl ParticlePool {
             })
         };
         let compute = compute_pipeline("simulate");
-        let vol_clear = compute_pipeline("vol_clear");
-        let vol_splat = compute_pipeline("vol_splat");
-        let vol_march = compute_pipeline("vol_march");
+        let volume = key.volume.then(|| [
+            compute_pipeline("vol_clear"),
+            compute_pipeline("vol_splat"),
+            compute_pipeline("vol_march"),
+        ]);
         let (target_format, blend, fragment) = if key.haze {
             let add = BlendComponent {
                 src_factor: BlendFactor::One,
@@ -410,7 +431,7 @@ impl ParticlePool {
                 },
                 "haze",
             )
-        } else if emitter.points {
+        } else if key.points {
             (
                 format,
                 BlendState::PREMULTIPLIED_ALPHA_BLENDING,
@@ -424,7 +445,7 @@ impl ParticlePool {
             layout: Some(&draw_pipeline_layout),
             vertex: VertexState {
                 module: &shader,
-                entry_point: Some(if emitter.points { "point" } else { "billboard" }),
+                entry_point: Some(if key.points { "point" } else { "billboard" }),
                 compilation_options: Default::default(),
                 buffers: &[Some(VertexBufferLayout {
                     array_stride: 32,
@@ -433,7 +454,7 @@ impl ParticlePool {
                 })],
             },
             primitive: PrimitiveState {
-                topology: if emitter.points {
+                topology: if key.points {
                     PrimitiveTopology::PointList
                 } else {
                     PrimitiveTopology::TriangleList
@@ -455,6 +476,42 @@ impl ParticlePool {
             multiview_mask: None,
             cache: None,
         });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            sampler,
+            sim_layout,
+            draw_layout,
+            compute,
+            volume,
+            sort: key.sorted.then(|| sort::SortPipelines::new(device)),
+            render,
+        }
+    }
+}
+
+impl ParticlePool {
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        emitter: &Emitter,
+        atlas: Arc<Atlas>,
+    ) -> Self {
+        let key = PoolKey::of(emitter);
+        let programs = ParticlePipelines::new(device, PipelineKey::new(format, key));
+        Self::with_pipelines(device, key, atlas, Arc::new(programs))
+    }
+
+    fn with_pipelines(
+        device: &wgpu::Device,
+        key: PoolKey,
+        atlas: Arc<Atlas>,
+        pipelines: Arc<ParticlePipelines>,
+    ) -> Self {
+        use wgpu::*;
         let buffer = |label, size, usage| {
             device.create_buffer(&BufferDescriptor {
                 label: Some(label),
@@ -465,7 +522,7 @@ impl ParticlePool {
         };
         let state = buffer(
             "Particle position, age, velocity and lifetime",
-            u64::from(emitter.capacity.get()) * 32,
+            u64::from(key.capacity.get()) * 32,
             BufferUsages::STORAGE | BufferUsages::VERTEX,
         );
         let params = buffer(
@@ -485,29 +542,17 @@ impl ParticlePool {
                 buffer("Unused light grid", 16, BufferUsages::STORAGE),
             )
         };
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..Default::default()
+        let sort = pipelines.sort.as_ref().map(|sort| {
+            sort::AlphaSort::new(device, key.capacity.get(), &params, &state, sort)
         });
-        let sort = key
-            .sorted()
-            .then(|| sort::AlphaSort::new(device, emitter.capacity.get(), &params, &state));
         Self {
             state,
             params,
             density,
             lit,
             atlas,
-            sampler,
-            sim_layout,
-            draw_layout,
+            pipelines,
             sort,
-            compute,
-            vol_clear,
-            vol_splat,
-            vol_march,
-            render,
             key,
             clock: Default::default(),
             time: 0.,
@@ -591,7 +636,7 @@ impl ParticlePool {
         };
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Simulate particles"),
-            layout: &self.sim_layout,
+            layout: &self.pipelines.sim_layout,
             entries: &[
                 uniform.clone(),
                 depth_entry.clone(),
@@ -619,15 +664,15 @@ impl ParticlePool {
                 }),
             });
             pass.set_bind_group(0, &group, &[]);
-            pass.set_pipeline(&self.compute);
+            pass.set_pipeline(&self.pipelines.compute);
             pass.dispatch_workgroups(self.key.capacity.get().div_ceil(128), 1, 1);
-            if self.key.volume {
+            if let Some([clear, splat, march]) = &self.pipelines.volume {
                 let cells = GRID * GRID * GRID / 64;
-                pass.set_pipeline(&self.vol_clear);
+                pass.set_pipeline(clear);
                 pass.dispatch_workgroups(cells, 1, 1);
-                pass.set_pipeline(&self.vol_splat);
+                pass.set_pipeline(splat);
                 pass.dispatch_workgroups(self.key.capacity.get().div_ceil(128), 1, 1);
-                pass.set_pipeline(&self.vol_march);
+                pass.set_pipeline(march);
                 pass.dispatch_workgroups(cells, 1, 1);
             }
         }
@@ -636,7 +681,7 @@ impl ParticlePool {
         }
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Draw particles"),
-            layout: &self.draw_layout,
+            layout: &self.pipelines.draw_layout,
             entries: &[
                 uniform,
                 depth_entry,
@@ -646,7 +691,7 @@ impl ParticlePool {
                 },
                 BindGroupEntry {
                     binding: 4,
-                    resource: BindingResource::Sampler(&self.sampler),
+                    resource: BindingResource::Sampler(&self.pipelines.sampler),
                 },
                 BindGroupEntry {
                     binding: 7,
@@ -672,7 +717,7 @@ impl ParticlePool {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&self.render);
+        pass.set_pipeline(&self.pipelines.render);
         pass.set_bind_group(0, &group, &[]);
         pass.set_vertex_buffer(
             0,
@@ -746,6 +791,31 @@ mod tests {
         };
         assert_eq!(pinned.volume_bounds(), ([1., 2., 3.], 4.));
     }
+    #[test]
+    fn dust_layers_share_pipelines_but_different_passes_do_not() {
+        let key = |emitter: &Emitter| {
+            PipelineKey::new(wgpu::TextureFormat::Rgba16Float, PoolKey::of(emitter))
+        };
+        let dust = Preset::Dust.effect();
+        let mut cloud = dust.layers[0].emitter.clone();
+        cloud.shadow = 0.;
+        let motes = &dust.layers[1].emitter;
+        assert_ne!(PoolKey::of(&cloud), PoolKey::of(motes));
+        assert_eq!(key(&cloud), key(motes));
+        cloud.shadow = 1.;
+        assert_ne!(key(&cloud), key(motes));
+        let fire = Preset::Fire.effect();
+        let flame = &fire.layers[0].emitter;
+        let embers = &fire.layers[1].emitter;
+        assert_eq!(key(flame), key(embers));
+        assert_ne!(key(flame), key(motes));
+        assert_ne!(key(flame), key(&fire.layers[3].emitter));
+        assert_ne!(
+            key(motes),
+            PipelineKey::new(wgpu::TextureFormat::Bgra8Unorm, PoolKey::of(motes)),
+        );
+    }
+
     #[test]
     fn pool_key_reacts_to_what_changes_the_pipeline() {
         let base = Emitter::default();

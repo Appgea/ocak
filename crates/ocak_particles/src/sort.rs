@@ -12,8 +12,44 @@ pub(super) struct AlphaSort {
     groups: u32,
 }
 
+#[derive(Clone)]
+pub(super) struct SortPipelines {
+    initial: ComputePipeline,
+    merge: ComputePipeline,
+    gather: ComputePipeline,
+}
+
+impl SortPipelines {
+    pub fn new(device: &Device) -> Self {
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Sort soft particles"),
+            source: ShaderSource::Wgsl(include_str!("sort.wgsl").into()),
+        });
+        let pipeline = |name| {
+            device.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some(name),
+                module: &module,
+                entry_point: Some(name),
+                layout: None,
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let initial = pipeline("initial");
+        let merge = pipeline("merge");
+        let gather = pipeline("gather");
+        Self { initial, merge, gather }
+    }
+}
+
 impl AlphaSort {
-    pub fn new(device: &Device, capacity: u32, params: &Buffer, state: &Buffer) -> Self {
+    pub fn new(
+        device: &Device,
+        capacity: u32,
+        params: &Buffer,
+        state: &Buffer,
+        pipelines: &SortPipelines,
+    ) -> Self {
         let padded = capacity.max(128).next_power_of_two();
         let buffer = |label, size, usage| {
             device.create_buffer(&BufferDescriptor {
@@ -33,23 +69,7 @@ impl AlphaSort {
             u64::from(capacity) * 32,
             BufferUsages::STORAGE | BufferUsages::VERTEX,
         );
-        let module = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Sort soft particles"),
-            source: ShaderSource::Wgsl(include_str!("sort.wgsl").into()),
-        });
-        let pipeline = |name| {
-            device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some(name),
-                module: &module,
-                entry_point: Some(name),
-                layout: None,
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let initial = pipeline("initial");
-        let merge = pipeline("merge");
-        let gather = pipeline("gather");
+        let SortPipelines { initial, merge, gather } = pipelines.clone();
         let bind = |pipe: &ComputePipeline, entries: &[BindGroupEntry]| {
             device.create_bind_group(&BindGroupDescriptor {
                 label: Some("Particle sort"),

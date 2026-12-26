@@ -1,7 +1,7 @@
 use crate::{
     haze::{Offsets, Resolve},
     light::drive_lights,
-    Atlas, Emitter, Lights, ParticlePool, PoolKey, Targets, View,
+    Atlas, Emitter, Lights, ParticlePipelines, ParticlePool, PipelineKey, PoolKey, Targets, View,
 };
 use bevy::{
     camera::Camera3d,
@@ -13,7 +13,7 @@ use bevy::{
         diagnostic::RecordDiagnostics,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
-        Extract, ExtractSchedule, RenderApp,
+        Extract, ExtractSchedule, GpuResourceAppExt, RenderApp,
     },
 };
 use std::{
@@ -51,7 +51,7 @@ impl Plugin for ParticlePlugin {
             });
             render
                 .init_resource::<Scene>()
-                .init_resource::<Pools>()
+                .init_gpu_resource::<Pools>()
                 .add_systems(ExtractSchedule, extract)
                 .add_systems(
                     Core3d,
@@ -105,6 +105,7 @@ struct PoolEntry {
 
 #[derive(Resource, Default)]
 struct Pools {
+    pipelines: HashMap<PipelineKey, Arc<ParticlePipelines>>,
     pools: HashMap<(Entity, Entity), PoolEntry>,
     atlases: HashMap<Option<(crate::FlipbookKind, u32, u32)>, Arc<Atlas>>,
     haze: HashMap<Entity, Offsets>,
@@ -264,8 +265,14 @@ fn draw(
                     Arc::new(Atlas::new(device.wgpu_device(), &queue, book.as_ref()))
                 })
                 .clone();
+            let program = PipelineKey::new(format, key);
+            let pipelines = pools
+                .pipelines
+                .entry(program)
+                .or_insert_with(|| Arc::new(ParticlePipelines::new(device.wgpu_device(), program)))
+                .clone();
             PoolEntry {
-                pool: ParticlePool::new(device.wgpu_device(), format, e, atlas),
+                pool: ParticlePool::with_pipelines(device.wgpu_device(), key, atlas, pipelines),
                 burst_seen: 0,
                 format,
             }
@@ -358,6 +365,9 @@ mod tests {
                 ),
                 ParticlePlugin,
             ));
+        app.sub_app_mut(RenderApp)
+            .world_mut()
+            .run_schedule(bevy::render::RenderStartup);
         app
     }
 
