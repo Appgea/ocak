@@ -120,39 +120,24 @@ pub fn ktx2_buffer_to_image(
         TextureError::FormatRequiresTranscodingError(transcode_format) => {
             let mut transcoded = vec![Vec::default(); levels.len()];
             let texture_format = match transcode_format {
-                TranscodeFormat::R8UnormSrgb => {
-                    let (mut original_width, mut original_height) = (width, height);
-
-                    for (level, level_data) in levels.iter().enumerate() {
-                        transcoded[level] = level_data
-                            .iter()
-                            .copied()
-                            .map(|v| (Srgba::gamma_function(v as f32 / 255.) * 255.).floor() as u8)
-                            .collect::<Vec<u8>>();
-
-                        // Next mip dimensions are half the current, minimum 1x1
-                        original_width = (original_width / 2).max(1);
-                        original_height = (original_height / 2).max(1);
+                TranscodeFormat::R8UnormSrgb | TranscodeFormat::Rg8UnormSrgb => {
+                    // Both formats apply the same transfer function to every byte.
+                    static LINEAR: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
+                        core::array::from_fn(|v| {
+                            (Srgba::gamma_function(v as f32 / 255.) * 255.).floor() as u8
+                        })
+                    });
+                    let table = &*LINEAR;
+                    for level in &mut levels {
+                        for value in level.to_mut() {
+                            *value = table[*value as usize];
+                        }
                     }
-
-                    TextureFormat::R8Unorm
-                }
-                TranscodeFormat::Rg8UnormSrgb => {
-                    let (mut original_width, mut original_height) = (width, height);
-
-                    for (level, level_data) in levels.iter().enumerate() {
-                        transcoded[level] = level_data
-                            .iter()
-                            .copied()
-                            .map(|v| (Srgba::gamma_function(v as f32 / 255.) * 255.).floor() as u8)
-                            .collect::<Vec<u8>>();
-
-                        // Next mip dimensions are half the current, minimum 1x1
-                        original_width = (original_width / 2).max(1);
-                        original_height = (original_height / 2).max(1);
-                    }
-
-                    TextureFormat::Rg8Unorm
+                    return Ok(if matches!(transcode_format, TranscodeFormat::R8UnormSrgb) {
+                        TextureFormat::R8Unorm
+                    } else {
+                        TextureFormat::Rg8Unorm
+                    });
                 }
                 TranscodeFormat::Rgb8 => {
                     for (level, level_data) in levels.iter().enumerate() {
