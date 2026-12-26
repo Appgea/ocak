@@ -964,36 +964,33 @@ fn decode_rgba(bytes: &[u8], srgb: bool) -> Vec<u8> {
 }
 
 /// A 2D array texture from equally sized RGBA8 layers, with a full mip chain per layer.
-fn texture_array(layers: &[Vec<u8>], kind: MaterialMip, srgb: bool) -> Image {
+fn texture_array(layers: impl ExactSizeIterator<Item = Vec<u8>>, kind: MaterialMip) -> Image {
     const S: usize = 1024;
-    let mut all = Vec::new();
-    let mut levels = 1;
-    for layer in layers {
-        let (mut w, mut h) = (S, S);
-        let mut level = layer.clone();
+    let count = layers.len();
+    let levels = S.ilog2() + 1;
+    let bytes: usize = (0..levels).map(|i| (S >> i).pow(2) * 4).sum();
+    let mut all = Vec::with_capacity(bytes * count);
+    for mut level in layers {
+        let mut size = S;
         all.extend_from_slice(&level);
-        levels = 1;
-        while w > 1 || h > 1 {
-            level = kind.downsample(&level, w, h);
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
+        while size > 1 {
+            level = kind.downsample(&level, size, size);
+            size /= 2;
             all.extend_from_slice(&level);
-            levels += 1;
         }
     }
-    let format = if srgb {
+    let format = if kind == MaterialMip::Srgb {
         TextureFormat::Rgba8UnormSrgb
     } else {
         TextureFormat::Rgba8Unorm
     };
-    let mut img = Image::new_fill(
+    let mut img = Image::new_uninit(
         Extent3d {
             width: S as u32,
             height: S as u32,
-            depth_or_array_layers: layers.len() as u32,
+            depth_or_array_layers: count as u32,
         },
         TextureDimension::D2,
-        &[0, 0, 0, 255],
         format,
         RenderAssetUsages::RENDER_WORLD,
     );
@@ -1016,26 +1013,24 @@ macro_rules! layer_bytes {
 /// The three texture arrays of the terrain: colour, normals, and AO/roughness/height.
 fn terrain_textures() -> (Image, Image, Image) {
     // Order must match the layer constants in terrain.wesl: grass, rock, dirt, snow, scree.
-    let diff: Vec<Vec<u8>> = [
+    let diff = [
         layer_bytes!("grass", "diff"),
         layer_bytes!("rock", "diff"),
         layer_bytes!("dirt", "diff"),
         layer_bytes!("snow", "diff"),
         layer_bytes!("scree", "diff"),
     ]
-    .iter()
-    .map(|b| decode_rgba(b, true))
-    .collect();
-    let nor: Vec<Vec<u8>> = [
+    .into_iter()
+    .map(|b| decode_rgba(b, true));
+    let nor = [
         layer_bytes!("grass", "nor_gl"),
         layer_bytes!("rock", "nor_gl"),
         layer_bytes!("dirt", "nor_gl"),
         layer_bytes!("snow", "nor_gl"),
         layer_bytes!("scree", "nor_gl"),
     ]
-    .iter()
-    .map(|b| decode_rgba(b, false))
-    .collect();
+    .into_iter()
+    .map(|b| decode_rgba(b, false));
     let arm_src = [
         layer_bytes!("grass", "arm"),
         layer_bytes!("rock", "arm"),
@@ -1050,9 +1045,9 @@ fn terrain_textures() -> (Image, Image, Image) {
         layer_bytes!("snow", "disp"),
         layer_bytes!("scree", "disp"),
     ];
-    let arm: Vec<Vec<u8>> = arm_src
-        .iter()
-        .zip(disp_src.iter())
+    let arm = arm_src
+        .into_iter()
+        .zip(disp_src)
         .map(|(a, d)| {
             let mut a = decode_rgba(a, false);
             let d = decode_rgba(d, false);
@@ -1060,12 +1055,11 @@ fn terrain_textures() -> (Image, Image, Image) {
                 pa[2] = pd[0];
             }
             a
-        })
-        .collect();
+        });
     (
-        texture_array(&diff, MaterialMip::Srgb, true),
-        texture_array(&nor, MaterialMip::TangentNormal, false),
-        texture_array(&arm, MaterialMip::Linear, false),
+        texture_array(diff, MaterialMip::Srgb),
+        texture_array(nor, MaterialMip::TangentNormal),
+        texture_array(arm, MaterialMip::Linear),
     )
 }
 
