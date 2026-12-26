@@ -91,11 +91,16 @@ impl ClipSample {
     }
 }
 
+// Adjacent frames of a clip tend to be close in feature space.
+const BLOCK: usize = 32;
+
 /// Exact nearest-frame search. Equal distances choose the earliest database row.
 pub struct Database {
     mean: Feature,
     scale: Feature,
     rows: Vec<Feature>,
+    // The first block always establishes the initial best distance.
+    bounds: Vec<(Feature, Feature)>,
 }
 
 impl Database {
@@ -128,25 +133,56 @@ impl Database {
             }))
         });
         let transform = |row: &Feature| std::array::from_fn(|i| (row[i] - mean[i]) * scale[i]);
+        let rows: Vec<Feature> = rows.iter().map(transform).collect();
+        let bounds = rows
+            .chunks(BLOCK)
+            .skip(1)
+            .map(|block| {
+                let mut low = block[0];
+                let mut high = low;
+                for row in &block[1..] {
+                    for i in 0..8 {
+                        low[i] = low[i].min(row[i]);
+                        high[i] = high[i].max(row[i]);
+                    }
+                }
+                (low, high)
+            })
+            .collect();
         Self {
             mean,
             scale,
-            rows: rows.iter().map(transform).collect(),
+            rows,
+            bounds,
         }
     }
 
     pub fn nearest(&self, query: &Feature) -> usize {
         let q: Feature = std::array::from_fn(|i| (query[i] - self.mean[i]) * self.scale[i]);
         let mut best = (f32::INFINITY, 0);
-        for (index, row) in self.rows.iter().enumerate() {
-            let mut distance = Vec4::ZERO;
-            for i in 0..8 {
-                let d = row[i] - q[i];
-                distance += d * d;
+        for (index, block) in self.rows.chunks(BLOCK).enumerate() {
+            if index > 0 {
+                let (low, high) = &self.bounds[index - 1];
+                // Even the closest point in the box must beat the earlier frame.
+                let mut gap = Vec4::ZERO;
+                for i in 0..8 {
+                    let d = q[i].max(low[i]).min(high[i]) - q[i];
+                    gap += d * d;
+                }
+                if gap.element_sum() >= best.0 {
+                    continue;
+                }
             }
-            let cost = distance.element_sum();
-            if cost < best.0 {
-                best = (cost, index);
+            for (offset, row) in block.iter().enumerate() {
+                let mut distance = Vec4::ZERO;
+                for i in 0..8 {
+                    let d = row[i] - q[i];
+                    distance += d * d;
+                }
+                let cost = distance.element_sum();
+                if cost < best.0 {
+                    best = (cost, index * BLOCK + offset);
+                }
             }
         }
         best.1
@@ -200,6 +236,38 @@ mod tests {
         assert_eq!(db.nearest(&row(600.0, 0.9)), 1);
         assert_eq!(db.nearest(&row(1000.0, 0.0)), 0);
     }
+    #[test]
+    fn search_matches_every_frame_including_ties_and_a_short_last_block() {
+        let feature = |x: f32| -> Feature {
+            std::array::from_fn(|i| {
+                let t = x * (i + 1) as f32;
+                Vec4::new(t.sin(), t.cos(), x, 0.0)
+            })
+        };
+        let mut rows: Vec<_> = (0..3 * BLOCK + 1).map(|i| feature(i as f32)).collect();
+        rows[2 * BLOCK] = rows[1];
+        let db = Database::new(&rows);
+        assert_eq!(db.nearest(&rows[2 * BLOCK]), 1);
+        assert_eq!(db.nearest(rows.last().unwrap()), rows.len() - 1);
+
+        for step in -10..=2 * rows.len() as i32 {
+            let query = feature(step as f32 * 0.5);
+            let mut best = (f32::INFINITY, 0);
+            for (index, row) in db.rows.iter().enumerate() {
+                let mut distance = Vec4::ZERO;
+                for i in 0..8 {
+                    let d = row[i] - (query[i] - db.mean[i]) * db.scale[i];
+                    distance += d * d;
+                }
+                let cost = distance.element_sum();
+                if cost < best.0 {
+                    best = (cost, index);
+                }
+            }
+            assert_eq!(db.nearest(&query), best.1);
+        }
+    }
+
     #[test]
     fn decay_preserves_initial_velocity_and_ends_at_zero() {
         let x = Vec3::X;
