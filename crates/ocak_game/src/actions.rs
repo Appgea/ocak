@@ -306,6 +306,11 @@ impl InputMap {
 pub trait InputSource {
     /// Strength of one binding.
     fn value(&self, binding: Binding) -> f32;
+
+    /// A complete press and release between samples, if the device tracks both edges.
+    fn tapped(&self, _binding: Binding) -> bool {
+        false
+    }
 }
 
 /// The live state of every action this frame and last frame, plus the camera look delta.
@@ -313,6 +318,7 @@ pub trait InputSource {
 pub struct ActionState {
     now: [f32; Action::ALL.len()],
     before: [f32; Action::ALL.len()],
+    tapped: [bool; Action::ALL.len()],
     /// Camera look this frame, in radians-ish units already scaled by the device (mouse pixels or stick).
     pub look: Vec2,
 }
@@ -325,6 +331,7 @@ impl ActionState {
     pub fn begin_frame(&mut self) {
         self.before = self.now;
         self.now = [0.0; Action::ALL.len()];
+        self.tapped.fill(false);
         self.look = Vec2::ZERO;
     }
 
@@ -337,12 +344,13 @@ impl ActionState {
     /// Read every action from an input source using a map. Call after `begin_frame`.
     pub fn read(&mut self, map: &InputMap, source: &impl InputSource) {
         for action in Action::ALL {
-            let value = map
-                .get(action)
-                .iter()
-                .map(|binding| source.value(binding))
-                .fold(0.0, f32::max);
+            let bindings = map.get(action);
+            let value = bindings.iter().map(|binding| source.value(binding)).fold(0.0, f32::max);
             self.set(action, value);
+            let i = action.index();
+            if !self.pressed(action) {
+                self.tapped[i] |= bindings.iter().any(|binding| source.tapped(binding));
+            }
         }
     }
 
@@ -358,12 +366,14 @@ impl ActionState {
 
     /// Went down this frame.
     pub fn just_pressed(&self, action: Action) -> bool {
-        self.pressed(action) && self.before[action.index()] < PRESS_THRESHOLD
+        let i = action.index();
+        if self.pressed(action) { self.before[i] < PRESS_THRESHOLD } else { self.tapped[i] }
     }
 
     /// Went up this frame.
     pub fn just_released(&self, action: Action) -> bool {
-        !self.pressed(action) && self.before[action.index()] >= PRESS_THRESHOLD
+        let i = action.index();
+        !self.pressed(action) && (self.before[i] >= PRESS_THRESHOLD || self.tapped[i])
     }
 
     /// Move input as a vector: x is right, y is forward. Length is at most 1.
@@ -402,6 +412,15 @@ pub struct LiveInput<'a> {
 }
 
 impl InputSource for LiveInput<'_> {
+    fn tapped(&self, binding: Binding) -> bool {
+        match binding {
+            Binding::Key(key) => self.keys.just_pressed(key) && self.keys.just_released(key),
+            Binding::Mouse(button) => self.mouse.just_pressed(button) && self.mouse.just_released(button),
+            Binding::Pad(button) => self.pads.iter().any(|pad| pad.just_pressed(button) && pad.just_released(button)),
+            Binding::PadAxis { .. } => false,
+        }
+    }
+
     fn value(&self, binding: Binding) -> f32 {
         match binding {
             Binding::Key(key) => self.keys.pressed(key) as u8 as f32,
@@ -434,6 +453,77 @@ mod tests {
     fn frame(state: &mut ActionState, map: &InputMap, held: &[Binding]) {
         state.begin_frame();
         state.read(map, &Held(held.to_vec()));
+    }
+
+    #[test]
+    fn short_button_taps_have_both_edges_but_no_held_frame() {
+        let mut map = InputMap::default();
+        map.rebind(Action::QuickLoad, Binding::Mouse(MouseButton::Left));
+        let mut keys = ButtonInput::default();
+        let mut mouse = ButtonInput::default();
+        let mut pad = Gamepad::default();
+        keys.press(KeyCode::F5);
+        keys.release(KeyCode::F5);
+        mouse.press(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        pad.digital_mut().press(GamepadButton::South);
+        pad.digital_mut().release(GamepadButton::South);
+        let mut state = ActionState::default();
+        let taps = [Action::QuickSave, Action::QuickLoad, Action::Jump];
+        state.read(&map, &LiveInput { keys: &keys, mouse: &mouse, pads: &[&pad] });
+        for action in taps {
+            assert!(state.just_pressed(action), "{action:?}");
+            assert!(state.just_released(action), "{action:?}");
+            assert!(!state.pressed(action));
+            assert_eq!(state.value(action), 0.0);
+        }
+        keys.clear();
+        mouse.clear();
+        pad.digital_mut().clear();
+        state.begin_frame();
+        state.read(&map, &LiveInput { keys: &keys, mouse: &mouse, pads: &[&pad] });
+        for action in taps {
+            assert!(!state.just_pressed(action));
+            assert!(!state.just_released(action));
+        }
+    }
+
+    #[test]
+    fn a_second_quicksave_can_fit_inside_the_first_release_frame() {
+        let map = InputMap::default();
+        let mut state = ActionState::default();
+        let mut keys = ButtonInput::default();
+        let mouse = ButtonInput::default();
+        keys.press(KeyCode::F5);
+        state.read(&map, &LiveInput { keys: &keys, mouse: &mouse, pads: &[] });
+        keys.clear();
+        keys.release(KeyCode::F5);
+        keys.press(KeyCode::F5);
+        keys.release(KeyCode::F5);
+        state.begin_frame();
+        state.read(&map, &LiveInput { keys: &keys, mouse: &mouse, pads: &[] });
+        assert!(state.just_pressed(Action::QuickSave));
+        assert!(state.just_released(Action::QuickSave));
+        assert!(!state.pressed(Action::QuickSave));
+    }
+
+    #[test]
+    fn tapping_another_binding_does_not_interrupt_a_held_action() {
+        let map = InputMap::default();
+        let mut state = ActionState::default();
+        let mut keys = ButtonInput::default();
+        let mouse = ButtonInput::default();
+        let mut pad = Gamepad::default();
+        keys.press(KeyCode::Space);
+        state.read(&map, &LiveInput { keys: &keys, mouse: &mouse, pads: &[&pad] });
+        keys.clear();
+        pad.digital_mut().press(GamepadButton::South);
+        pad.digital_mut().release(GamepadButton::South);
+        state.begin_frame();
+        state.read(&map, &LiveInput { keys: &keys, mouse: &mouse, pads: &[&pad] });
+        assert!(state.pressed(Action::Jump));
+        assert!(!state.just_pressed(Action::Jump));
+        assert!(!state.just_released(Action::Jump));
     }
 
     #[test]
