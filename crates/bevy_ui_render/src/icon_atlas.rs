@@ -69,8 +69,8 @@ pub struct UiIconAtlas {
     atlas_size: u32,
     pages: Vec<Page>,
     icons: HashMap<AssetId<Image>, Icon>,
-    /// Images that found no space. They try again once a place is freed.
-    without_space: HashSet<AssetId<Image>>,
+    /// Visible icons waiting for their pixels or for a free place.
+    waiting: HashSet<AssetId<Image>>,
 }
 
 /// One shared texture, for images of one format and sampler.
@@ -104,7 +104,7 @@ impl UiIconAtlas {
             atlas_size,
             pages: Vec::new(),
             icons: HashMap::default(),
-            without_space: HashSet::default(),
+            waiting: HashSet::default(),
         }
     }
 
@@ -166,9 +166,15 @@ impl UiIconAtlas {
 
     /// Copies an image into a shared texture. Returns whether it has a place now.
     fn insert(&mut self, id: AssetId<Image>, images: &mut Assets<Image>) -> bool {
-        let Some(image) = images.get(id).filter(|image| self.accepts(id, image)) else {
+        let Some(image) = images.get(id) else {
+            if id != AssetId::default() && id != TRANSPARENT_IMAGE_HANDLE.id() {
+                self.waiting.insert(id);
+            }
             return false;
         };
+        if !self.accepts(id, image) {
+            return false;
+        }
         let format = image.texture_descriptor.format;
         let framed = with_border(image);
         let page = self
@@ -204,7 +210,7 @@ impl UiIconAtlas {
         };
         // A failed try must not upload the texture again.
         let Ok(slot) = builder.insert(&framed.image, texture.bypass_change_detection()) else {
-            self.without_space.insert(id);
+            self.waiting.insert(id);
             return false;
         };
         texture.into_inner();
@@ -242,7 +248,7 @@ impl UiIconAtlas {
 
     /// Frees the place of an image. Returns whether it had one.
     fn remove(&mut self, id: AssetId<Image>) -> bool {
-        self.without_space.remove(&id);
+        self.waiting.remove(&id);
         let Some(icon) = self.icons.remove(&id) else {
             return false;
         };
@@ -301,11 +307,14 @@ fn update_icon_atlas(
 ) {
     // Nodes that show these images have to be extracted again.
     let mut moved = HashSet::<AssetId<Image>>::default();
+    let mut retry = HashSet::<AssetId<Image>>::default();
 
     for event in events.read() {
         match *event {
+            AssetEvent::Added { id } | AssetEvent::Modified { id } if atlas.waiting.remove(&id) => {
+                retry.insert(id);
+            }
             AssetEvent::Modified { id } => {
-                atlas.without_space.remove(&id);
                 if atlas.icons.contains_key(&id) && !atlas.replace(id, &mut images) {
                     atlas.remove(id);
                     atlas.insert(id, &mut images);
@@ -313,9 +322,14 @@ fn update_icon_atlas(
                 }
             }
             AssetEvent::Removed { id } => {
+                retry.remove(&id);
                 if atlas.remove(id) {
                     moved.insert(id);
                 }
+            }
+            AssetEvent::Unused { id } => {
+                atlas.waiting.remove(&id);
+                retry.remove(&id);
             }
             _ => {}
         }
@@ -323,29 +337,27 @@ fn update_icon_atlas(
 
     // So far only an image that gave up its slot can have moved. Retry the
     // waiting images in the existing pass over live nodes, once per image.
-    let mut waiting = if moved.is_empty() {
-        HashSet::default()
-    } else {
-        core::mem::take(&mut atlas.without_space)
-    };
+    if !moved.is_empty() {
+        retry.extend(atlas.waiting.drain());
+    }
     for node in &nodes.p0() {
         let id = node.image.id();
         if !node.image_mode.uses_slices()
             && !atlas.icons.contains_key(&id)
-            && !atlas.without_space.contains(&id)
-            && !waiting.contains(&id)
+            && !atlas.waiting.contains(&id)
+            && !retry.contains(&id)
             && atlas.insert(id, &mut images)
         {
             moved.insert(id);
         }
     }
 
-    if !moved.is_empty() {
+    if !moved.is_empty() || !retry.is_empty() {
         for mut node in &mut nodes.p1() {
             let id = node.image.id();
-            if !waiting.is_empty()
+            if !retry.is_empty()
                 && !node.image_mode.uses_slices()
-                && waiting.remove(&id)
+                && retry.remove(&id)
                 && atlas.insert(id, &mut images)
             {
                 moved.insert(id);
@@ -521,6 +533,57 @@ mod tests {
     }
 
     #[test]
+    fn an_inventory_loaded_after_its_nodes_uses_one_texture() {
+        let mut world = world();
+        world.insert_resource(UiIconAtlas::new(32, 512));
+        let handles: Vec<_> = (0..200)
+            .map(|_| {
+                let handle = world.resource::<Assets<Image>>().reserve_handle();
+                world.spawn(ImageNode::new(handle.clone()));
+                handle
+            })
+            .collect();
+        update(&mut world);
+        assert!(world.resource::<UiIconAtlas>().pages.is_empty());
+        for (index, handle) in handles.iter().enumerate() {
+            let id = handle.id();
+            world
+                .resource_mut::<Assets<Image>>()
+                .insert(id, icon(24, index as u8))
+                .unwrap();
+            world.write_message(AssetEvent::Added { id });
+        }
+        update(&mut world);
+        let (page, _) = locate(&world, &handles[0]).unwrap();
+        for (index, handle) in handles.iter().enumerate() {
+            assert_eq!(locate(&world, handle).unwrap().0, page);
+            assert_eq!(shade(&world, handle, 0), index as u8);
+        }
+    }
+
+    #[test]
+    fn a_waiting_image_can_switch_to_a_different_sampler() {
+        let mut world = world();
+        for i in 0..4 {
+            show(&mut world, icon(10, i));
+        }
+        update(&mut world);
+        let waiting = show(&mut world, icon(10, 7));
+        update(&mut world);
+        assert!(locate(&world, &waiting).is_none());
+        let id = waiting.id();
+        let mut nearest = icon(10, 8);
+        nearest.sampler = ImageSampler::nearest();
+        world
+            .resource_mut::<Assets<Image>>()
+            .insert(id, nearest)
+            .unwrap();
+        world.write_message(AssetEvent::Modified { id });
+        update(&mut world);
+        assert_eq!(shade(&world, &waiting, 0), 8);
+    }
+
+    #[test]
     fn an_unchanged_icon_takes_the_freed_slot() {
         let mut world = world();
         let icons: Vec<_> = (0..4)
@@ -534,7 +597,7 @@ mod tests {
         let waiting = show(&mut world, icon(10, 9));
         update(&mut world);
         assert_eq!(locate(&world, &waiting), None);
-        assert_eq!(world.resource::<UiIconAtlas>().without_space.len(), 2);
+        assert_eq!(world.resource::<UiIconAtlas>().waiting.len(), 2);
 
         world.despawn(node);
         let id = icons[2].id();
@@ -544,7 +607,7 @@ mod tests {
         assert_eq!(locate(&world, &gone), None);
         assert_eq!(locate(&world, &waiting), Some(freed));
         assert_eq!(shade(&world, &waiting, -2), 9);
-        assert!(world.resource::<UiIconAtlas>().without_space.is_empty());
+        assert!(world.resource::<UiIconAtlas>().waiting.is_empty());
     }
 
     #[test]
