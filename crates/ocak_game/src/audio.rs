@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use bevy::audio::{AudioSink, AudioSinkPlayback, AudioSource, Volume};
+use bevy::audio::{AudioSink, AudioSinkPlayback, AudioSource, SpatialAudioSink, Volume};
 use bevy::prelude::*;
 
 use crate::settings::Settings;
@@ -37,14 +37,30 @@ pub fn playback(settings: &Settings, bus: AudioBus, looping: bool) -> PlaybackSe
 pub fn apply_mix(
     settings: Res<Settings>,
     mut global: ResMut<GlobalVolume>,
-    mut sinks: Query<(&mut AudioSink, &AudioBus)>,
+    mut sounds: Query<(
+        &AudioBus,
+        Option<&mut PlaybackSettings>,
+        Option<&mut AudioSink>,
+        Option<&mut SpatialAudioSink>,
+    )>,
 ) {
     if !settings.is_changed() {
         return;
     }
     global.volume = Volume::Linear(settings.master);
-    for (mut sink, bus) in &mut sinks {
-        sink.set_volume(Volume::Linear(bus_volume(&settings, *bus)));
+    for (bus, playback, sink, spatial) in &mut sounds {
+        let volume = Volume::Linear(bus_volume(&settings, *bus));
+        // New and restarted sinks get the master multiplier when the asset starts.
+        if let Some(mut settings) = playback && settings.volume != volume {
+            settings.volume = volume;
+        }
+        let live = volume * global.volume;
+        if let Some(mut sink) = sink {
+            sink.set_volume(live);
+        }
+        if let Some(mut sink) = spatial {
+            sink.set_volume(live);
+        }
     }
 }
 
@@ -131,6 +147,28 @@ mod tests {
         let s = Settings { music: 0.25, sfx: 0.75, ..Default::default() };
         assert_eq!(bus_volume(&s, AudioBus::Music), 0.25);
         assert_eq!(bus_volume(&s, AudioBus::Sfx), 0.75);
+    }
+
+    #[test]
+    fn changing_the_mix_before_the_sound_loads_applies_master_once() {
+        let settings = Settings { master: 0.5, music: 0.25, sfx: 0.75, ..default() };
+        let mut app = App::new();
+        app.init_resource::<GlobalVolume>().add_systems(Update, apply_mix);
+        let music = app.world_mut().spawn((AudioBus::Music, playback(&settings, AudioBus::Music, true))).id();
+        let effect = app.world_mut().spawn((AudioBus::Sfx, playback(&settings, AudioBus::Sfx, false))).id();
+        app.insert_resource(settings);
+        app.update();
+        let mut changed = app.world_mut().resource_mut::<Settings>();
+        changed.master = 0.25;
+        changed.music = 0.75;
+        changed.sfx = 0.5;
+        app.update();
+        let volume = |id| {
+            let sound = app.world().get::<PlaybackSettings>(id).unwrap();
+            (sound.volume * app.world().resource::<GlobalVolume>().volume).to_linear()
+        };
+        assert_eq!(volume(music), 0.1875);
+        assert_eq!(volume(effect), 0.125);
     }
 
     #[test]
