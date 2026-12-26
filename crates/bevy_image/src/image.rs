@@ -1447,6 +1447,8 @@ impl Image {
     /// The new image is constructed in a vertical stack of tiles to be used as a 2D array texture.
     ///
     /// This is primarily for preparing grid based tilesets.
+    /// Only the base level is copied. Generate mipmaps after splitting the tiles
+    /// so that smaller levels do not blend adjacent frames.
     ///
     /// # Errors
     /// Returns [`TextureReinterpretationError`] if the texture is not 2D, has more than one layers
@@ -1494,13 +1496,14 @@ impl Image {
 
         let new_data = match &self.data {
             Some(pixels) => {
-                let mut new_data: Vec<u8> = Vec::with_capacity(pixels.len());
-
                 let pixel_size = self
                     .texture_descriptor
                     .format
                     .pixel_size()
                     .map_err(|_| TextureReinterpretationError::InvalidTextureFormat)?;
+
+                let mut new_data =
+                    Vec::with_capacity(image_width * self.height() as usize * pixel_size);
 
                 // Iterate tiles in row-major order (left-to-right, top-to-bottom).
                 let tile_height_usize = tile_height as usize;
@@ -1525,7 +1528,7 @@ impl Image {
 
         // Transform the grid of tiles into a single vertical stack of tiles.
 
-        let new_image = Image {
+        let mut new_image = Image {
             data: new_data,
             data_order: self.data_order,
             texture_descriptor: TextureDescriptor {
@@ -1541,6 +1544,13 @@ impl Image {
             asset_usage: self.asset_usage,
             copy_on_resize: self.copy_on_resize,
         };
+        if new_image.data.is_some() && new_image.texture_descriptor.mip_level_count > 1 {
+            new_image.texture_descriptor.mip_level_count = 1;
+            if let Some(view) = &mut new_image.texture_view_descriptor {
+                view.base_mip_level = 0;
+                view.mip_level_count = None;
+            }
+        }
 
         Ok(new_image)
     }
@@ -1699,7 +1709,20 @@ impl Image {
                         z: coords.z,
                     });
                 }
-                coords.z * height * width + coords.y * width + coords.x
+                let mut stride = width as usize * height as usize;
+                if coords.z != 0
+                    && self.texture_descriptor.dimension == TextureDimension::D2
+                    && self.data_order == TextureDataOrder::LayerMajor
+                {
+                    for level in 1..self.texture_descriptor.mip_level_count {
+                        let size = self
+                            .texture_descriptor
+                            .size
+                            .mip_level_size(level, TextureDimension::D2);
+                        stride += size.width as usize * size.height as usize;
+                    }
+                }
+                coords.z as usize * stride + coords.y as usize * width as usize + coords.x as usize
             }
             TextureDimension::D1 => {
                 if coords.x >= width {
@@ -1709,11 +1732,11 @@ impl Image {
                         z: coords.z,
                     });
                 }
-                coords.x
+                coords.x as usize
             }
         };
 
-        Ok(pixel_offset as usize * pixel_size)
+        Ok(pixel_offset * pixel_size)
     }
 
     /// Get a reference to the data bytes where a specific pixel's value is stored.
@@ -2619,6 +2642,58 @@ mod test {
     }
 
     #[test]
+    fn paint_one_terrain_layer_without_touching_its_neighbors_or_mips() {
+        use TextureDataOrder::{LayerMajor, MipMajor};
+        use TextureDimension::{D2, D3};
+
+        let grass = [30, 120, 10, 255];
+        let rock = [130, 110, 125, 255];
+        let layers = [
+            grass.repeat(15),
+            grass.repeat(3),
+            rock.repeat(15),
+            rock.repeat(3),
+        ];
+        let levels = [
+            grass.repeat(15),
+            rock.repeat(15),
+            grass.repeat(2),
+            rock.repeat(2),
+            grass.to_vec(),
+            rock.to_vec(),
+        ];
+        let volume = [
+            grass.repeat(15),
+            rock.repeat(15),
+            [87, 115, 64, 255].repeat(3),
+        ];
+        for (dimension, order, mut pixels, start) in [
+            (D2, LayerMajor, layers.concat(), 18 * 4),
+            (D2, MipMajor, levels.concat(), 15 * 4),
+            (D3, LayerMajor, volume.concat(), 15 * 4),
+        ] {
+            let mut image = Image::new_uninit(
+                UVec3::new(5, 3, 2).to_extents(),
+                dimension,
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::all(),
+            );
+            image.texture_descriptor.mip_level_count = 3;
+            image.data_order = order;
+            image.data = Some(pixels.clone());
+            assert_eq!(
+                image.get_color_at_3d(0, 0, 1).unwrap(),
+                Color::srgb_u8(130, 110, 125)
+            );
+            image
+                .set_color_at_3d(0, 0, 1, Color::srgb_u8(255, 255, 255))
+                .unwrap();
+            pixels[start..start + 4].fill(255);
+            assert_eq!(image.data.unwrap(), pixels);
+        }
+    }
+
+    #[test]
     fn resize_in_place_2d_grow_and_shrink() {
         use bevy_color::ColorToPacked;
 
@@ -2775,6 +2850,32 @@ mod test {
             image.get_color_at_3d(0, 0, 1),
             Ok(Color::LinearRgba(GROW_FILL))
         ));
+    }
+
+    #[test]
+    fn splitting_a_mipmapped_sheet_exposes_only_the_copied_tiles() {
+        let mut sheet = Image::new_uninit(
+            UVec2::new(6, 2).to_extents(),
+            TextureDimension::D2,
+            TextureFormat::R8Unorm,
+            RenderAssetUsages::all(),
+        );
+        sheet.texture_descriptor.mip_level_count = 3;
+        sheet.texture_view_descriptor = Some(TextureViewDescriptor {
+            mip_level_count: Some(3),
+            ..Default::default()
+        });
+        sheet.data = Some((1..=16).collect());
+        let tiles = sheet.create_stacked_array_from_2d_grid(1, 2).unwrap();
+        assert_eq!(tiles.texture_descriptor.mip_level_count, 1);
+        assert_eq!(
+            tiles.texture_descriptor.size,
+            UVec3::new(3, 2, 2).to_extents()
+        );
+        let view = tiles.texture_view_descriptor.as_ref().unwrap();
+        assert_eq!(view.base_mip_level + view.mip_level_count.unwrap_or(1), 1);
+        assert_eq!(tiles.pixel_bytes(UVec3::new(2, 1, 1)).unwrap(), &[12]);
+        assert_eq!(tiles.data.unwrap(), [1, 2, 3, 7, 8, 9, 4, 5, 6, 10, 11, 12]);
     }
 
     #[test]
