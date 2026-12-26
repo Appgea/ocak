@@ -201,11 +201,12 @@ impl Plugin for OcakGamePlugin {
                 Update,
                 (
                     state::run_boot_gate.run_if(in_state(GameState::Boot)),
-                    state::apply_events,
                     ui::sync_menu_with_state.run_if(state_changed::<GameState>),
                     ui::menu_input.run_if(menu_visible),
                     handle_menu_commands,
                     handle_save_load,
+                    // Leave the menu before its camera can turn the restored view again.
+                    state::apply_events,
                     ui::render_menu,
                     ui::update_hud,
                     ui::update_splash,
@@ -337,11 +338,14 @@ fn handle_save_load(
     dir: Res<DataDir>,
     mut toast: ResMut<Toast>,
     mut stats: ResMut<PlayStats>,
-    mut players: Query<(&mut CharacterState, &mut Facing), With<PlayerControlled>>,
-    mut cameras: Query<&mut OrbitCamera>,
+    mut players: Query<(Entity, &mut CharacterState, &mut Facing), With<PlayerControlled>>,
+    mut cameras: Query<(Entity, &mut OrbitCamera)>,
+    targets: Query<Entity, (With<CameraTarget>, With<Transform>, Without<OrbitCamera>)>,
+    mut transforms: Query<&mut Transform>,
+    world: Res<CollisionWorld>,
 ) {
     for SaveRequest(slot) in saves.read() {
-        let (Some((state, facing)), Some(rig)) = (players.iter().next(), cameras.iter().next()) else { continue };
+        let (Some((_, state, facing)), Some((_, rig))) = (players.iter().next(), cameras.iter().next()) else { continue };
         let data = capture_save(state, facing, rig, &stats.0);
         match data.save(&dir.0, *slot) {
             Ok(_) => toast.show("Game saved"),
@@ -364,9 +368,24 @@ fn handle_save_load(
                     toast.show("Game not ready to load");
                     continue;
                 }
-                for (mut state, mut facing) in &mut players {
-                    for mut rig in &mut cameras {
+                // A paused game may not run movement or camera systems again for many frames.
+                for (player, mut state, mut facing) in &mut players {
+                    for (_, mut rig) in &mut cameras {
                         apply_save(&data, &mut state, &mut facing, &mut rig, &mut stats.0);
+                    }
+                    if let Ok(mut body) = transforms.get_mut(player) {
+                        body.translation = state.feet;
+                        body.rotation = Quat::from_rotation_y(facing.yaw);
+                    }
+                }
+                if let Some(target) = targets.iter().next()
+                    && let Ok(body) = transforms.get(target)
+                {
+                    let feet = body.translation;
+                    for (camera, mut rig) in &mut cameras {
+                        if let Ok(mut view) = transforms.get_mut(camera) {
+                            *view = rig.update(feet, &world, 0.0);
+                        }
                     }
                 }
                 if *slot == SaveSlot::Quick && let Some(event) = after_load.take() {
@@ -484,6 +503,7 @@ mod menu_file_tests {
             .insert_state(state)
             .insert_resource(DataDir(dir.clone()))
             .init_resource::<Time<Real>>()
+            .init_resource::<CollisionWorld>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<ActionState>()
@@ -497,11 +517,11 @@ mod menu_file_tests {
             .add_message::<SaveRequest>()
             .add_message::<LoadRequest>()
             .add_systems(Update, (
-                state::apply_events,
                 ui::sync_menu_with_state.run_if(state_changed::<GameState>),
                 ui::menu_input.run_if(menu_visible),
                 handle_menu_commands,
                 handle_save_load,
+                state::apply_events,
                 persist_settings,
             ).chain());
         app.world_mut().spawn(PlayerBundle::default());
@@ -550,6 +570,61 @@ mod menu_file_tests {
         app.update();
         assert_eq!(Settings::load(&dir).0.master, 0.25);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn continue_preserves_the_saved_view_and_a_paused_load_moves_the_visible_player() {
+        let dir = std::env::temp_dir().join(format!("ocak_camera_load_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let data = SaveData::new(
+            PlayerSave { position: [1.0, 3.0, -4.0], yaw: 1.0 },
+            CameraSave { yaw: 0.8, pitch: -0.5 },
+            StatsSave { play_time: 12.0, jumps: 3 },
+        );
+        data.save(&dir, SaveSlot::Quick).unwrap();
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::state::app::StatesPlugin))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_millis(100)))
+            .init_resource::<bevy::audio::GlobalVolume>()
+            .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_plugins(OcakGamePlugin::new(OcakGameConfig {
+                data_dir: Some(dir.clone()),
+                splash_frames: 0,
+                ..default()
+            }));
+        let player = app.world_mut().spawn(PlayerBundle::default()).id();
+        let camera = app.world_mut().spawn((OrbitCamera::default(), Transform::default())).id();
+        app.update();
+        app.update();
+        assert_eq!(*app.world().resource::<State<GameState>>().get(), GameState::Menu);
+        app.world_mut().write_message(MenuCommand::Continue);
+        app.update();
+        let feet = Vec3::from_array(data.player.position);
+        assert_eq!(app.world().get::<Transform>(player).unwrap().translation, feet);
+        app.update();
+        assert_eq!(*app.world().resource::<State<GameState>>().get(), GameState::Playing);
+        assert_eq!(app.world().get::<OrbitCamera>(camera).unwrap().yaw, data.camera.yaw);
+
+        // The player has fallen since the save. A plain load must not unpause the game.
+        app.world_mut().write_message(GameEvent::Pause);
+        app.update();
+        app.update();
+        assert_ne!(app.world().get::<Transform>(player).unwrap().translation, feet);
+        app.world_mut().write_message(LoadRequest(SaveSlot::Quick));
+        app.update();
+        let world = app.world();
+        let body = world.get::<Transform>(player).unwrap();
+        let view = world.get::<Transform>(camera).unwrap();
+        let mut rig = OrbitCamera { yaw: data.camera.yaw, pitch: data.camera.pitch, ..default() };
+        let expected = rig.update(feet, world.resource::<CollisionWorld>(), 0.0);
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(*world.resource::<State<GameState>>().get(), GameState::Paused);
+        assert_eq!(body.translation, feet);
+        assert_eq!(body.rotation, Quat::from_rotation_y(data.player.yaw));
+        assert_eq!(*view, expected);
+        assert_eq!(world.resource::<PlayStats>().0, data.stats);
     }
 
     #[test]
