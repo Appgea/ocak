@@ -85,7 +85,8 @@ pub struct SkinUniforms {
     pub prev_buffer: Buffer,
     /// The offset allocator that manages the placement of the joints within the
     /// [`Self::current_buffer`].
-    allocator: Allocator,
+    /// Created on the first skin, so scenes without skeletons need no joint table.
+    allocator: Option<Allocator>,
     /// Allocation information that we keep about each skin.
     skin_uniform_info: MainEntityHashMap<SkinUniformInfo>,
     /// The total number of joints in the scene.
@@ -122,7 +123,7 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         current_staging_buffer: vec![],
         current_buffer,
         prev_buffer,
-        allocator: Allocator::new(MAX_TOTAL_JOINTS),
+        allocator: None,
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
     };
@@ -422,7 +423,10 @@ fn add_skin(
     joints: &Query<&GlobalTransform>,
 ) {
     // Allocate space for the joints.
-    let Some(allocation) = skin_uniforms.allocator.allocate(
+    let allocator = skin_uniforms
+        .allocator
+        .get_or_insert_with(|| Allocator::new(MAX_TOTAL_JOINTS));
+    let Some(allocation) = allocator.allocate(
         skinned_mesh
             .joints
             .len()
@@ -491,6 +495,8 @@ fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity
     // Free the allocation.
     skin_uniforms
         .allocator
+        .as_mut()
+        .expect("a skin can only be removed after its joints were allocated")
         .free(old_skin_uniform_info.allocation);
 
     // Update the total number of joints.
@@ -511,4 +517,39 @@ pub fn no_automatic_skin_batching(
     for entity in &query {
         commands.entity(entity).try_insert(NoAutomaticBatching);
     }
+}
+
+#[test]
+fn joint_storage_starts_at_the_first_skin_and_reuses_freed_slots() {
+    use bevy_ecs::system::RunSystemOnce;
+
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let mut world = World::new();
+    world.insert_resource(RenderDevice::from(device));
+    world.run_system_once(skin_uniforms_from_world).unwrap();
+    let first = MainEntity::from(world.spawn_empty().id());
+    let second = MainEntity::from(world.spawn_empty().id());
+    let joint = world.spawn(GlobalTransform::IDENTITY).id();
+    world
+        .run_system_once(
+            move |mut uniforms: ResMut<SkinUniforms>, joints: Query<&GlobalTransform>| {
+                let mut poses = Assets::<SkinnedMeshInverseBindposes>::default();
+                let skin = SkinnedMesh {
+                    inverse_bindposes: poses.add(vec![Mat4::IDENTITY; 5]),
+                    joints: vec![joint; 5],
+                };
+                assert!(uniforms.allocator.is_none());
+                add_skin(first, &skin, &mut uniforms, &poses, &joints);
+                add_skin(second, &skin, &mut uniforms, &poses, &joints);
+                assert_eq!(uniforms.skin_index(first), Some(0));
+                assert_eq!(uniforms.skin_index(second), Some(8));
+
+                remove_skin(&mut uniforms, first);
+                assert_eq!(uniforms.skin_index(first), None);
+                add_skin(first, &skin, &mut uniforms, &poses, &joints);
+                assert_eq!(uniforms.skin_index(first), Some(0));
+                assert_eq!(uniforms.skin_index(second), Some(8));
+            },
+        )
+        .unwrap();
 }
