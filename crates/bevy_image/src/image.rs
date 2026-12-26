@@ -1561,9 +1561,54 @@ impl Image {
     /// - `TextureFormat::Rg8Unorm`
     /// - `TextureFormat::Rgba8UnormSrgb`
     ///
+    /// Linear `Rgba8Unorm` and `Bgra8Unorm` images can also be converted to `Rgba8UnormSrgb`.
+    ///
     /// To get [`Image`] as a [`image::DynamicImage`] see:
     /// [`Image::try_into_dynamic`].
     pub fn convert(&self, new_format: TextureFormat) -> Option<Self> {
+        let desc = &self.texture_descriptor;
+        if new_format == TextureFormat::Rgba8UnormSrgb
+            && matches!(
+                desc.format,
+                TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm
+            )
+        {
+            use std::sync::LazyLock;
+            static ENCODE: LazyLock<[u8; 256]> = LazyLock::new(|| {
+                core::array::from_fn(|i| {
+                    (Srgba::gamma_function_inverse(i as f32 / 255.0) * 255.0).round() as u8
+                })
+            });
+            let srgb_view = self
+                .texture_view_descriptor
+                .as_ref()
+                .and_then(|view| view.format)
+                .is_some_and(|format| format.is_srgb());
+            let bytes = self.data.as_ref()?;
+            if bytes.len() < pixel_count(desc.size).checked_mul(4)? {
+                return None;
+            }
+            let mut data = bytes.clone();
+            let encode = &*ENCODE;
+            for pixel in data.as_chunks_mut::<4>().0 {
+                if desc.format == TextureFormat::Bgra8Unorm {
+                    pixel.swap(0, 2);
+                }
+                if !srgb_view {
+                    for channel in &mut pixel[..3] {
+                        *channel = encode[*channel as usize];
+                    }
+                }
+            }
+            let mut image =
+                Self::new_uninit(desc.size, desc.dimension, new_format, self.asset_usage);
+            image.texture_descriptor.mip_level_count = desc.mip_level_count;
+            image.data_order = self.data_order;
+            image.sampler = self.sampler.clone();
+            image.data = Some(data);
+            return Some(image);
+        }
+
         self.clone()
             .try_into_dynamic()
             .ok()

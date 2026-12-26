@@ -304,3 +304,53 @@ impl<'a> TextureAtlasBuilder<'a> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_math::UVec3;
+    use wgpu_types::TextureFormat::{Bgra8Unorm, Rgba8Unorm, Rgba8UnormSrgb};
+
+    #[test]
+    fn sprite_sheet_keeps_color_and_alpha_across_frame_formats() {
+        let frame = |format, pixel: [u8; 4]| {
+            Image::new_fill(
+                Extent3d {
+                    width: 3,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                &pixel,
+                format,
+                RenderAssetUsages::all(),
+            )
+        };
+        let linear = frame(Rgba8Unorm, [128, 64, 0, 85]);
+        let bgra = frame(Bgra8Unorm, [255, 64, 128, 199]);
+        let srgb = frame(Rgba8UnormSrgb, [128, 64, 0, 77]);
+        let mut target = Image::new_target_texture(3, 2, Rgba8Unorm, Some(Rgba8UnormSrgb));
+        target.clear(&[128, 64, 0, 31]);
+        let frames = [
+            (&linear, [188u8, 137, 0, 85]),
+            (&bgra, [188, 137, 255, 199]),
+            (&srgb, [128, 64, 0, 77]),
+            (&target, [128, 64, 0, 31]),
+        ];
+        let mut builder = TextureAtlasBuilder::default();
+        builder.initial_size(UVec2::splat(8)).padding(UVec2::ONE);
+        for (frame, _) in frames {
+            builder.add_texture(None, frame);
+        }
+        let (layout, _, sheet) = builder.build().unwrap();
+        assert_eq!(layout.len(), frames.len());
+        for (rect, (_, pixel)) in layout.textures.iter().zip(frames) {
+            assert_eq!(rect.size(), UVec2::new(3, 2));
+            for y in rect.min.y..rect.max.y {
+                for x in rect.min.x..rect.max.x {
+                    assert_eq!(sheet.pixel_bytes(UVec3::new(x, y, 0)).unwrap(), &pixel);
+                }
+            }
+        }
+    }
+}
