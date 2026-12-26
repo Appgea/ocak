@@ -501,12 +501,29 @@ pub fn drive_characters(
 
 /// Marks the character that the player's input drives.
 #[derive(Component, Clone, Copy, Debug, Default)]
+#[require(Visibility)]
 pub struct PlayerControlled;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::collision::SolidBox;
+
+    #[test]
+    fn player_meshes_follow_the_visibility_of_the_level() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
+            .add_plugins(bevy::camera::visibility::VisibilityPlugin);
+        let room = app.world_mut().spawn(Visibility::Hidden).id();
+        let player = app.world_mut().spawn((crate::PlayerBundle::default(), ChildOf(room))).id();
+        let body = app.world_mut().spawn((Mesh3d::default(), ChildOf(player))).id();
+        app.update();
+        assert!(!app.world().get::<InheritedVisibility>(body).unwrap().get());
+        app.world_mut().entity_mut(room).insert(Visibility::Visible);
+        app.update();
+        assert!(app.world().get::<InheritedVisibility>(body).unwrap().get());
+    }
 
     fn flat_world() -> CollisionWorld {
         CollisionWorld::new(vec![SolidBox::aligned(Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0))])
