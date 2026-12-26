@@ -28,7 +28,13 @@ pub mod ui;
 use std::path::PathBuf;
 
 use bevy::app::AppExit;
+use bevy::camera::{CompositingSpace, Hdr};
 use bevy::prelude::*;
+use bevy::render::{
+    render_resource::TextureFormatFeatureFlags,
+    renderer::{RenderAdapter, RenderDevice},
+    view::Msaa,
+};
 
 use crate::actions::{Action, ActionState};
 use crate::audio::apply_mix;
@@ -380,24 +386,60 @@ fn handle_save_load(
     }
 }
 
+// Two samples are optional on WebGPU. The starter needs a resolve target and a matching depth buffer.
+fn supports_two_samples(
+    color: TextureFormatFeatureFlags,
+    depth: TextureFormatFeatureFlags,
+) -> bool {
+    color.sample_count_supported(2)
+        && color.contains(TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+        && depth.sample_count_supported(2)
+}
+
 /// Push the quality preset to the shadow map and anti-aliasing.
 fn apply_quality(
     settings: Res<Settings>,
     mut shadows: Option<ResMut<bevy::light::DirectionalLightShadowMap>>,
-    mut cameras: Query<&mut bevy::render::view::Msaa, With<Camera3d>>,
+    mut cameras: Query<(Ref<Camera3d>, &mut Msaa, Has<Hdr>, Option<&CompositingSpace>)>,
+    adapter: Option<Res<RenderAdapter>>,
+    device: Option<Res<RenderDevice>>,
+    mut previous: Local<Option<settings::Quality>>,
 ) {
-    if !settings.is_changed() {
-        return;
+    use bevy::render::render_resource::{TextureFormat, WgpuFeatures};
+
+    let quality = settings.quality;
+    let changed = *previous != Some(quality);
+    *previous = Some(quality);
+    if let Some(shadows) = shadows.as_mut()
+        && (changed || shadows.is_added())
+        && shadows.size != quality.shadow_map_size()
+    {
+        shadows.size = quality.shadow_map_size();
     }
-    if let Some(shadows) = shadows.as_mut() {
-        shadows.size = settings.quality.shadow_map_size();
-    }
-    for mut msaa in &mut cameras {
-        *msaa = match settings.quality.msaa_samples() {
-            1 => bevy::render::view::Msaa::Off,
-            2 => bevy::render::view::Msaa::Sample2,
-            _ => bevy::render::view::Msaa::Sample4,
-        };
+    let changed = changed
+        || adapter.as_ref().is_some_and(|a| a.is_changed())
+        || device.as_ref().is_some_and(|d| d.is_changed());
+    for (camera, mut msaa, hdr, compositing) in &mut cameras {
+        if !changed && !camera.is_added() && !msaa.is_added() {
+            continue;
+        }
+        let mut preset = Msaa::from_samples(quality.msaa_samples());
+        if preset == Msaa::Sample2 && let (Some(adapter), Some(device)) = (&adapter, &device) {
+            let color = if hdr {
+                TextureFormat::Rgba16Float
+            } else if compositing == Some(&CompositingSpace::Srgb) {
+                TextureFormat::Rgba8Unorm
+            } else {
+                TextureFormat::Rgba8UnormSrgb
+            };
+            let flags = |format| adapter.get_texture_format_features(format).flags;
+            if !device.features().contains(WgpuFeatures::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                || !supports_two_samples(flags(color), flags(bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT))
+            {
+                preset = Msaa::Off;
+            }
+        }
+        msaa.set_if_neq(preset);
     }
 }
 
@@ -533,3 +575,43 @@ mod menu_file_tests {
     }
 }
 
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+    use bevy::light::DirectionalLightShadowMap;
+
+    #[test]
+    fn new_cameras_and_shadow_maps_pick_up_the_current_preset() {
+        let mut app = App::new();
+        app.insert_resource(Settings { quality: settings::Quality::Low, ..default() })
+            .add_systems(Update, apply_quality);
+        app.update();
+        let id = app.world_mut().spawn((Camera3d::default(), Msaa::Sample4)).id();
+        app.insert_resource(DirectionalLightShadowMap { size: 2048 });
+        app.update();
+        assert_eq!(*app.world().get::<Msaa>(id).unwrap(), Msaa::Off);
+        assert_eq!(app.world().resource::<DirectionalLightShadowMap>().size, 1024);
+
+        app.world_mut().resource_mut::<Settings>().quality = settings::Quality::High;
+        app.update();
+        assert_eq!(*app.world().get::<Msaa>(id).unwrap(), Msaa::Sample4);
+        assert_eq!(app.world().resource::<DirectionalLightShadowMap>().size, 4096);
+        let before = app.world().entity(id).get_ref::<Msaa>().unwrap().last_changed();
+        app.world_mut().resource_mut::<Settings>().music = 0.1;
+        app.update();
+        assert_eq!(app.world().entity(id).get_ref::<Msaa>().unwrap().last_changed(), before);
+    }
+
+    #[test]
+    fn two_samples_need_color_resolve_and_depth_support() {
+        use bevy::render::render_resource::TextureFormatFeatureFlags as Flags;
+        let two = Flags::MULTISAMPLE_X2;
+        let resolve = Flags::MULTISAMPLE_RESOLVE;
+        let four = Flags::MULTISAMPLE_X4;
+        assert!(supports_two_samples(two | resolve, two));
+        assert!(!supports_two_samples(two, two));
+        assert!(!supports_two_samples(four | resolve, two));
+        assert!(!supports_two_samples(two | resolve, four));
+    }
+}

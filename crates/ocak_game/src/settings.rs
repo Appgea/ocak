@@ -15,7 +15,7 @@ pub const SETTINGS_VERSION: u32 = 1;
 pub enum Quality {
     /// Small shadow map, no anti-aliasing.
     Low,
-    /// Medium shadow map, 2x anti-aliasing.
+    /// Medium shadow map, 2x anti-aliasing where supported.
     Medium,
     /// Large shadow map, 4x anti-aliasing.
     #[default]
