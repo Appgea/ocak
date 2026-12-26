@@ -155,22 +155,14 @@ pub fn ktx2_buffer_to_image(
                     TextureFormat::Rg8Unorm
                 }
                 TranscodeFormat::Rgb8 => {
-                    let mut rgba = vec![255u8; width as usize * height as usize * 4];
                     for (level, level_data) in levels.iter().enumerate() {
-                        let n_pixels = (width as usize >> level).max(1) * (height as usize >> level).max(1);
-
-                        let mut offset = 0;
-                        for _layer in 0..layer_count {
-                            for _face in 0..face_count {
-                                for i in 0..n_pixels {
-                                    rgba[i * 4] = level_data[offset];
-                                    rgba[i * 4 + 1] = level_data[offset + 1];
-                                    rgba[i * 4 + 2] = level_data[offset + 2];
-                                    offset += 3;
-                                }
-                                transcoded[level].extend_from_slice(&rgba[0..n_pixels * 4]);
-                            }
-                        }
+                        transcoded[level] = expand_rgb8(
+                            level_data,
+                            level,
+                            [width, height, depth],
+                            layer_count,
+                            face_count,
+                        )?;
                     }
 
                     if is_srgb {
@@ -318,6 +310,29 @@ pub fn ktx2_buffer_to_image(
         });
     }
     Ok(image)
+}
+
+fn expand_rgb8(
+    data: &[u8],
+    level: usize,
+    size: [u32; 3],
+    layers: u32,
+    faces: u32,
+) -> Result<Vec<u8>, TextureError> {
+    // Mips shrink in all three dimensions. Layer and face counts stay fixed.
+    let extent = size.map(|edge| edge.checked_shr(level as u32).unwrap_or(0).max(1));
+    let pixels = extent
+        .into_iter()
+        .chain([layers, faces])
+        .try_fold(1usize, |n, edge| n.checked_mul(edge as usize))
+        .filter(|&n| n <= data.len() / 3 && n <= isize::MAX as usize / 4)
+        .ok_or_else(|| TextureError::InvalidData(format!("Invalid RGB8 data size for mip {level}")))?;
+    let (rgb, _) = data[..pixels * 3].as_chunks::<3>();
+    Ok(rgb
+        .iter()
+        .map(|&[r, g, b]| [r, g, b, 255])
+        .collect::<Vec<_>>()
+        .into_flattened())
 }
 
 /// Determines an appropriate wgpu-compatible format based on compressed format support, and a
@@ -1575,6 +1590,17 @@ mod tests {
     use crate::CompressedImageFormats;
 
     use super::ktx2_buffer_to_image;
+
+    #[test]
+    fn rgb8_keeps_every_depth_slice_and_shrinks_depth_with_the_mip() {
+        let level = |mip, data: &[u8]| super::expand_rgb8(data, mip, [1, 1, 2], 1, 1);
+        assert_eq!(
+            level(0, &[1, 2, 3, 4, 5, 6]).unwrap(),
+            [1, 2, 3, 255, 4, 5, 6, 255]
+        );
+        assert_eq!(level(1, &[7, 8, 9]).unwrap(), [7, 8, 9, 255]);
+        assert!(level(0, &[1, 2, 3]).is_err());
+    }
 
     #[test]
     fn test_ktx_levels() {
