@@ -103,6 +103,8 @@ def write_glb(path, gltf, binary, fresh):
     """Writes a .glb where some views, by number, hold other bytes than before."""
     out = bytearray()
     for number, view in enumerate(gltf.get('bufferViews', [])):
+        if 'uri' in gltf['buffers'][view.get('buffer', 0)]:
+            continue  # This slice belongs to a different file.
         if view.get('buffer', 0) != 0 or 'extensions' in view:
             raise SystemExit(f'{path.name}: its data lies in several buffers or is packed (meshopt). Pack its textures first.')
         part = fresh.get(number)
@@ -137,10 +139,21 @@ def update_glb_uris(path, gltf):
     write_glb_chunks(path, gltf, tail)
 
 
+def image_buffer(gltf, image):
+    view = gltf['bufferViews'][image['bufferView']]
+    return gltf['buffers'][view.get('buffer', 0)]
+
+
 def image_bytes(gltf, image, folder, binary):
     if 'bufferView' in image:
-        if binary is None:
-            buffer = gltf['buffers'][gltf['bufferViews'][image['bufferView']]['buffer']]
+        buffer = image_buffer(gltf, image)
+        if 'uri' in buffer:
+            uri = buffer['uri']
+            if not uri.startswith('data:'):
+                view = gltf['bufferViews'][image['bufferView']]
+                with (folder / unquote(uri)).open('rb') as file:
+                    file.seek(view.get('byteOffset', 0))
+                    return file.read(view['byteLength'])
             binary = image_bytes(gltf, buffer, folder, None)
         return view_bytes(gltf, image['bufferView'], binary)
     uri = image['uri']
@@ -208,8 +221,15 @@ def pack(folder, out, astc=None, exe=None, run=engine):
         for image, uses in used.items():
             source = gltf['images'][image]
             uri = source.get('uri', 'data:')
-            key = (number, image) if uri.startswith('data:') else (path.parent / unquote(uri)).resolve()
-            job = jobs.setdefault(key, {'uses': set(), 'places': []})
+            embedded = 'bufferView' in source and 'uri' not in image_buffer(gltf, source)
+            if embedded:
+                # A GLB view has only one copy of the pixels, even if several images name it.
+                key = (number, 'view', source['bufferView'])
+            elif uri.startswith('data:'):
+                key = (number, image)
+            else:
+                key = (path.parent / unquote(uri)).resolve()
+            job = jobs.setdefault(key, {'uses': set(), 'places': [], 'embedded': embedded})
             job['uses'] |= uses
             job['places'].append((number, image))
     disk_old = disk_new = chip_old = chip_mips = chip_new = 0
@@ -227,7 +247,7 @@ def pack(folder, out, astc=None, exe=None, run=engine):
                     whys[shown] = 'lies outside the folder'
                     continue
                 dest = key.with_suffix('.ktx2')
-            elif 'bufferView' in source and binary is not None:
+            elif job['embedded']:
                 dest = None
             else:
                 dest = path.with_name(f'{path.stem}_{image}.ktx2')
@@ -283,13 +303,15 @@ def pack(folder, out, astc=None, exe=None, run=engine):
             source = gltf['images'][image]
             if job['dest'] is None:
                 views[source['bufferView']] = job['fresh']
-                source['mimeType'] = 'image/ktx2'
                 continue
             uri = quote(Path(os.path.relpath(job['dest'], path.parent)).as_posix())
             gltf['images'][image] = {**{key: value for key, value in source.items() if key not in ('bufferView', 'mimeType')}, 'uri': uri}
         if binary is None:
             here.write_text(json.dumps(gltf, indent=2), encoding='utf-8')
         elif views:
+            for source in gltf['images']:
+                if source.get('bufferView') in views:
+                    source['mimeType'] = 'image/ktx2'
             write_glb(here, gltf, binary, views)
         elif images:
             update_glb_uris(here, gltf)

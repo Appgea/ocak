@@ -150,6 +150,37 @@ class PackTextures(unittest.TestCase):
         self.assertEqual((out / 'wall orm.png').read_bytes(), png())
         self.assertTrue((out / 'wall orm.ktx2').is_file())
 
+    def test_a_glb_can_reference_an_image_in_a_separate_buffer(self):
+        shape, picture = b'meshdata', png()
+        scene = model([{'bufferView': 1, 'mimeType': 'image/png'}])
+        scene['textures'] = [{'source': 0}]
+        scene['materials'] = [{'normalTexture': {'index': 0}}]
+        scene['buffers'] = [{'byteLength': len(shape)}, {'uri': 'other%20data.bin', 'byteLength': len(picture) + 4}]
+        scene['bufferViews'] = [{'buffer': 0, 'byteLength': len(shape)},
+                                {'buffer': 1, 'byteOffset': 4, 'byteLength': len(picture)}]
+        payload = b'head' + picture
+        (self.folder / 'other data.bin').write_bytes(payload)
+        pack.write_glb(self.folder / 'hero.glb', scene, shape, {})
+        out = self.root / 'out'
+        pack.pack(self.folder, out, run=self.engine)
+        result, buf = pack.read_model(out / 'hero.glb')
+        self.assertEqual(pack.view_bytes(result, 0, buf), shape)
+        self.assertEqual((out / 'other data.bin').read_bytes(), payload)
+        self.assertEqual(pack.image_bytes(result, result['images'][0], out, buf), ktx2([64, 16, 16, 16]))
+
+    def test_a_view_shared_by_colour_and_normal_images_keeps_its_pixels(self):
+        picture = png()
+        scene = model([{'bufferView': i, 'mimeType': 'image/png'} for i in (0, 1, 0)])
+        scene['buffers'] = [{'byteLength': 2 * len(picture)}]
+        scene['bufferViews'] = [{'buffer': 0, 'byteOffset': i * len(picture), 'byteLength': len(picture)} for i in range(2)]
+        pack.write_glb(self.folder / 'hero.glb', scene, picture * 2, {})
+        out = self.root / 'out'
+        self.assertEqual(pack.pack(self.folder, out, run=self.engine)['pictures'], 1)
+        result, buf = pack.read_model(out / 'hero.glb')
+        self.assertEqual(pack.view_bytes(result, 0, buf), picture)
+        self.assertEqual(pack.view_bytes(result, 1, buf), ktx2([64, 16, 16, 16]))
+        self.assertEqual([im['mimeType'] for im in result['images']], ['image/png', 'image/ktx2', 'image/png'])
+
     def test_a_picture_that_is_not_whole_blocks_is_left(self):
         self.write((10, 8))
         with self.assertRaisesRegex(SystemExit, 'not whole blocks'):
