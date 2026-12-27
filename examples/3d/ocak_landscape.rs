@@ -2164,7 +2164,7 @@ fn setup(
 
     // --- camera
     let target = if options.headless_run() {
-        let image = Image::new_target_texture(
+        let image = Image::new_target_texture_uninit(
             options.size.x,
             options.size.y,
             TextureFormat::Rgba8UnormSrgb,

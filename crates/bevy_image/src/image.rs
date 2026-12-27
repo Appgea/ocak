@@ -1256,6 +1256,25 @@ impl Image {
         format: TextureFormat,
         view_format: Option<TextureFormat>,
     ) -> Self {
+        let mut image = Self::new_target_texture_uninit(width, height, format, view_format);
+        let bytes = format.pixel_size().expect(
+            "Failed to create Image: can't get pixel size for this TextureFormat"
+        ) * pixel_count(image.texture_descriptor.size);
+        image.data = Some(vec![0; bytes]);
+        image.copy_on_resize = true;
+        image
+    }
+
+    /// A target for a camera that supplies all its pixels, without a CPU buffer
+    /// to clone and upload. Resizing discards the old pixels.
+    ///
+    /// Use [`Self::new_target_texture`] when the CPU also needs pixel data.
+    pub fn new_target_texture_uninit(
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        view_format: Option<TextureFormat>,
+    ) -> Self {
         let size = Extent3d {
             width,
             height,
@@ -1265,16 +1284,8 @@ impl Image {
         let usage = TextureUsages::TEXTURE_BINDING
             | TextureUsages::COPY_DST
             | TextureUsages::RENDER_ATTACHMENT;
-        // Fill with zeroes
-        let data = vec![
-            0;
-            format.pixel_size().expect(
-                "Failed to create Image: can't get pixel size for this TextureFormat"
-            ) * pixel_count(size)
-        ];
-
         Image {
-            data: Some(data),
+            data: None,
             data_order: TextureDataOrder::default(),
             texture_descriptor: TextureDescriptor {
                 size,
@@ -1295,7 +1306,7 @@ impl Image {
                 ..Default::default()
             }),
             asset_usage: RenderAssetUsages::default(),
-            copy_on_resize: true,
+            copy_on_resize: false,
         }
     }
 
@@ -2617,6 +2628,27 @@ pub struct CompressedImageFormatSupport(pub CompressedImageFormats);
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn camera_targets_can_skip_cpu_storage_without_changing_the_view() {
+        use TextureFormat::{Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb, Rgba16Float};
+
+        for (format, view, pixel_bytes) in [
+            (Bgra8UnormSrgb, None, 4),
+            (Rgba8Unorm, Some(Rgba8UnormSrgb), 4),
+            (Rgba16Float, None, 8),
+        ] {
+            let cpu = Image::new_target_texture(11, 7, format, view);
+            let target = Image::new_target_texture_uninit(11, 7, format, view);
+            assert_eq!(cpu.texture_descriptor, target.texture_descriptor);
+            assert_eq!(cpu.texture_view_descriptor, target.texture_view_descriptor);
+            assert_eq!(cpu.asset_usage, target.asset_usage);
+            assert_eq!(cpu.data, Some(vec![0; 11 * 7 * pixel_bytes]));
+            assert!(cpu.copy_on_resize);
+            assert!(target.data.is_none());
+            assert!(!target.copy_on_resize);
+        }
+    }
 
     #[test]
     fn convert_keeps_single_channel() {

@@ -449,7 +449,7 @@ fn redirect_window(
         .and_then(Camera::physical_target_size)
         .filter(|s| s.x > 0 && s.y > 0)
         .unwrap_or(UVec2::new(1280, 720));
-    let image = Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
+    let image = Image::new_target_texture_uninit(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
     let temporary = RenderTarget::Image(crate::camera::ImageRenderTarget {
         handle: world.resource_mut::<Assets<Image>>().add(image),
         scale_factor: world
