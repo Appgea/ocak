@@ -166,11 +166,42 @@ impl Image {
         )
     }
 
+    /// Copy the first 2D image as RGB8, discarding the alpha channel.
+    /// Screenshots often store brightness in alpha. For four-channel byte
+    /// textures, read the RGB samples directly without a full image clone.
+    pub fn try_to_rgb8(&self) -> Result<image::RgbImage, IntoDynamicImageError> {
+        let format = self.texture_descriptor.format;
+        let blue_first = match format {
+            TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => false,
+            TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => true,
+            _ => return self.clone().try_into_dynamic().map(|img| img.into_rgb8()),
+        };
+        let (width, height) = (self.width(), self.height());
+        let data = self
+            .data
+            .as_deref()
+            .ok_or(IntoDynamicImageError::UninitializedImage)?;
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|length| data.get(..length))
+            .ok_or(IntoDynamicImageError::UnknownConversionError(format))?;
+        let mut pixels = vec![0; bytes.len() / 4 * 3];
+        let (output, _) = pixels.as_chunks_mut::<3>();
+        for (rgb, &[r, g, b, _]) in output.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *rgb = if blue_first { [b, g, r] } else { [r, g, b] };
+        }
+        image::RgbImage::from_raw(width, height, pixels)
+            .ok_or(IntoDynamicImageError::UnknownConversionError(format))
+    }
+
     /// Convert a [`Image`] to a [`DynamicImage`]. Useful for editing image
     /// data. Not all [`TextureFormat`] are covered, therefore it will return an
     /// error if the format is unsupported. Supported formats are:
     /// - `TextureFormat::R8Unorm`
     /// - `TextureFormat::Rg8Unorm`
+    /// - `TextureFormat::Rgba8Unorm`
+    /// - `TextureFormat::Bgra8Unorm`
     /// - `TextureFormat::Rgba8UnormSrgb`
     /// - `TextureFormat::Bgra8UnormSrgb`
     /// - `TextureFormat::Rgba16Float`, converted to [`DynamicImage::ImageRgba32F`]
@@ -190,7 +221,7 @@ impl Image {
             TextureFormat::Rg8Unorm => {
                 ImageBuffer::from_raw(width, height, data).map(DynamicImage::ImageLumaA8)
             }
-            TextureFormat::Rgba8UnormSrgb => {
+            TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm => {
                 ImageBuffer::from_raw(width, height, data).map(DynamicImage::ImageRgba8)
             }
             // This format is commonly used as the format for the swapchain texture
@@ -262,10 +293,10 @@ mod test {
         let mut initial = DynamicImage::new_rgba8(1, 1);
         initial.put_pixel(0, 0, Rgba::from([132, 3, 7, 200]));
 
-        let image = Image::from_dynamic(initial.clone(), true, RenderAssetUsages::RENDER_WORLD);
-
-        // NOTE: Fails if `is_srgb = false` or the dynamic image is of the type rgb8.
-        assert_eq!(initial, image.try_into_dynamic().unwrap());
+        for srgb in [true, false] {
+            let image = Image::from_dynamic(initial.clone(), srgb, RenderAssetUsages::RENDER_WORLD);
+            assert_eq!(initial, image.try_into_dynamic().unwrap());
+        }
 
         let luma_a8 = Image::from_dynamic(
             DynamicImage::new_luma_a8(1, 1),
@@ -290,6 +321,29 @@ mod test {
             luma_a16.texture_descriptor.format,
             TextureFormat::Rgba16Unorm
         );
+    }
+
+    #[test]
+    fn screenshots_only_take_rgb_from_the_first_picture() {
+        let mut image = Image::from_dynamic(
+            DynamicImage::new_rgba8(2, 1),
+            true,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        for (format, expected) in [
+            (TextureFormat::Rgba8Unorm, [1, 3, 5, 6, 8, 9]),
+            (TextureFormat::Rgba8UnormSrgb, [1, 3, 5, 6, 8, 9]),
+            (TextureFormat::Bgra8Unorm, [5, 3, 1, 9, 8, 6]),
+            (TextureFormat::Bgra8UnormSrgb, [5, 3, 1, 9, 8, 6]),
+        ] {
+            image.texture_descriptor.format = format;
+            image.data = Some(vec![1, 3, 5, 0, 6, 8, 9, 100, 4, 3, 2, 1]);
+            assert_eq!(image.try_to_rgb8().unwrap().as_raw(), &expected);
+            image.data.as_mut().unwrap().truncate(7);
+            assert!(image.try_to_rgb8().is_err());
+            image.data = None;
+            assert!(image.try_to_rgb8().is_err());
+        }
     }
 
     #[test]

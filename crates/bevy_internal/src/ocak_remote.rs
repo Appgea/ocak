@@ -573,12 +573,7 @@ fn request_capture(world: &mut World, target: RenderTarget, ticket: u64) -> Enti
                     return;
                 }
                 capture.result = Some((|| {
-                    let rgb = event
-                        .image
-                        .clone()
-                        .try_into_dynamic()
-                        .map_err(|e| e.to_string())?
-                        .to_rgb8();
+                    let rgb = event.image.try_to_rgb8().map_err(|e| e.to_string())?;
                     let mut bytes = Cursor::new(Vec::new());
                     rgb.write_to(&mut bytes, png_image::ImageFormat::Png)
                         .map_err(|e| e.to_string())?;

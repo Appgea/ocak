@@ -14,7 +14,7 @@ pub fn save(path: &Path, image: &Image) -> Result<(), Box<dyn std::error::Error>
     let png = ImageFormat::from_extension("png")
         .and_then(|format| format.as_image_crate_format())
         .ok_or("enable the png feature to save pictures")?;
-    let pixels = image.clone().try_into_dynamic()?.into_rgb8();
+    let pixels = image.try_to_rgb8()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

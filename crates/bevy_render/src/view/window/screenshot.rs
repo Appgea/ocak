@@ -147,8 +147,14 @@ pub fn save_to_disk(path: impl AsRef<Path>) -> impl FnMut(On<ScreenshotCaptured>
     move |screenshot_captured| {
         use image::{DynamicImage, ImageFormat};
 
-        let img = screenshot_captured.image.clone();
-        match img.try_into_dynamic() {
+        let img = &screenshot_captured.image;
+        let converted = match img.texture_descriptor.format {
+            TextureFormat::Rgba16Float | TextureFormat::Rgba32Float => {
+                img.clone().try_into_dynamic()
+            }
+            _ => img.try_to_rgb8().map(DynamicImage::ImageRgb8),
+        };
+        match converted {
             Ok(dyn_img) => match ImageFormat::from_path(&path) {
                 Ok(format) => {
                     let is_float = matches!(
@@ -195,9 +201,7 @@ pub fn save_to_disk(path: impl AsRef<Path>) -> impl FnMut(On<ScreenshotCaptured>
                             }
                         }
                     } else {
-                        // discard the alpha channel which stores brightness values when HDR is enabled to make sure
-                        // the screenshot looks right
-                        DynamicImage::ImageRgb8(dyn_img.to_rgb8())
+                        dyn_img
                     };
                     #[cfg(not(target_arch = "wasm32"))]
                     match img.save_with_format(&path, format) {
