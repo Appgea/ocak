@@ -204,7 +204,7 @@ pub fn save_to_disk(path: impl AsRef<Path>) -> impl FnMut(On<ScreenshotCaptured>
                         dyn_img
                     };
                     #[cfg(not(target_arch = "wasm32"))]
-                    match img.save_with_format(&path, format) {
+                    match bevy_image::save_screenshot(&path, &img, format) {
                         Ok(_) => info!("Screenshot saved to {}", path.display()),
                         Err(e) => error!("Cannot save screenshot, IO error: {e}"),
                     }

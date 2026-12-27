@@ -9,6 +9,91 @@ use wgpu_types::TextureFormat;
 
 use crate::{Image, ImageFormat, ImageFormatSetting, ImageLoader, ImageLoaderSettings};
 
+/// Encode and flush a screenshot before replacing the previous picture.
+/// Follow symbolic links. Unix hard links get the completed file by copy
+/// to preserve the shared inode. Only rename provides atomic replacement.
+pub fn save_screenshot(
+    path: &std::path::Path,
+    pixels: &image::DynamicImage,
+    format: image::ImageFormat,
+) -> image::ImageResult<()> {
+    use std::{
+        fs::{self, File},
+        io::{BufWriter, ErrorKind, Write},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    let encode = |file: &File| -> image::ImageResult<()> {
+        let mut writer = BufWriter::new(file);
+        pixels.write_to(&mut writer, format)?;
+        writer.flush()?;
+        Ok(())
+    };
+    let existing = match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return encode(&File::create(path)?),
+        Ok(meta) => {
+            // A writable parent directory alone must not grant write access.
+            File::options().write(true).open(path)?;
+            Some(meta)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let destination;
+    let path = if path.is_symlink() {
+        if existing.is_none() {
+            return encode(&File::create(path)?);
+        }
+        destination = path.canonicalize()?;
+        destination.as_path()
+    } else {
+        path
+    };
+
+    let mut options = File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    if existing.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let (pending, file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".ocak-shot-{}-{id}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| {
+        encode(&file)?;
+        if let Some(meta) = &existing {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if existing
+            .as_ref()
+            .is_some_and(|meta| std::os::unix::fs::MetadataExt::nlink(meta) > 1)
+        {
+            fs::copy(&pending, path)?;
+            fs::remove_file(&pending)?;
+            return Ok(());
+        }
+        fs::rename(&pending, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(pending);
+    }
+    result
+}
+
 /// [`AssetSaver`] for images that can be saved by the `image` crate.
 ///
 /// Unlike `CompressedImageSaver`, this does not attempt to do any "texture optimization", like
@@ -173,6 +258,26 @@ mod tests {
         CompressedImageFormats, Image, ImageLoader, ImageSaver, ImageSaverSettings,
         TextureFormatPixelInfo,
     };
+
+    #[test]
+    fn failed_encoder_keeps_the_previous_screenshot() {
+        let dir = std::env::temp_dir().join(format!("bevy-shot-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"prior capture").unwrap();
+        let pixels = image::DynamicImage::new_rgb8(5, 3);
+
+        // DDS is a recognized extension with no encoder in the image crate.
+        assert!(super::save_screenshot(&path, &pixels, image::ImageFormat::Dds).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"prior capture");
+        #[cfg(feature = "png")]
+        {
+            super::save_screenshot(&path, &pixels, image::ImageFormat::Png).unwrap();
+            assert_eq!(image::open(&path).unwrap(), pixels);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     fn create_app() -> (App, Dir) {
         let mut app = App::new();
