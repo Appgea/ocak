@@ -3,10 +3,12 @@
 import argparse
 import base64
 import json
+import os
 import sys
 import time
 from pathlib import Path
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 
 def call(method, **params):
@@ -33,8 +35,28 @@ def shot(path, **params):
     png = base64.b64decode(result["png"], validate=True)
     if not png.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("Invalid screenshot")
-    Path(path).write_bytes(png)
+    save_png(Path(path), png)
     return str(path)
+
+
+def save_png(path, png):
+    """Keep the previous shot if the new one cannot be written in full."""
+    target = path.resolve()
+    if target.exists() and (not target.is_file() or not os.access(target, os.W_OK)):
+        raise OSError(f"Cannot write screenshot to {path}")
+    pending = target.with_name(f".ocak-{uuid4().hex}.pending")
+    stream = pending.open("xb")
+    try:
+        with stream:
+            if target.exists():
+                pending.chmod(target.stat().st_mode & 0o777)
+            stream.write(png)
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending.replace(target)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
 
 
 def selector(text):
