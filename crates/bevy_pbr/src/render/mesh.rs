@@ -296,7 +296,14 @@ impl Plugin for MeshRenderPlugin {
                         ),
                     );
             } else {
+                // A compute-capable adapter can still be using CPU-built instances.
+                // Keep the camera and shadow phases on that path after every device startup.
                 render_app
+                    .add_systems(
+                        RenderStartup,
+                        use_cpu_instances
+                            .after(bevy_render::init_gpu_resource::<GpuPreprocessingSupport>),
+                    )
                     .init_gpu_resource::<no_gpu_preprocessing::BatchedInstanceBuffer<MeshUniform>>()
                     .add_systems(
                         ExtractSchedule,
@@ -334,6 +341,10 @@ impl Plugin for MeshRenderPlugin {
                 shader_defs: mesh_bindings_shader_defs.clone(),
             });
     }
+}
+
+fn use_cpu_instances(mut support: ResMut<GpuPreprocessingSupport>) {
+    support.max_supported_mode = gpu_preprocessing::GpuPreprocessingMode::None;
 }
 
 /// Drains all entities from [`RenderMeshInstances`] into [`MeshesToReextractNextFrame`].
