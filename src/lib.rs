@@ -67,3 +67,7 @@ pub mod ocak_physics;
 /// Outdoor lighting and camera defaults for native Ocak games.
 #[cfg(feature = "ocak")]
 pub mod realism;
+
+/// Save an Ocak camera capture without overwriting a good picture on encode failure.
+#[cfg(all(feature = "std", feature = "bevy_image"))]
+pub mod ocak_screenshot;

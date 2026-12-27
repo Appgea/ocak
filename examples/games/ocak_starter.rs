@@ -24,7 +24,7 @@ use bevy::{
     prelude::*,
     render::{
         render_resource::TextureFormat,
-        view::screenshot::{Screenshot, save_to_disk},
+        view::screenshot::{Screenshot, ScreenshotCaptured},
     },
     time::TimeUpdateStrategy,
     ui::IsDefaultUiCamera,
@@ -57,7 +57,7 @@ impl Run {
     }
 }
 
-fn main() {
+fn main() -> AppExit {
     let args: Vec<String> = std::env::args().collect();
     let run = Run {
         bench: args.iter().any(|a| a == "--bench"),
@@ -108,7 +108,7 @@ fn main() {
             .add_systems(Update, bot_system.in_set(OcakGameSet::Input).after(ocak_game::input::run_script))
             .add_systems(Last, scripted_run);
     }
-    app.run();
+    app.run()
 }
 
 // ---- Level -------------------------------------------------------------------------------
@@ -513,7 +513,7 @@ struct Report {
     frame_times_ms: Vec<f64>,
     saved_at: Option<Vec3>,
     load_distance: Option<(f32, f32)>,
-    shots_taken: Vec<PathBuf>,
+    pending_shots: usize,
     printed: bool,
     failed: bool,
     frames: u32,
@@ -651,10 +651,17 @@ fn scripted_run(
     report.last = Some(now);
 
     if let (Some(name), Some(target), Some(dir)) = (pending.0.take(), &target, &run.shoot) {
-        let _ = std::fs::create_dir_all(dir);
         let path = dir.join(format!("{name}.png"));
-        commands.spawn(Screenshot::image(target.0.clone())).observe(save_to_disk(path.clone()));
-        report.shots_taken.push(path);
+        report.pending_shots += 1;
+        commands
+            .spawn(Screenshot::image(target.0.clone()))
+            .observe(move |event: On<ScreenshotCaptured>, mut report: ResMut<Report>| {
+                if let Err(error) = bevy::ocak_screenshot::save(&path, &event.image) {
+                    eprintln!("cannot save {}: {error}", path.display());
+                    report.failed = true;
+                }
+                report.pending_shots -= 1;
+            });
     }
 
     if bot.done() {
@@ -686,8 +693,8 @@ fn scripted_run(
                 }
             }
         }
-        // Wait for every PNG to reach the disk before leaving.
-        let missing = report.shots_taken.iter().filter(|p| !p.is_file()).count();
+        // A file left over from an earlier run is not a completed readback.
+        let missing = report.pending_shots;
         report.frames_after_end += 1;
         if missing == 0 {
             exit.write(if report.failed { AppExit::error() } else { AppExit::Success });

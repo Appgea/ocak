@@ -24,10 +24,6 @@ use std::{
     collections::HashMap,
     f32::consts::{PI, TAU},
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     time::Instant,
 };
 
@@ -54,7 +50,7 @@ use bevy::{
             AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat, TextureViewDescriptor,
             TextureViewDimension,
         },
-        view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
+        view::screenshot::{Screenshot, ScreenshotCaptured},
     },
     shader::ShaderRef,
     window::WindowResolution,
@@ -1908,15 +1904,21 @@ fn erosion_lab(dir: &str) {
     println!("lab: pictures written to {dir}");
 }
 
-fn main() {
+fn main() -> AppExit {
     {
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "--erosion-lab") {
             erosion_lab(args.get(i + 1).map(String::as_str).unwrap_or("lab"));
-            return;
+            return AppExit::Success;
         }
     }
     let options = Options::from_args();
+    if options.headless_run()
+        && options.views.as_ref().is_some_and(|names| !names.iter().any(|name| VIEWS.iter().any(|v| v.name == name)))
+    {
+        eprintln!("no matching landscape view. Choose from {}", VIEWS.iter().map(|v| v.name).collect::<Vec<_>>().join(", "));
+        return AppExit::error();
+    }
     let size = options.size;
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::BLACK))
@@ -1953,7 +1955,7 @@ fn main() {
     if app.world().resource::<Options>().bench {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
-    app.run();
+    app.run()
 }
 
 fn setup(
@@ -2539,7 +2541,8 @@ struct Driver {
     sum_ms: f64,
     count: u32,
     last: Instant,
-    shot_done: Arc<AtomicBool>,
+    shot_done: bool,
+    shot_failed: bool,
     placed: bool,
     started: Instant,
     view_started: Instant,
@@ -2565,7 +2568,8 @@ impl Driver {
             sum_ms: 0.0,
             count: 0,
             last: Instant::now(),
-            shot_done: Arc::new(AtomicBool::new(false)),
+            shot_done: false,
+            shot_failed: false,
             placed: false,
             started: Instant::now(),
             view_started: Instant::now(),
@@ -2666,17 +2670,16 @@ fn drive_views(
             }
         }
         Phase::Capture => {
-            let dir = options.shoot.clone().unwrap();
-            std::fs::create_dir_all(&dir).ok();
-            let path = dir.join(format!("{}.png", view.name));
-            let _ = std::fs::remove_file(&path);
             let name = view.name;
-            let done = driver.shot_done.clone();
-            done.store(false, Ordering::SeqCst);
-            let mut save = save_to_disk(path);
+            let path = options.shoot.as_ref().unwrap().join(format!("{name}.png"));
+            let index = driver.index;
+            driver.shot_done = false;
             commands
                 .spawn(Screenshot::image(target.unwrap().0.clone()))
-                .observe(move |captured: On<ScreenshotCaptured>| {
+                .observe(move |captured: On<ScreenshotCaptured>, mut driver: ResMut<Driver>| {
+                    if driver.phase != Phase::WaitFile || driver.index != index {
+                        return;
+                    }
                     let data = captured.image.data.as_ref().map(|d| d.as_slice()).unwrap_or(&[]);
                     let mut sum = 0u64;
                     let mut n = 0u64;
@@ -2688,15 +2691,18 @@ fn drive_views(
                     println!("shot {name}: mean pixel {mean:.1} of 255");
                     if mean < 3.0 {
                         eprintln!("shot {name} is blank, this run is void");
+                        driver.shot_failed = true;
+                    } else if let Err(error) = bevy::ocak_screenshot::save(&path, &captured.image) {
+                        eprintln!("cannot save {}: {error}", path.display());
+                        driver.shot_failed = true;
                     }
-                    save(captured);
-                    done.store(true, Ordering::SeqCst);
+                    driver.shot_done = true;
                 });
             driver.phase = Phase::WaitFile;
             driver.frames = 0;
         }
         Phase::WaitFile => {
-            if driver.shot_done.load(Ordering::SeqCst) && driver.frames > 10 {
+            if driver.shot_done && (!options.bench || driver.frames > 10) {
                 if options.bench {
                     driver.phase = Phase::Measure;
                     driver.frames = 0;
@@ -2707,6 +2713,7 @@ fn drive_views(
                 }
             } else if driver.frames > 900 {
                 eprintln!("screenshot for {} timed out", view.name);
+                driver.shot_failed = true;
                 next_view(&mut driver);
             }
         }
@@ -2775,7 +2782,7 @@ fn finish(driver: &mut Driver, options: &Options, exit: &mut MessageWriter<AppEx
         "total run: {:.1} s",
         driver.started.elapsed().as_secs_f32()
     );
-    exit.write(AppExit::Success);
+    exit.write(if driver.shot_failed { AppExit::error() } else { AppExit::Success });
 }
 
 fn place_view(
