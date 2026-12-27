@@ -307,7 +307,15 @@ impl Plugin for MeshRenderPlugin {
                     .init_gpu_resource::<no_gpu_preprocessing::BatchedInstanceBuffer<MeshUniform>>()
                     .add_systems(
                         ExtractSchedule,
-                        extract_meshes_for_cpu_building.in_set(MeshExtractionSystems),
+                        extract_meshes_for_cpu_building
+                            .after_weak(late_sweep_material_instances)
+                            .in_set(MeshExtractionSystems),
+                    )
+                    .add_systems(
+                        Render,
+                        refresh_cpu_material_bindings
+                            .in_set(RenderSystems::PrepareMeshes)
+                            .before(set_mesh_motion_vector_flags),
                     )
                     .add_systems(
                         Render,
@@ -1928,6 +1936,28 @@ pub fn extract_meshes_for_cpu_building(
         for (entity, render_mesh_instance) in queue.drain(..) {
             render_mesh_instances.insert(entity.into(), render_mesh_instance);
         }
+    }
+}
+
+// New materials get their bindless slots during PrepareAssets, after extraction.
+// Refresh those slots before batching so a newly lit mesh never spends a frame in slot zero.
+fn refresh_cpu_material_bindings(
+    instances: Res<RenderMeshInstances>,
+    materials: Res<RenderMaterialInstances>,
+    bindings: Res<RenderMaterialBindings>,
+) {
+    if !bindings.is_changed() {
+        return;
+    }
+    let RenderMeshInstances::CpuBuilding(instances) = &*instances else {
+        return;
+    };
+    for (&entity, instance) in instances.iter() {
+        let binding = materials
+            .mesh_material(entity)
+            .and_then(|material| bindings.get(&material).copied())
+            .unwrap_or_default();
+        instance.shared.set_material_bindings_index(binding);
     }
 }
 
@@ -4888,6 +4918,54 @@ mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{AtomicU64ZeroBitIter, MeshPipelineKey};
+
+    #[test]
+    fn cpu_mesh_uses_material_prepared_after_extraction() {
+        use super::*;
+        use bevy_ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let entity = MainEntity::from(world.spawn_empty().id());
+        let material = AssetId::<StandardMaterial>::default().untyped();
+        let mut materials = RenderMaterialInstances::default();
+        materials.instances.insert(
+            entity,
+            RenderMaterialInstance {
+                asset_id: material,
+                last_change_tick: materials.current_change_tick,
+            },
+        );
+        let mut meshes = RenderMeshInstancesCpu::default();
+        meshes.insert(
+            entity,
+            RenderMeshInstanceCpu {
+                shared: default(),
+                transforms: MeshTransforms {
+                    world_from_local: Affine3::IDENTITY,
+                    previous_world_from_local: Affine3::IDENTITY,
+                    flags: 0,
+                },
+                render_layers: None,
+            },
+        );
+        world.insert_resource(RenderMeshInstances::CpuBuilding(meshes));
+        world.insert_resource(materials);
+        let mut bindings = RenderMaterialBindings::default();
+        bindings.insert(
+            material,
+            MaterialBindingId {
+                group: MaterialBindGroupIndex(3),
+                slot: MaterialBindGroupSlot(7),
+            },
+        );
+        world.insert_resource(bindings);
+        world.run_system_once(refresh_cpu_material_bindings).unwrap();
+        let RenderMeshInstances::CpuBuilding(meshes) = world.resource::<RenderMeshInstances>() else {
+            unreachable!()
+        };
+        let binding = meshes[&entity].material_bindings_index();
+        assert_eq!((binding.group.0, binding.slot.0), (3, 7));
+    }
 
     #[test]
     fn mesh_key_msaa_samples() {
