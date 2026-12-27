@@ -28,7 +28,7 @@ use bevy::{
     },
     time::TimeUpdateStrategy,
     ui::IsDefaultUiCamera,
-    window::WindowResolution,
+    window::{PrimaryWindow, WindowResized, WindowResolution, WindowScaleFactorChanged},
 };
 use ocak_game::{
     actions::Action,
@@ -55,6 +55,17 @@ impl Run {
     fn scripted(&self) -> bool {
         self.bench || self.shoot.is_some()
     }
+}
+
+// The controls page and keyboard hints fit in the short side of the
+// default frame. Keep their usual size on larger windows.
+fn fitted_ui(size: Vec2) -> UiScale {
+    let edge = DEFAULT_SIZE.1 as f32;
+    UiScale(size.min_element().clamp(1.0, edge) / edge)
+}
+
+fn fit_window_ui(window: Single<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiScale>) {
+    *scale = fitted_ui(window.size());
 }
 
 fn main() -> AppExit {
@@ -99,7 +110,9 @@ fn main() -> AppExit {
     .add_systems(Update, play_character_sounds.run_if(in_state(GameState::Playing)));
 
     if scripted {
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
+        // The script targets a fixed image, independent of the hidden window's DPI.
+        app.insert_resource(fitted_ui(Vec2::new(run.size.0 as f32, run.size.1 as f32)))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
             // An empty script still switches the real keyboard and mouse off.
             .insert_resource(ScriptedInput::new(Vec::new()))
             .insert_resource(Bot::new())
@@ -107,6 +120,15 @@ fn main() -> AppExit {
             .insert_resource(Report::default())
             .add_systems(Update, bot_system.in_set(OcakGameSet::Input).after(ocak_game::input::run_script))
             .add_systems(Last, scripted_run);
+    } else {
+        app.add_systems(
+            Update,
+            fit_window_ui.run_if(
+                run_once
+                    .or_eager(on_message::<WindowResized>)
+                    .or_eager(on_message::<WindowScaleFactorChanged>),
+            ),
+        );
     }
     app.run()
 }
