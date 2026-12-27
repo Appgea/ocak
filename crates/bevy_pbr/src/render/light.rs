@@ -1048,6 +1048,29 @@ pub enum LightEntity {
     },
 }
 
+// The mesh view bindings still need a valid depth array when no light
+// casts a shadow. Bind one texel per face until a real map is needed.
+fn shadow_map_extent(size: u32, maps: usize, faces: u32) -> Extent3d {
+    let side = if maps == 0 { 1 } else { size };
+    Extent3d {
+        width: side,
+        height: side,
+        depth_or_array_layers: maps.max(1) as u32 * faces,
+    }
+}
+
+#[test]
+fn shadow_arrays_preserve_layers_without_full_size_empty_maps() {
+    let cases = [(0, 6, 1, 6), (0, 1, 1, 1), (2, 6, 256, 12), (5, 1, 256, 5)];
+    for (maps, faces, side, layers) in cases {
+        let extent = shadow_map_extent(256, maps, faces);
+        assert_eq!(
+            (extent.width, extent.height, extent.depth_or_array_layers),
+            (side, side, layers)
+        );
+    }
+}
+
 pub fn prepare_lights(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
@@ -1498,11 +1521,11 @@ pub fn prepare_lights(
     let point_light_depth_texture = texture_cache.get(
         &render_device,
         TextureDescriptor {
-            size: Extent3d {
-                width: point_light_shadow_map.size as u32,
-                height: point_light_shadow_map.size as u32,
-                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32 * 6,
-            },
+            size: shadow_map_extent(
+                point_light_shadow_map.size as u32,
+                point_light_shadow_maps_count,
+                6,
+            ),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -1546,15 +1569,12 @@ pub fn prepare_lights(
     let directional_light_depth_texture = texture_cache.get(
         &render_device,
         TextureDescriptor {
-            size: Extent3d {
-                width: (directional_light_shadow_map.size as u32)
+            size: shadow_map_extent(
+                (directional_light_shadow_map.size as u32)
                     .min(render_device.limits().max_texture_dimension_2d),
-                height: (directional_light_shadow_map.size as u32)
-                    .min(render_device.limits().max_texture_dimension_2d),
-                depth_or_array_layers: (num_directional_cascades_enabled
-                    + spot_light_shadow_maps_count)
-                    .max(1) as u32,
-            },
+                num_directional_cascades_enabled + spot_light_shadow_maps_count,
+                1,
+            ),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
