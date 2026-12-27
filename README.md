@@ -31,6 +31,10 @@ App::new()
 
 See the [daylight comparison](docs/swarm/ocak-realism.md) for the fixed views and mesh requirements.
 
+Render: `cargo run --example ocak_landscape --no-default-features --features ocak_dev,x11 -- --views lake_vista --size 640x360 --shoot target/ocak-shots`
+
+From the repository root, this writes the lake view to `target/ocak-shots/lake_vista.png`. On Linux it needs an X display.
+
 ## Driving a running game
 
 Use `ocak_dev` for a native development build that uses `DefaultPlugins`. It serves JSON-RPC on loopback at port 15702. Use `ocak` for shipping builds.
