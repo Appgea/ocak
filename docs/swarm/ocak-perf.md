@@ -97,6 +97,56 @@ An earlier version of this page, and the title of commit 22d754bb7, said the lig
 
 The benchmarks now keep their window hidden, because they draw into a picture. Set `BENCH_THREADS=4` to share four threads between the task pools, which is closer to a phone.
 
+## Very many objects, sun shadows and the games
+
+Measured on 28 December 2026: the engine at 191f4c462 (before) against this one (now). Each scene ran before, now, now, before, so there are two numbers for each. RTX 4080, Vulkan, 960 × 540, nothing else running. Cycles are the processor cycles of all threads together, in millions a frame.
+
+| Scene | Frame before, ms | Frame now, ms | Cycles before | Cycles now |
+| --- | ---: | ---: | ---: | ---: |
+| 100,000 objects, sun shadows, camera glides | 9.00, 6.03 | 3.62, 3.99 | 191, 136 | 42, 44 |
+| 120,000 cubes at rest, sun shadows | 3.08, 9.03 | 1.97, 1.61 | 74, 136 | 20, 15 |
+| 120,000 turning cubes, sun shadows | 36.84, 25.06 | 11.19, 9.98 | 588, 713 | 344, 316 |
+| 100,000 lights | 2.56, 2.30 | 0.82, 1.28 | 44, 39 | 8, 13 |
+| 300 objects, sun shadows | 4.32, 2.53 | 1.19, 1.25 | 40, 24 | 11, 12 |
+
+A weak graphics chip is limited by its own work. Graphics time of a frame of the real games on the AMD chip inside the processor (`WGPU_POWER_PREF=low`), at 1080 × 1920 with four samples a pixel, at b48656b94 and with the clouds of kural 51c70d3b:
+
+| Game | Before, ms | Now, ms |
+| --- | ---: | ---: |
+| Climb | 55.2, 55.5 | 44.4, 44.7 |
+| Sur | 30.5, 33.5 | 27.1, 26.9 |
+| Balon | 24.0, 22.6 | 19.6, 19.9 |
+| Lokum | 20.7, 21.7 | 19.0, 18.6 |
+| Sektir | 14.3, 17.7 | 12.9, 12.1 |
+
+What made the difference. The message of every commit has its own numbers.
+
+- 79d945c36: objects are kept in groups of 64. A view asks a group first, and a group in which nothing moved keeps its answer.
+- acd1c3240: an object that nobody sees sends nothing to the graphics card when it moves.
+- 1825cf3a6: queries skip tables that did not change.
+- 554085dcf: one submission a frame, small writes gathered in one buffer, bind groups kept over frames.
+- da574a5bf: a cascade draws only what can throw a shadow on the part of the view it is for.
+- 16a5e3e69: a large thing such as the ground fills only the part of a shadow map that the view can read.
+- b8da7931c: a camera with `JoinedPasses` adds the bloom, sets the tones and draws the UI in one pass, right into the window.
+- b48656b94: a pixel that faces away from the sun does not look up its shadow.
+
+The pictures stay the same: under 0.1% RMSE and no pixel past a step of 6% in the scenes at rest and in Balon, Climb, Lokum, Sektir and Sur. The turning cubes never repeat exactly: old against new differs as much as old against old. The clouds of kural 51c70d3b change up to 0.29% RMSE, with at most 0.05% of the pixels past a step of 6%.
+
+`many_shadows` is a land with 100,000 objects under one sun. Ten of a thousand walk, and the camera glides.
+
+```powershell
+cargo build --release --example many_cubes --example many_lights --example many_shadows --no-default-features --features ocak
+.\target\release\examples\many_shadows.exe --bench --shoot target\shots\land
+.\target\release\examples\many_shadows.exe --bench --count 300
+.\target\release\examples\many_cubes.exe --bench --instance-count 120000 --shadows --rotate-cubes
+```
+
+![A town of 100,000 objects under one sun](shots/ocak-perf-many_shadows.png)
+
+Open: on the AMD chip one shadow map of 2048 with only the ground in it costs 0.5 ms, two cost 2.4, three 3.4 and four 4.2 to 4.4 (`many_shadows --bench --count 1 --cascades N`). So a map that is one layer of several costs about twice as much as a map alone. The cause is probably that this driver clears one layer of an array the slow way. Not tried yet: one pass that clears all layers together.
+
+Tried on the AMD chip and left out, because it costs more than it gives or nearly the same: a depth prepass (Sur 30.5 to 34.9 ms, Climb 53.1 to 58.3), not storing the samples of the picture after they are resolved, a black clear color.
+
 ## Menus, text and characters
 
 Two runs each on 24 December 2026, engine at 3fb37c850, RTX 4080 with driver 610.88, Vulkan, 960 by 540. All values are milliseconds per frame, first run / second run.

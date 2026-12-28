@@ -46,6 +46,10 @@ struct Args {
     #[argh(option, default = "2048")]
     shadow_map: usize,
 
+    /// into how many shadow maps the view is split
+    #[argh(option, default = "4")]
+    cascades: usize,
+
     /// keep the camera where it is
     #[argh(switch)]
     still: bool,
@@ -280,6 +284,7 @@ fn setup(
         CascadeShadowConfigBuilder {
             first_cascade_far_bound: args.reach / 8.0,
             maximum_distance: args.reach,
+            num_cascades: args.cascades,
             ..default()
         }
         .build(),
