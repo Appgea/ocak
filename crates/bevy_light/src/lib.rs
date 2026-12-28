@@ -14,7 +14,7 @@ use bevy_camera::{
         NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityIndex, VisibilityRange,
         VisibilitySystems, VisibleEntities, VisibleEntityRanges, VisibleMeshEntities,
     },
-    Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
+    Camera, Camera3d, CameraUpdateSystems, Projection, RenderTarget, ShadowLodOrigin,
 };
 use bevy_ecs::{
     entity::EntityHashSet,
@@ -51,7 +51,9 @@ mod volumetric;
 pub use volumetric::{FogVolume, VolumetricFog, VolumetricLight};
 pub mod cascade;
 use cascade::build_directional_light_cascades;
+mod casters;
 pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades};
+use casters::planes_around_casters;
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,
@@ -413,10 +415,12 @@ impl ShadowCasters<'_, '_> {
 pub fn check_dir_light_mesh_visibility(
     mut index: ResMut<VisibilityIndex>,
     mut casters: ShadowCasters,
+    cameras: Query<(&Projection, &GlobalTransform), With<Camera>>,
     mut directional_lights: Query<
         (
             Entity,
             &DirectionalLight,
+            Option<(&GlobalTransform, &CascadeShadowConfig, &Cascades)>,
             &CascadesFrusta,
             &mut CascadesVisibleEntities,
             Option<&RenderLayers>,
@@ -438,7 +442,7 @@ pub fn check_dir_light_mesh_visibility(
     };
 
     let mut questions = Vec::new();
-    for (light, directional_light, frusta, _, layers, visibility) in &directional_lights {
+    for (light, directional_light, shadows, frusta, _, layers, visibility) in &directional_lights {
         if casts(directional_light, visibility) {
             for (&camera, frusta) in &frusta.frusta {
                 for (cascade, frustum) in (0..).zip(frusta) {
@@ -446,15 +450,32 @@ pub fn check_dir_light_mesh_visibility(
                         camera,
                         cascade: Some((light, cascade)),
                     };
+                    let planes = (|| {
+                        let (light_transform, config, cascades) = shadows?;
+                        let (projection, camera_transform) = cameras.get(camera).ok()?;
+                        planes_around_casters(
+                            directional_light,
+                            light_transform,
+                            config,
+                            cascade as usize,
+                            cascades.cascades.get(&camera)?.get(cascade as usize)?,
+                            projection,
+                            camera_transform,
+                        )
+                    })();
                     let layers = layers.unwrap_or_default();
-                    questions.push((key, Question::of_cascade(frustum, layers)));
+                    let question = match planes {
+                        Some(planes) => Question::of_casters(&planes, layers),
+                        None => Question::of_cascade(frustum, layers),
+                    };
+                    questions.push((key, question));
                 }
             }
         }
     }
     index.ask(true, questions, visible_entity_ranges.as_deref());
 
-    for (light, directional_light, frusta, mut visible_entities, _, visibility) in
+    for (light, directional_light, _, frusta, mut visible_entities, _, visibility) in
         &mut directional_lights
     {
         if casts(directional_light, visibility) {

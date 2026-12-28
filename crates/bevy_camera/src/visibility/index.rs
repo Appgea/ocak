@@ -29,6 +29,7 @@ use bevy_ecs::{
 use bevy_math::Vec3A;
 use bevy_mesh::Mesh3d;
 use bevy_platform::cell::SyncUnsafeCell;
+use bevy_shape::HalfSpace;
 use bevy_tasks::ComputeTaskPool;
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::{Parallel, TypeIdHashMap};
@@ -169,7 +170,7 @@ pub struct ViewKey {
 pub struct Question {
     culler: FrustumCuller,
     /// The planes that can cut off entities, one bit each. Without any, everything is inside.
-    planes: u8,
+    planes: u16,
     layers: RenderLayers,
     /// Whether only entities that cast shadows count.
     shadows: bool,
@@ -195,6 +196,17 @@ impl Question {
         Self {
             culler: frustum.culler(false, true),
             planes: 0b10_1111,
+            layers: layers.clone(),
+            shadows: true,
+        }
+    }
+
+    /// Asks what throws shadows and is not wholly behind one of the given planes. There can be up to twelve.
+    pub fn of_casters(planes: &[HalfSpace], layers: &RenderLayers) -> Self {
+        assert!(planes.len() <= FrustumCuller::MOST_PLANES);
+        Self {
+            culler: FrustumCuller::new(planes.iter().map(HalfSpace::normal_d)),
+            planes: (1 << planes.len()) - 1,
             layers: layers.clone(),
             shadows: true,
         }
@@ -1552,12 +1564,12 @@ impl Groups<'_> {
 impl Bounds {
     /// Finds which of the given members are not wholly behind one of the given planes. This has the same result as
     /// [`FrustumCuller::intersects_obb`] and [`FrustumCuller::intersects_sphere`] for each of them.
-    fn inside(&self, members: u64, culler: &FrustumCuller, planes: u8) -> u64 {
+    fn inside(&self, members: u64, culler: &FrustumCuller, planes: u16) -> u64 {
         // Programs for x86 calculate with four numbers at a time, but nearly all processors know a way for eight.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") {
             #[target_feature(enable = "avx2")]
-            fn wide(bounds: &Bounds, members: u64, culler: &FrustumCuller, planes: u8) -> u64 {
+            fn wide(bounds: &Bounds, members: u64, culler: &FrustumCuller, planes: u16) -> u64 {
                 bounds.test(members, culler, planes)
             }
             // SAFETY: The processor has the feature.
@@ -1571,7 +1583,7 @@ impl Bounds {
     }
 
     #[inline(always)]
-    fn test(&self, members: u64, culler: &FrustumCuller, planes: u8) -> u64 {
+    fn test(&self, members: u64, culler: &FrustumCuller, planes: u16) -> u64 {
         let [cx, cy, cz, ax, ay, az, bx, by, bz, dx, dy, dz, radius] = &self.0;
         let mut inside = members;
         for plane in bits(planes.into()) {
@@ -2155,8 +2167,17 @@ mod tests {
         let random = &mut Random(7);
         for _ in 0..3000 {
             let frustum = random.frustum();
-            let (near, far) = (random.one_in(2), random.one_in(2));
-            let culler = frustum.culler(near, far);
+            // A view has up to six planes, a view of shadow casters up to twelve.
+            let (culler, planes) = if random.one_in(2) {
+                let (near, far) = (random.one_in(2), random.one_in(2));
+                (frustum.culler(near, far), 0b11_1111)
+            } else {
+                let mut planes = frustum.half_spaces.to_vec();
+                planes.extend(random.frustum().half_spaces);
+                planes.truncate(random.below(13));
+                let question = Question::of_casters(&planes, &RenderLayers::default());
+                (question.culler, question.planes)
+            };
             let mut bounds = Bounds([[0.0; ROOM]; LANES]);
             let area = random.point(100.0);
             let mut single = 0;
@@ -2179,8 +2200,8 @@ mod tests {
                 }
                 single |= u64::from(culler.intersects_obb(&obb)) << place;
             }
-            assert_eq!(bounds.inside(!0, &culler, 0b11_1111), single);
-            assert_eq!(bounds.test(0xff0f, &culler, 0b11_1111), single & 0xff0f);
+            assert_eq!(bounds.inside(!0, &culler, planes), single);
+            assert_eq!(bounds.test(0xff0f, &culler, planes), single & 0xff0f);
             let (center, half_extents) = box_around(&bounds, !0);
             match culler.cuts(center, half_extents) {
                 None => assert_eq!(single, 0),

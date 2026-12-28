@@ -306,13 +306,7 @@ impl Frustum {
             }
             planes[idx] = half_space.normal_d();
         }
-        let [a, b, c, d, e, f, g, h] = planes;
-        FrustumCuller {
-            planes: [
-                Mat4::from_cols(a, b, c, d).transpose(),
-                Mat4::from_cols(e, f, g, h).transpose(),
-            ],
-        }
+        FrustumCuller::new(planes)
     }
 
     /// Optimized version of [`Frustum::intersects_obb`]
@@ -362,14 +356,38 @@ impl Frustum {
 pub struct FrustumCuller {
     /// Each matrix holds four planes. Its columns are the x, y and z parts of the four normals,
     /// and the four distances.
-    planes: [Mat4; 2],
+    planes: [Mat4; 3],
+    /// How many of the matrices have planes.
+    fours: usize,
 }
 
 impl FrustumCuller {
+    /// The most planes that it can hold.
+    pub(crate) const MOST_PLANES: usize = 12;
+
     /// Everything intersects this.
     pub(crate) const EVERYTHING: Self = Self {
-        planes: [Mat4::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ONE); 2],
+        planes: [Mat4::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ONE); 3],
+        fours: 0,
     };
+
+    /// Takes up to [`Self::MOST_PLANES`] planes, each as its normal and its distance.
+    pub(crate) fn new(planes: impl IntoIterator<Item = Vec4>) -> Self {
+        let mut culler = Self::EVERYTHING;
+        for (number, plane) in planes.into_iter().enumerate() {
+            let four = &mut culler.planes[number / 4];
+            for (axis, part) in plane.to_array().into_iter().enumerate() {
+                four.col_mut(axis)[number % 4] = part;
+            }
+            culler.fours = number / 4 + 1;
+        }
+        culler
+    }
+
+    #[inline]
+    fn fours(&self) -> &[Mat4] {
+        &self.planes[..self.fours]
+    }
 
     /// The normal and the distance of a plane.
     #[inline]
@@ -382,9 +400,9 @@ impl FrustumCuller {
     /// the whole box behind it. A box counts as cut if this is too close to call, so everything in a box that is not
     /// cut gets the same answer from the other tests.
     #[inline]
-    pub(crate) fn cuts(&self, center: Vec3A, half_extents: Vec3A) -> Option<u8> {
+    pub(crate) fn cuts(&self, center: Vec3A, half_extents: Vec3A) -> Option<u16> {
         let mut cuts = 0;
-        for (four, planes) in self.planes.iter().enumerate() {
+        for (four, planes) in self.fours().iter().enumerate() {
             let x = planes.x_axis * center.x;
             let y = planes.y_axis * center.y;
             let z = planes.z_axis * center.z;
@@ -399,14 +417,14 @@ impl FrustumCuller {
             }
             cuts |= (!(distance - radius).cmpgt(error)).bitmask() << (4 * four);
         }
-        Some(cuts as u8)
+        Some(cuts as u16)
     }
 
     /// Checks if a sphere intersects the frustum, like [`Frustum::intersects_sphere`].
     #[inline]
     pub fn intersects_sphere(&self, sphere: &Sphere) -> bool {
         let center = sphere.center;
-        self.planes.iter().all(|planes| {
+        self.fours().iter().all(|planes| {
             let signed_distance = planes.x_axis * center.x
                 + planes.y_axis * center.y
                 + planes.z_axis * center.z
@@ -418,7 +436,7 @@ impl FrustumCuller {
     /// Checks if a box intersects the frustum, like [`Frustum::intersects_obb`].
     #[inline]
     pub fn intersects_obb(&self, obb: &WorldObb) -> bool {
-        for planes in &self.planes {
+        for planes in self.fours() {
             // The dot products of a vector with the four normals.
             let dot = |v: Vec3A| planes.x_axis * v.x + planes.y_axis * v.y + planes.z_axis * v.z;
             let relative_radius = dot(obb.half_axes.x_axis).abs()
