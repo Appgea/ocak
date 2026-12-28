@@ -7,15 +7,20 @@ extern crate alloc;
 use bevy_app::{App, Plugin, PostUpdate, Update};
 use bevy_asset::{AssetApp, AssetEventSystems};
 use bevy_camera::{
-    primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere, WorldObb},
+    primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere},
     visibility::{
+        index::{Question, ViewKey},
         CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility, NoCpuCulling,
-        NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange, VisibilitySystems,
-        VisibleEntities, VisibleEntityRanges, VisibleMeshEntities,
+        NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityIndex, VisibilityRange,
+        VisibilitySystems, VisibleEntities, VisibleEntityRanges, VisibleMeshEntities,
     },
     Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
 };
-use bevy_ecs::{entity::EntityHashSet, prelude::*, system::QueryLens};
+use bevy_ecs::{
+    entity::EntityHashSet,
+    prelude::*,
+    system::{QueryLens, SystemParam},
+};
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
@@ -24,7 +29,7 @@ use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
 use bevy_utils::Parallel;
-use core::{any::TypeId, mem, ops::DerefMut};
+use core::any::TypeId;
 use smallvec::{smallvec, SmallVec};
 
 pub mod cluster;
@@ -165,6 +170,7 @@ pub struct LightPlugin;
 impl Plugin for LightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GlobalAmbientLight>()
+            .init_resource::<VisibilityIndex>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
             .init_asset::<ScatteringMedium>()
@@ -215,7 +221,9 @@ impl Plugin for LightPlugin {
                         .after(TransformSystems::Propagate)
                         .after(SimulationLightSystems::AssignLightsToClusters),
                     (
-                        check_dir_light_mesh_visibility,
+                        // Both only mark entities as visible, so their order does not matter.
+                        check_dir_light_mesh_visibility
+                            .ambiguous_with(check_point_light_mesh_visibility),
                         check_point_light_mesh_visibility,
                     )
                         .in_set(SimulationLightSystems::CheckLightVisibility)
@@ -337,15 +345,77 @@ pub enum SimulationLightSystems {
     CheckLightVisibility,
 }
 
+/// Tells the [`VisibilityIndex`] which entities cast shadows.
+#[derive(SystemParam)]
+pub struct ShadowCasters<'w, 's> {
+    all: Query<
+        'w,
+        's,
+        (),
+        (
+            With<Mesh3d>,
+            Without<NotShadowCaster>,
+            Without<DirectionalLight>,
+            Without<NoCpuCulling>,
+        ),
+    >,
+    changed: Query<
+        'w,
+        's,
+        Entity,
+        Or<(
+            Added<Mesh3d>,
+            Added<NotShadowCaster>,
+            Added<DirectionalLight>,
+        )>,
+    >,
+    removed: (
+        RemovedComponents<'w, 's, Mesh3d>,
+        RemovedComponents<'w, 's, NotShadowCaster>,
+        RemovedComponents<'w, 's, DirectionalLight>,
+    ),
+}
+
+impl ShadowCasters<'_, '_> {
+    fn update(&mut self, index: &mut VisibilityIndex) {
+        fn read<T: Component>(
+            removed: &mut RemovedComponents<T>,
+            entities: &mut Vec<Entity>,
+        ) -> bool {
+            let missed = |messages| removed.reader().missed_messages(messages) > 0;
+            let complete = !removed.messages().is_some_and(missed);
+            entities.extend(removed.read());
+            complete
+        }
+
+        let mut entities = index.take_arrived();
+        entities.extend(&self.changed);
+        let (meshes, not_casters, lights) = &mut self.removed;
+        let complete = [
+            read(meshes, &mut entities),
+            read(not_casters, &mut entities),
+            read(lights, &mut entities),
+        ];
+        if complete.contains(&false) {
+            entities.extend(index.entities());
+        }
+        for entity in entities {
+            index.set_caster(entity, self.all.contains(entity));
+        }
+    }
+}
+
 /// Updates the visibility for [`DirectionalLight`]s so that shadow map
 /// rendering can work.
 ///
 /// This only processes entities without [`NoCpuCulling`]. Entities with
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_dir_light_mesh_visibility(
-    mut commands: Commands,
+    mut index: ResMut<VisibilityIndex>,
+    mut casters: ShadowCasters,
     mut directional_lights: Query<
         (
+            Entity,
             &DirectionalLight,
             &CascadesFrusta,
             &mut CascadesVisibleEntities,
@@ -354,166 +424,48 @@ pub fn check_dir_light_mesh_visibility(
         ),
         Without<SpotLight>,
     >,
-    visible_entity_query: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            Option<&RenderLayers>,
-            Option<&Aabb>,
-            Option<&GlobalTransform>,
-            Has<VisibilityRange>,
-            Has<NoFrustumCulling>,
-        ),
-        (
-            Without<NotShadowCaster>,
-            Without<DirectionalLight>,
-            Without<NoCpuCulling>,
-            With<Mesh3d>,
-        ),
+    view_visibilities: Query<
+        (Entity, &mut ViewVisibility),
+        (Without<NoCpuCulling>, Without<DirectionalLight>),
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
-    mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
-    mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
 ) {
-    let visible_entity_ranges = visible_entity_ranges.as_deref();
+    casters.update(&mut index);
 
-    for (directional_light, frusta, mut visible_entities, maybe_view_mask, light_view_visibility) in
-        &mut directional_lights
-    {
-        let mut views_to_remove = Vec::new();
-        for (view, cascade_view_entities) in &mut visible_entities.entities {
-            match frusta.frusta.get(view) {
-                Some(view_frusta) => {
-                    cascade_view_entities.resize(view_frusta.len(), Default::default());
+    // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
+    let casts = |light: &DirectionalLight, visibility: &ViewVisibility| {
+        light.shadow_maps_enabled && visibility.get()
+    };
+
+    let mut questions = Vec::new();
+    for (light, directional_light, frusta, _, layers, visibility) in &directional_lights {
+        if casts(directional_light, visibility) {
+            for (&camera, frusta) in &frusta.frusta {
+                for (cascade, frustum) in (0..).zip(frusta) {
+                    let key = ViewKey {
+                        camera,
+                        cascade: Some((light, cascade)),
+                    };
+                    let layers = layers.unwrap_or_default();
+                    questions.push((key, Question::of_cascade(frustum, layers)));
                 }
-                None => views_to_remove.push(*view),
-            };
-        }
-        for (view, frusta) in &frusta.frusta {
-            visible_entities
-                .entities
-                .entry(*view)
-                .or_insert_with(|| vec![VisibleMeshEntities::default(); frusta.len()]);
-        }
-
-        for v in views_to_remove {
-            visible_entities.entities.remove(&v);
-        }
-
-        // NOTE: If shadow mapping is disabled for the light then it must have no visible entities
-        if !directional_light.shadow_maps_enabled || !light_view_visibility.get() {
-            visible_entities.entities.clear();
-            continue;
-        }
-
-        let view_mask = maybe_view_mask.unwrap_or_default();
-
-        for (view, view_frusta) in &frusta.frusta {
-            // Resize any per-thread buffer left at a stale state from a prior frame.
-            // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
-            // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
-            for thread_queue in view_visible_entities_queue.iter_mut() {
-                thread_queue.resize(view_frusta.len(), Vec::default());
-            }
-
-            // Leave out the near plane, as a shadow caster could lie before it.
-            let cullers: SmallVec<[_; 4]> = view_frusta
-                .iter()
-                .map(|frustum| frustum.culler(false, true))
-                .collect();
-
-            visible_entity_query.par_iter().for_each_init(
-                || {
-                    let mut entities = view_visible_entities_queue.borrow_local_mut();
-                    entities.resize(view_frusta.len(), Vec::default());
-                    (defer_visible_entities_queue.borrow_local_mut(), entities)
-                },
-                |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
-                 (
-                    entity,
-                    inherited_visibility,
-                    maybe_entity_mask,
-                    maybe_aabb,
-                    maybe_transform,
-                    has_visibility_range,
-                    has_no_frustum_culling,
-                )| {
-                    if !inherited_visibility.get() {
-                        return;
-                    }
-
-                    let entity_mask = maybe_entity_mask.unwrap_or_default();
-                    if !view_mask.intersects(entity_mask) {
-                        return;
-                    }
-
-                    // Check visibility ranges.
-                    if has_visibility_range
-                        && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                            !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
-                        })
-                    {
-                        return;
-                    }
-
-                    if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
-                        let mut visible = false;
-                        let obb = WorldObb::new(aabb, &transform.affine());
-                        for (culler, frustum_visible_entities) in cullers
-                            .iter()
-                            .zip(view_visible_entities_local_queue.iter_mut())
-                        {
-                            if !has_no_frustum_culling && !culler.intersects_obb(&obb) {
-                                continue;
-                            }
-                            visible = true;
-
-                            frustum_visible_entities.push(entity);
-                        }
-                        if visible {
-                            defer_visible_entities_local_queue.push(entity);
-                        }
-                    } else {
-                        defer_visible_entities_local_queue.push(entity);
-                        for frustum_visible_entities in view_visible_entities_local_queue.iter_mut()
-                        {
-                            frustum_visible_entities.push(entity);
-                        }
-                    }
-                },
-            );
-            // collect entities from parallel queue
-            for (view_dest_index, view_dest) in visible_entities
-                .entities
-                .get_mut(view)
-                .unwrap()
-                .iter_mut()
-                .enumerate()
-            {
-                view_dest.entities.clear();
-                for thread_entity_queue in view_visible_entities_queue.iter_mut() {
-                    view_dest
-                        .entities
-                        .append(&mut thread_entity_queue[view_dest_index]);
-                }
-                view_dest.shrink();
-                view_dest.entities.sort_unstable();
             }
         }
     }
+    index.ask(true, questions, visible_entity_ranges.as_deref());
 
-    // Defer marking view visibility so this system can run in parallel with check_point_light_mesh_visibility
-    // TODO: use resource to avoid unnecessary memory alloc
-    let mut defer_queue = mem::take(defer_visible_entities_queue.deref_mut());
-    commands.queue(move |world: &mut World| {
-        let mut query = world.query::<&mut ViewVisibility>();
-        for entities in defer_queue.iter_mut() {
-            let mut iter = query.iter_many_mut(world, entities.iter()).matched();
-            while let Some(mut view_visibility) = iter.fetch_next() {
-                view_visibility.set_visible();
-            }
+    for (light, directional_light, frusta, mut visible_entities, _, visibility) in
+        &mut directional_lights
+    {
+        if casts(directional_light, visibility) {
+            index.write_cascades(light, frusta, visible_entities);
+        } else if !visible_entities.entities.is_empty() {
+            visible_entities.entities.clear();
         }
-    });
+    }
+
+    // What casts a shadow into the view of a camera is visible, even if the camera does not see it.
+    index.mark_visible(true, view_visibilities);
 }
 
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow

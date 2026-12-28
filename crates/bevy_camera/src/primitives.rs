@@ -358,7 +358,7 @@ impl Frustum {
 /// The planes of a [`Frustum`], laid out so that a box is tested against four planes at a time.
 ///
 /// Create one with [`Frustum::culler`] when many boxes are tested against the same frustum.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrustumCuller {
     /// Each matrix holds four planes. Its columns are the x, y and z parts of the four normals,
     /// and the four distances.
@@ -366,6 +366,42 @@ pub struct FrustumCuller {
 }
 
 impl FrustumCuller {
+    /// Everything intersects this.
+    pub(crate) const EVERYTHING: Self = Self {
+        planes: [Mat4::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ONE); 2],
+    };
+
+    /// The normal and the distance of a plane.
+    #[inline]
+    pub(crate) fn plane(&self, number: usize) -> [f32; 4] {
+        let planes = &self.planes[number / 4];
+        [planes.x_axis, planes.y_axis, planes.z_axis, planes.w_axis].map(|part| part[number % 4])
+    }
+
+    /// Finds the planes that go through an axis-aligned box, one bit each. Returns `None` if one of the planes has
+    /// the whole box behind it. A box counts as cut if this is too close to call, so everything in a box that is not
+    /// cut gets the same answer from the other tests.
+    #[inline]
+    pub(crate) fn cuts(&self, center: Vec3A, half_extents: Vec3A) -> Option<u8> {
+        let mut cuts = 0;
+        for (four, planes) in self.planes.iter().enumerate() {
+            let x = planes.x_axis * center.x;
+            let y = planes.y_axis * center.y;
+            let z = planes.z_axis * center.z;
+            let distance = x + y + z + planes.w_axis;
+            let radius = planes.x_axis.abs() * half_extents.x
+                + planes.y_axis.abs() * half_extents.y
+                + planes.z_axis.abs() * half_extents.z;
+            // Rounding errors are at least ten times smaller than this.
+            let error = (x.abs() + y.abs() + z.abs() + planes.w_axis.abs() + radius) * 1e-5;
+            if (distance + radius).cmplt(-error).any() {
+                return None;
+            }
+            cuts |= (!(distance - radius).cmpgt(error)).bitmask() << (4 * four);
+        }
+        Some(cuts as u8)
+    }
+
     /// Checks if a sphere intersects the frustum, like [`Frustum::intersects_sphere`].
     #[inline]
     pub fn intersects_sphere(&self, sphere: &Sphere) -> bool {
@@ -400,9 +436,9 @@ impl FrustumCuller {
 /// An [`Aabb`] moved to world space, where it is an oriented bounding box.
 #[derive(Clone, Copy, Debug)]
 pub struct WorldObb {
-    center: Vec3A,
+    pub(crate) center: Vec3A,
     /// The axes of the box, each as long as the half extent along it.
-    half_axes: Mat3A,
+    pub(crate) half_axes: Mat3A,
 }
 
 impl WorldObb {

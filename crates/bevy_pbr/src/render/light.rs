@@ -5,7 +5,7 @@ use bevy_camera::primitives::{
     face_index_to_name, CascadesFrusta, CubeMapFace, CubemapFrusta, Frustum, CUBE_MAP_FACES,
 };
 use bevy_camera::visibility::{
-    CascadesVisibleEntities, CubemapVisibleEntities, RenderLayers, ViewVisibility,
+    index::ViewKey, CascadesVisibleEntities, CubemapVisibleEntities, RenderLayers, ViewVisibility,
     VisibleMeshEntities,
 };
 use bevy_camera::{Camera, Camera3d, RenderTarget, ShadowLodOrigin};
@@ -70,7 +70,7 @@ use bevy_render::{
 use bevy_shape::{HalfSpace, ViewFrustum};
 use bevy_transform::{components::GlobalTransform, prelude::Transform};
 use bevy_utils::default;
-use core::{any::TypeId, hash::Hash, mem, ops::Range};
+use core::{any::TypeId, hash::Hash, iter, mem, ops::Range};
 use decal::clustered::RenderClusteredDecals;
 #[cfg(feature = "trace")]
 use tracing::info_span;
@@ -388,7 +388,7 @@ pub fn extract_lights(
                 Entity,
                 RenderEntity,
                 &DirectionalLight,
-                &CascadesVisibleEntities,
+                Ref<CascadesVisibleEntities>,
                 &Cascades,
                 &CascadeShadowConfig,
                 &CascadesFrusta,
@@ -435,12 +435,21 @@ pub fn extract_lights(
             )>,
         >,
     >,
+    all_lights: Extract<
+        Query<(
+            &ViewVisibility,
+            Option<&PointLight>,
+            Option<&SpotLight>,
+            Option<&DirectionalLight>,
+        )>,
+    >,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
         Entity,
         &mut RenderExtractedShadowMapVisibleEntities,
         &mut RenderShadowMapVisibleEntities,
     )>,
+    main_entities: Query<&MainEntity>,
     mut all_lights_found: Local<EntityHashSet>,
     mut rect_light_missing_luts_warning_emitted: Local<bool>,
     system_change_tick: SystemChangeTick,
@@ -815,35 +824,33 @@ pub fn extract_lights(
                     };
                     all_cascades_seen.insert(retained_view_entity);
 
-                    existing_shadow_map_visible_entities
+                    let (_, known) = existing_shadow_map_visible_entities
                         .subviews
                         .entry(retained_view_entity)
                         .or_insert_with(|| (system_change_tick.this_run(), Default::default()));
 
                     // Extract the visible CPU culled entities to the list.
-                    let extracted_entities = &mut existing_extracted_shadow_map_visible_entities
+                    let visible_mesh_entities = visible_mesh_entities_list
+                        .get(subview_index as usize)
+                        .map_or(&[][..], |list| &list.entities[..]);
+                    let cascade = Some((main_entity, subview_index));
+                    let changes = visibility_extraction_system_param.changes(
+                        ViewKey {
+                            camera: *main_auxiliary_entity,
+                            cascade,
+                        },
+                        visible_entities.last_changed(),
+                    );
+                    existing_extracted_shadow_map_visible_entities
                         .subviews
                         .entry(retained_view_entity)
                         .or_default()
-                        .classes
-                        .entry(TypeId::of::<Mesh3d>())
-                        .or_default()
-                        .entities;
-                    extracted_entities.clear();
-                    let Some(visible_mesh_entities) =
-                        visible_mesh_entities_list.get(subview_index as usize)
-                    else {
-                        continue;
-                    };
-                    extracted_entities.extend(visible_mesh_entities.entities.iter().map(
-                        |main_entity| {
-                            let render_entity = match mapper.get(*main_entity) {
-                                Ok(render_entity) => **render_entity,
-                                Err(_) => Entity::PLACEHOLDER,
-                            };
-                            (render_entity, MainEntity::from(*main_entity))
-                        },
-                    ));
+                        .extract(
+                            known,
+                            changes,
+                            iter::once((TypeId::of::<Mesh3d>(), visible_mesh_entities)),
+                            &visibility_extraction_system_param,
+                        );
                 }
             }
 
@@ -941,6 +948,18 @@ pub fn extract_lights(
         .iter()
         .filter(|(render_entity, _, _)| !all_lights_found.contains(render_entity))
     {
+        // Lights that did not change at all were not visited above.
+        let light = main_entities
+            .get(render_entity)
+            .and_then(|main_entity| all_lights.get(main_entity.id()));
+        if light.is_ok_and(|(view_visibility, point, spot, directional)| {
+            view_visibility.get()
+                && (point.is_some_and(|light| light.shadow_maps_enabled)
+                    || spot.is_some_and(|light| light.shadow_maps_enabled)
+                    || directional.is_some_and(|light| light.shadow_maps_enabled))
+        }) {
+            continue;
+        }
         let Ok(mut entity_commands) = commands.get_entity(render_entity) else {
             return;
         };

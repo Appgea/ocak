@@ -7,7 +7,7 @@ use bevy_ecs::{
     prelude::ReflectComponent,
     query::{Changed, Or, With},
     system::{
-        lifetimeless::{Read, SQuery},
+        lifetimeless::{Read, SQuery, SRes},
         Local, Query, SystemParam,
     },
 };
@@ -24,7 +24,10 @@ use crate::{
 };
 
 mod range;
-use bevy_camera::visibility::*;
+use bevy_camera::visibility::{
+    index::{apply_changes, ViewChanges, ViewKey},
+    *,
+};
 pub use range::*;
 
 /// Stores a list of all entities that are visible from a single view or
@@ -47,6 +50,14 @@ pub struct RenderVisibleEntities {
     /// Entities visible from this view or subview, sorted by
     /// [`VisibilityClass`].
     pub classes: TypeIdHashMap<RenderVisibleEntitiesClass>,
+
+    /// Names the state of the lists of CPU-culled entities, or is zero. See
+    /// [`ViewChanges::now`].
+    ///
+    /// If the main world still has the state that it gave to the render world,
+    /// or the one that came right after it, then only the changes have to be
+    /// extracted.
+    pub state: u64,
 }
 
 /// Collection of entities visible from a single light.
@@ -127,6 +138,14 @@ pub struct RenderExtractedVisibleEntities {
     /// Entities that the CPU has determined to be visible from this view or
     /// subview, sorted by [`VisibilityClass`].
     pub classes: TypeIdHashMap<RenderExtractedVisibleEntitiesClass>,
+
+    /// Whether [`Self::classes`] has only what changed since the last
+    /// extraction, and not all entities.
+    pub only_changes: bool,
+
+    /// Names the state of the lists in the main world, or is zero. See
+    /// [`RenderVisibleEntities::state`].
+    pub state: u64,
 }
 
 /// The entities that the CPU has determined are visible from a single
@@ -163,7 +182,74 @@ pub struct RenderExtractedShadowMapVisibleEntities {
 pub struct RenderExtractedVisibleEntitiesClass {
     /// A sorted list of entities that don't have [`NoCpuCulling`] components
     /// and are visible from this view or subview.
+    ///
+    /// If [`RenderExtractedVisibleEntities::only_changes`] is set, these are
+    /// only the ones that became visible.
     pub entities: Vec<(Entity, MainEntity)>,
+
+    /// A sorted list of entities that are no longer visible. This is only used
+    /// if [`RenderExtractedVisibleEntities::only_changes`] is set.
+    pub removed_entities: Vec<Entity>,
+}
+
+impl RenderExtractedVisibleEntities {
+    /// Takes over the sorted lists of entities that a view of the main world
+    /// sees.
+    ///
+    /// `known` is what the render world knows from the last frame. If `changes`
+    /// tells how the lists became what they are, starting from there, then this
+    /// doesn't have to walk through the lists.
+    pub fn extract<'a>(
+        &mut self,
+        known: &RenderVisibleEntities,
+        changes: Option<&ViewChanges>,
+        lists: impl Iterator<Item = (TypeId, &'a [Entity])> + Clone,
+        param: &VisibilityExtractionSystemParam,
+    ) {
+        self.state = changes.map_or(0, |changes| changes.now);
+
+        // Find the changes that the render world doesn't know yet, if there is a
+        // way from what it knows to the state of the main world.
+        let news = changes.and_then(|changes| match known.state {
+            0 => None,
+            state if state == changes.now => Some(&[][..]),
+            state if state == changes.before => Some(&changes.classes[..]),
+            _ => None,
+        });
+        // An entity that stays visible can get another render entity. This is
+        // rare, so take over everything then.
+        let news = news.filter(|news| {
+            let arrives = |class: TypeId, entity: &Entity| {
+                let news = news.iter().find(|news| news.class == class);
+                news.is_some_and(|news| news.came.binary_search(entity).is_ok())
+            };
+            !param.resynced.iter().enumerate().any(|(count, entity)| {
+                count > 1000
+                    || lists.clone().any(|(class, list)| {
+                        list.binary_search(&entity).is_ok() && !arrives(class, &entity)
+                    })
+            })
+        });
+        self.only_changes = news.is_some();
+
+        if let Some(news) = news {
+            for class in self.classes.values_mut() {
+                class.entities.clear();
+                class.removed_entities.clear();
+            }
+            for news in news {
+                let class = self.classes.entry(news.class).or_default();
+                class.entities.extend(param.pairs(&news.came));
+                class.removed_entities.extend(&news.gone);
+            }
+        } else {
+            for (class, list) in lists {
+                let class = self.classes.entry(class).or_default();
+                class.entities.clear();
+                class.entities.extend(param.pairs(list));
+            }
+        }
+    }
 }
 
 impl RenderVisibleEntities {
@@ -251,6 +337,25 @@ impl RenderVisibleEntitiesClass {
         }
     }
 
+    /// Does the same as [`Self::update_cpu_culled_entities`] if only the
+    /// changes are known.
+    ///
+    /// Both lists must be sorted by the entity of the main world.
+    pub fn change_cpu_culled_entities(
+        &mut self,
+        added_entities: &[(Entity, MainEntity)],
+        removed_entities: &[Entity],
+    ) {
+        self.added_entities.extend_from_slice(added_entities);
+        apply_changes(
+            &mut self.entities_cpu_culling,
+            added_entities,
+            removed_entities,
+            |(_, main_entity)| main_entity.id(),
+            |pair| self.removed_entities.push(pair),
+        );
+    }
+
     /// Returns the list of newly-added entities.
     pub fn added_entities(&self) -> &[(Entity, MainEntity)] {
         &self.added_entities
@@ -303,6 +408,34 @@ impl RenderVisibleEntitiesClass {
 pub struct VisibilityExtractionSystemParam<'w, 's> {
     /// Maps entities in the main world to entities in the render world.
     pub mapper: Extract<'w, 's, SQuery<Read<RenderEntity>>>,
+
+    /// The entities in the main world that got a render entity since the last
+    /// frame.
+    pub resynced: Extract<'w, 's, SQuery<Entity, Changed<RenderEntity>>>,
+
+    /// Knows how the lists of visible entities changed.
+    pub index: Extract<'w, 's, Option<SRes<VisibilityIndex>>>,
+}
+
+impl VisibilityExtractionSystemParam<'_, '_> {
+    /// Returns the entities together with their render entities. Those without
+    /// one get [`Entity::PLACEHOLDER`].
+    pub fn pairs(&self, entities: &[Entity]) -> impl Iterator<Item = (Entity, MainEntity)> {
+        entities.iter().map(|entity| {
+            let render_entity = self.mapper.get(*entity);
+            (
+                render_entity.map_or(Entity::PLACEHOLDER, |entity| **entity),
+                MainEntity::from(*entity),
+            )
+        })
+    }
+
+    /// Returns how the lists of a view changed the last time that they did, if
+    /// this is known. `last_changed` is the change tick of the component that
+    /// has the lists.
+    pub fn changes(&self, view: ViewKey, last_changed: Tick) -> Option<&ViewChanges> {
+        self.index.as_ref()?.changes(view, last_changed)
+    }
 }
 
 /// The query, part of [`VisibilityExtractionSystemParam`], that searches for
@@ -391,6 +524,14 @@ fn collect_visible_cpu_culled_entities_for_subview(
         visibility_classes.extend(render_subview_visible_entities.classes.keys().copied());
     }
 
+    // If the extracted lists are the ones from the last time, then their
+    // changes are already known.
+    let up_to_date = maybe_render_subview_visible_entities
+        .as_ref()
+        .is_some_and(|extracted| {
+            extracted.state != 0 && extracted.state == render_visible_entities.state
+        });
+
     // Update the tables of each visibility class.
     for visibility_class in visibility_classes.iter() {
         let entities = render_visible_entities
@@ -399,6 +540,10 @@ fn collect_visible_cpu_culled_entities_for_subview(
             .or_default();
 
         entities.prepare_for_new_frame();
+
+        if up_to_date {
+            continue;
+        }
 
         // Fetch the visibility class's entity table.
         let Some(ref mut render_subview_visible_entities) = *maybe_render_subview_visible_entities
@@ -412,6 +557,14 @@ fn collect_visible_cpu_culled_entities_for_subview(
             continue;
         };
 
+        if render_subview_visible_entities.only_changes {
+            entities.change_cpu_culled_entities(
+                &render_view_entities.entities,
+                &render_view_entities.removed_entities,
+            );
+            continue;
+        }
+
         // Make sure the entity list is sorted, as this is a requirement for
         // [`RenderVisibleEntitiesClass::update_from_cpu`].
         render_view_entities
@@ -419,6 +572,10 @@ fn collect_visible_cpu_culled_entities_for_subview(
             .sort_unstable_by_key(|(_, main_entity)| *main_entity);
 
         entities.update_cpu_culled_entities(&render_view_entities.entities);
+    }
+
+    if let Some(extracted) = maybe_render_subview_visible_entities {
+        render_visible_entities.state = extracted.state;
     }
 }
 
@@ -444,8 +601,10 @@ mod tests {
                 TypeId::of::<TestVisibilityClass>(),
                 RenderExtractedVisibleEntitiesClass {
                     entities: pairs.clone(),
+                    removed_entities: Vec::new(),
                 },
             )]),
+            ..Default::default()
         };
         let mut render_visible_entities = RenderVisibleEntities::default();
 
@@ -473,6 +632,43 @@ mod tests {
                 visible.entity_pair_is_visible(*entity, *main_entity),
                 "expected {entity:?}/{main_entity:?} to be visible"
             );
+        }
+
+        // Changes of the lists lead to the same as whole lists.
+        let main = |n: u64| MainEntity::from(Entity::from_bits(n));
+        extracted.classes.values_mut().next().unwrap().entities =
+            [1, 3, 4, 7].map(|n| (Entity::PLACEHOLDER, main(n))).into();
+        let mut views = [render_visible_entities.clone(), render_visible_entities];
+        for (state, view) in (0..).zip(&mut views) {
+            extracted.state = state;
+            collect_visible_cpu_culled_entities_for_subview(
+                view,
+                &mut Some(&mut extracted),
+                &mut HashSet::default(),
+            );
+        }
+        for (only_changes, view) in [false, true].into_iter().zip(&mut views) {
+            let class = extracted.classes.values_mut().next().unwrap();
+            let new: &[u64] = if only_changes { &[2, 9] } else { &[1, 2, 4, 9] };
+            class.entities = new.iter().map(|n| (main(8).id(), main(*n))).collect();
+            class.removed_entities = vec![main(3).id(), main(7).id()];
+            extracted.only_changes = only_changes;
+            extracted.state = 2;
+            // The second time, nothing is new.
+            for changes in [2, 0] {
+                collect_visible_cpu_culled_entities_for_subview(
+                    view,
+                    &mut Some(&mut extracted),
+                    &mut HashSet::default(),
+                );
+                let found = view.get::<TestVisibilityClass>().unwrap();
+                let mains = |pairs: &[(Entity, MainEntity)]| -> Vec<u64> {
+                    pairs.iter().map(|(_, main)| main.id().to_bits()).collect()
+                };
+                assert_eq!(mains(&found.entities_cpu_culling), [1, 2, 4, 9]);
+                assert_eq!(mains(&found.added_entities), [2, 9][..changes]);
+                assert_eq!(mains(&found.removed_entities), [3, 7][..changes]);
+            }
         }
     }
 }

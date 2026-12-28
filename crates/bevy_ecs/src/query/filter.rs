@@ -628,6 +628,7 @@ macro_rules! impl_or_query_filter {
         )]
         #[allow(
             unused_variables,
+            unused_mut,
             reason = "Zero-length tuples won't use any of the parameters."
         )]
         $(#[$meta])*
@@ -904,6 +905,8 @@ pub struct AddedFetch<'w, T: Component> {
         // Can be `None` when the component has never been inserted
         Option<&'w ComponentSparseSet>,
     >,
+    // The summary tick of the current table tells that nothing was added to its rows.
+    unchanged: bool,
     last_run: Tick,
     this_run: Tick,
 }
@@ -912,6 +915,7 @@ impl<T: Component> Clone for AddedFetch<'_, T> {
     fn clone(&self) -> Self {
         Self {
             ticks: self.ticks,
+            unchanged: self.unchanged,
             last_run: self.last_run,
             this_run: self.this_run,
         }
@@ -949,6 +953,7 @@ unsafe impl<T: Component> WorldQuery for Added<T> {
                     unsafe { world.storages().sparse_sets.get(id) }
                 },
             ),
+            unchanged: false,
             last_run,
             this_run,
         }
@@ -973,6 +978,8 @@ unsafe impl<T: Component> WorldQuery for Added<T> {
             unsafe {
                 Self::set_table(fetch, component_id, table);
             }
+            // A summary tick only counts for queries that iterate tables, see `Column::get_summary_tick`.
+            fetch.unchanged = false;
         }
     }
 
@@ -982,14 +989,18 @@ unsafe impl<T: Component> WorldQuery for Added<T> {
         &component_id: &'s ComponentId,
         table: &'w Table,
     ) {
-        let table_ticks = Some(
-            table
-                .get_added_ticks_slice_for(component_id)
-                .debug_checked_unwrap()
-                .into(),
-        );
+        // SAFETY: The caller assures that the table has the component. A column has as many ticks as the table has rows.
+        let (column, table_ticks) = unsafe {
+            let column = table.get_column(component_id).debug_checked_unwrap();
+            let ticks = column.get_added_ticks_slice(table.entity_count() as usize);
+            (column, Some(ticks.into()))
+        };
         // SAFETY: set_table is only called when T::STORAGE_TYPE = StorageType::Table
         unsafe { fetch.ticks.set_table(table_ticks) };
+        // Whatever was added counts as changed, too.
+        fetch.unchanged = column
+            .get_summary_tick()
+            .is_some_and(|tick| !tick.get().is_newer_than(fetch.last_run, fetch.this_run));
     }
 
     #[inline]
@@ -1070,6 +1081,9 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
         if !Self::IS_DENSE {
             // SAFETY: The invariants are upheld by the caller.
             return unsafe { filter_fetch_each_row::<Self>(state, fetch, entities, first_row) };
+        }
+        if fetch.unchanged {
+            return 0;
         }
         fetch.ticks.extract(
             |table| {

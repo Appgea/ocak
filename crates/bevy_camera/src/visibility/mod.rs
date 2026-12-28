@@ -27,6 +27,7 @@
 //! so users only need to explicitly add it if they wish to override
 //! the default value of [`Visibility::Inherited`].
 
+pub mod index;
 mod range;
 mod render_layers;
 
@@ -39,6 +40,8 @@ use bevy_mesh::skinning::{
     entity_aabb_from_skinned_mesh_bounds, SkinnedMesh, SkinnedMeshInverseBindposes,
 };
 use derive_more::derive::{Deref, DerefMut};
+pub use index::VisibilityIndex;
+use index::{step_visibility, IndexedEntities, Question, ViewKey};
 pub use range::*;
 pub use render_layers::*;
 
@@ -48,12 +51,12 @@ use bevy_asset::{AssetEventSystems, Assets};
 use bevy_ecs::prelude::*;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::{components::GlobalTransform, TransformSystems};
-use bevy_utils::{Parallel, TypeIdHashMap};
+use bevy_utils::TypeIdHashMap;
 use smallvec::SmallVec;
 
 use crate::{
     camera::Camera,
-    primitives::{Aabb, Frustum, MeshAabb, Sphere, WorldObb},
+    primitives::{Aabb, Frustum, MeshAabb},
     Projection,
 };
 use bevy_mesh::{mark_3d_meshes_as_changed_if_their_assets_changed, Mesh, Mesh2d, Mesh3d};
@@ -225,7 +228,7 @@ pub struct VisibilityClass(pub SmallVec<[TypeId; 1]>);
 ///
 /// [`VisibilityPropagate`]: VisibilitySystems::VisibilityPropagate
 /// [`CheckVisibility`]: VisibilitySystems::CheckVisibility
-#[derive(Component, Debug, Default, Clone, Copy, Reflect, PartialEq, Eq)]
+#[derive(Component, Debug, Default, Clone, Copy, Reflect)]
 #[reflect(Component, Default, Debug, PartialEq, Clone)]
 #[component(summary_tick)]
 pub struct ViewVisibility(
@@ -243,8 +246,19 @@ pub struct ViewVisibility(
     /// Finally, we can look for entities that were previously visible but are no longer visible
     /// and set their current state to hidden, ensuring that we have only triggered change detection
     /// when necessary.
+    ///
+    /// The [`VisibilityIndex`] knows which entities the cameras and the lights see. It does not mark all of them
+    /// in every frame: two more bits keep an entity visible until the index says that it went out of view.
     u8,
 );
+
+impl PartialEq for ViewVisibility {
+    fn eq(&self, other: &Self) -> bool {
+        (self.0 ^ other.0) & !Self::KEPT == 0
+    }
+}
+
+impl Eq for ViewVisibility {}
 
 impl ViewVisibility {
     /// An entity that cannot be seen from any views.
@@ -264,19 +278,13 @@ impl ViewVisibility {
         self.0 & 1 != 0
     }
 
-    /// Returns `true` if this entity was visible in the previous frame but is now hidden.
-    #[inline]
-    fn was_visible_now_hidden(self) -> bool {
-        // The first bit is false (current), and the second bit is true (previous).
-        (self.0 & 0b11) == 0b10
-    }
+    /// The [`VisibilityIndex`] found that the entity is in the view of a camera.
+    const KEPT_BY_CAMERA: u8 = 0b0100;
 
-    #[inline]
-    fn update(&mut self) {
-        // Copy the first bit (current) to the second bit position (previous)
-        // and clear the first bit (current).
-        self.0 = (self.0 & 1) << 1;
-    }
+    /// The [`VisibilityIndex`] found that the entity casts a shadow that a light needs.
+    const KEPT_BY_LIGHT: u8 = 0b1000;
+
+    const KEPT: u8 = Self::KEPT_BY_CAMERA | Self::KEPT_BY_LIGHT;
 }
 
 pub trait SetViewVisibility {
@@ -503,6 +511,7 @@ impl Plugin for VisibilityPlugin {
         use VisibilitySystems::*;
 
         app.add_plugins(ValidateParentHasComponentPlugin::<InheritedVisibility>::default())
+            .init_resource::<VisibilityIndex>()
             .register_required_components::<Mesh3d, Visibility>()
             .register_required_components::<Mesh3d, VisibilityClass>()
             .register_required_components::<Mesh2d, Visibility>()
@@ -736,10 +745,11 @@ fn propagate_recursive(
 
 /// Track entities that were visible last frame, used to granularly update
 /// [`ViewVisibility`] this frame without spurious `Change` detecation.
-fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>) {
-    reset_query.par_iter_mut().for_each(|mut view_visibility| {
-        view_visibility.bypass_change_detection().update();
-    });
+fn reset_view_visibility(query: Query<(Entity, &mut ViewVisibility), Without<NoCpuCulling>>) {
+    // Copy the first bit (current) to the second bit position (previous)
+    // and clear the first bit (current).
+    let step = |bits| (bits & 1) << 1 | bits & ViewVisibility::KEPT;
+    step_visibility(query, |_| false, step);
 }
 
 /// System updating the visibility of entities, other than those that have opted
@@ -747,13 +757,15 @@ fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoC
 ///
 /// The system is part of the [`VisibilitySystems::CheckVisibility`] set. Each
 /// frame, it updates the [`ViewVisibility`] of all entities, and for each view
-/// also compute the [`VisibleEntities`] for that view.
+/// also compute the [`VisibleEntities`] for that view. The [`VisibilityIndex`]
+/// makes this fast for large scenes.
 ///
 /// To ensure that an entity is checked for visibility, make sure that it has a
 /// [`VisibilityClass`] component and that that component is nonempty.
 pub fn check_visibility_cpu_culling(
-    mut thread_queues: Local<Parallel<TypeIdHashMap<Vec<Entity>>>>,
-    mut view_query: Query<(
+    mut index: ResMut<VisibilityIndex>,
+    mut entities: IndexedEntities,
+    mut views: Query<(
         Entity,
         &mut VisibleEntities,
         &Frustum,
@@ -761,116 +773,23 @@ pub fn check_visibility_cpu_culling(
         &Camera,
         Has<NoCpuCulling>,
     )>,
-    mut visible_aabb_query: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            &mut ViewVisibility,
-            Option<&VisibilityClass>,
-            Option<&RenderLayers>,
-            Option<&Aabb>,
-            Option<&Sphere>,
-            &GlobalTransform,
-            Has<NoFrustumCulling>,
-            Has<VisibilityRange>,
-        ),
-        Without<NoCpuCulling>,
-    >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
 ) {
-    let visible_entity_ranges = visible_entity_ranges.as_deref();
+    index.update(&mut entities);
 
-    for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera) in
-        &mut view_query
-    {
-        if !camera.is_active {
-            continue;
-        }
+    let active = views.iter().filter(|(.., camera, _)| camera.is_active);
+    let questions = active.map(|(view, _, frustum, layers, _, no_cpu_culling)| {
+        let question = Question::of_camera(frustum, layers.unwrap_or_default(), !no_cpu_culling);
+        (ViewKey::of_camera(view), question)
+    });
+    index.ask(false, questions, visible_entity_ranges.as_deref());
 
-        let view_mask = maybe_view_mask.unwrap_or_default();
-        let culler = frustum.culler(true, false);
-
-        visible_aabb_query.par_iter_mut().for_each_init(
-            || thread_queues.borrow_local_mut(),
-            |queue, query_item| {
-                let (
-                    entity,
-                    inherited_visibility,
-                    mut view_visibility,
-                    visibility_class,
-                    maybe_entity_mask,
-                    maybe_model_aabb,
-                    maybe_model_sphere,
-                    transform,
-                    no_frustum_culling,
-                    has_visibility_range,
-                ) = query_item;
-
-                // Skip computing visibility for entities that are configured to be hidden.
-                // ViewVisibility has already been reset in `reset_view_visibility`.
-                if !inherited_visibility.get() {
-                    return;
-                }
-
-                let entity_mask = maybe_entity_mask.unwrap_or_default();
-                if !view_mask.intersects(entity_mask) {
-                    return;
-                }
-
-                // If outside of the visibility range, cull.
-                if has_visibility_range
-                    && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                        !visible_entity_ranges.entity_is_in_range_of_view(entity, view)
-                    })
-                {
-                    return;
-                }
-
-                // If we have an aabb or a bounding sphere, do frustum culling
-                if !no_frustum_culling && !no_cpu_culling_camera {
-                    if let Some(model_aabb) = maybe_model_aabb {
-                        // Do aabb-based frustum culling
-                        if !culler.intersects_obb(&WorldObb::new(model_aabb, &transform.affine())) {
-                            return;
-                        }
-                    } else if let Some(model_sphere) = maybe_model_sphere
-                        && !culler.intersects_sphere(model_sphere)
-                    {
-                        // Do sphere-based frustum culling in this case
-                        return;
-                    }
-                }
-
-                view_visibility.set_visible();
-
-                // The visibility class may be None here because AABB gizmos can be enabled via
-                // config without a renderable component being added to the entity. This workaround
-                // allows view visibility to be set for entities without a renderable component, but
-                // still need to render gizmos.
-                if let Some(visibility_class) = visibility_class {
-                    // Add the entity to the queue for all visibility classes the entity is in.
-                    for visibility_class_id in visibility_class.iter() {
-                        queue.entry(*visibility_class_id).or_default().push(entity);
-                    }
-                }
-            },
-        );
-
-        visible_entities.clear_all();
-
-        // Drain all the thread queues into the `visible_entities` list.
-        for class_queues in thread_queues.iter_mut() {
-            for (class, entities) in class_queues {
-                visible_entities.get_mut(*class).append(entities);
-            }
-        }
-
-        // The list must be sorted in order for the O(n) diffing algorithm that
-        // visibility determination uses to work, so do that now.
-        for visible_entities in visible_entities.entities.values_mut() {
-            visible_entities.sort_unstable();
+    for (view, visible_entities, .., camera, _) in &mut views {
+        if camera.is_active {
+            index.write_camera(view, visible_entities);
         }
     }
+    index.mark_visible(false, entities.visibility());
 }
 
 /// Updates the visibility of entities marked with [`NoCpuCulling`].
@@ -904,15 +823,17 @@ pub fn check_visibility_gpu_culling(
 /// marked as visible this frame and marks them as hidden by setting the [`ViewVisibility`]. This
 /// process is needed to ensure we only trigger change detection on [`ViewVisibility`] when needed.
 fn mark_newly_hidden_entities_invisible(
-    mut view_visibilities: Query<&mut ViewVisibility, Without<NoCpuCulling>>,
+    view_visibilities: Query<(Entity, &mut ViewVisibility), Without<NoCpuCulling>>,
 ) {
-    view_visibilities
-        .par_iter_mut()
-        .for_each(|mut view_visibility| {
-            if view_visibility.as_ref().was_visible_now_hidden() {
-                *view_visibility = ViewVisibility::HIDDEN;
-            }
-        });
+    // The first bit is false (current), and the second bit is true (previous).
+    let hidden = |bits| bits & 0b11 == 0b10;
+    step_visibility(view_visibilities, hidden, |bits| {
+        if hidden(bits) {
+            bits & !0b11
+        } else {
+            bits
+        }
+    });
 }
 
 /// A generic component add hook that automatically adds the appropriate

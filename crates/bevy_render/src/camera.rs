@@ -22,7 +22,7 @@ use bevy_app::{App, Plugin, PostStartup, PostUpdate};
 use bevy_asset::{AssetEvent, AssetEventSystems, AssetId, Assets};
 use bevy_camera::{
     primitives::Frustum,
-    visibility::{self, RenderLayers, VisibleEntities},
+    visibility::{self, index::ViewKey, RenderLayers, VisibleEntities},
     Camera, Camera2d, Camera3d, CameraMainTextureUsages, CameraOutputMode, CameraUpdateSystems,
     ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr, ManualTextureViewHandle,
     MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget, RenderTargetInfo, Viewport,
@@ -35,7 +35,7 @@ use bevy_ecs::{
     error::BevyError,
     lifecycle::HookContext,
     message::MessageReader,
-    prelude::With,
+    prelude::{Ref, With},
     query::{Has, QueryItem},
     reflect::ReflectComponent,
     resource::Resource,
@@ -481,7 +481,7 @@ pub fn extract_cameras(
             &RenderTarget,
             &CameraRenderGraph,
             &GlobalTransform,
-            &VisibleEntities,
+            Ref<VisibleEntities>,
             &Frustum,
             (
                 Has<Hdr>,
@@ -499,10 +499,10 @@ pub fn extract_cameras(
     primary_window: Extract<Query<Entity, With<PrimaryWindow>>>,
     manual_texture_views: Res<ManualTextureViews>,
     images: Res<RenderAssets<GpuImage>>,
-    mut existing_render_visible_entities_cpu_culling: Query<
+    mut existing_render_visible_entities_cpu_culling: Query<(
         &mut RenderExtractedVisibleEntities,
-        With<RenderVisibleEntities>,
-    >,
+        &RenderVisibleEntities,
+    )>,
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     extracted_swap_chains: Query<(MainEntity, &ExtractedWindow)>,
@@ -572,31 +572,24 @@ pub fn extract_cameras(
                 continue;
             }
 
-            let mut render_visible_entities_cpu_culling =
+            let no_entities = RenderVisibleEntities::default();
+            let (mut render_visible_entities_cpu_culling, known) =
                 match existing_render_visible_entities_cpu_culling.get_mut(render_entity) {
-                    Ok(ref mut existing_render_visible_entities_cpu_culling) => {
-                        mem::take(&mut **existing_render_visible_entities_cpu_culling)
-                    }
-                    Err(_) => RenderExtractedVisibleEntities::default(),
+                    Ok((mut existing, known)) => (mem::take(&mut *existing), known),
+                    Err(_) => (RenderExtractedVisibleEntities::default(), &no_entities),
                 };
-
-            for (visibility_class, visible_mesh_entities) in visible_entities.entities.iter() {
-                let render_view_visible_entities = render_visible_entities_cpu_culling
-                    .classes
-                    .entry(*visibility_class)
-                    .or_default();
-                render_view_visible_entities.entities.clear();
-                for main_entity in visible_mesh_entities {
-                    let render_entity =
-                        match visibility_extraction_system_param.mapper.get(*main_entity) {
-                            Ok(render_entity) => render_entity.entity(),
-                            Err(_) => Entity::PLACEHOLDER,
-                        };
-                    render_view_visible_entities
-                        .entities
-                        .push((render_entity, MainEntity::from(*main_entity)));
-                }
-            }
+            render_visible_entities_cpu_culling.extract(
+                known,
+                visibility_extraction_system_param.changes(
+                    ViewKey::of_camera(main_entity),
+                    visible_entities.last_changed(),
+                ),
+                visible_entities
+                    .entities
+                    .iter()
+                    .map(|(class, entities)| (*class, &entities[..])),
+                &visibility_extraction_system_param,
+            );
 
             // Don't delete "unused" visibility classes from
             // `RenderVisibleEntities`. Even if a visibility class seems empty
