@@ -29,7 +29,7 @@ def run(program, flags, env):
     text = done.stdout.decode(errors="replace")
     found = [re.search(pattern, text) for pattern in COLUMNS.values()]
     if done.returncode or not found[0]:
-        sys.exit(f"{program} ended with {done.returncode}:\n{text[-2000:]}")
+        sys.exit(f"{program} ended with {done.returncode}:\n{text[:2000]}")
     return [float(match[1]) if match else float("nan") for match in found]
 
 
