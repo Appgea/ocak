@@ -225,6 +225,17 @@ type PreviousMeshFilter = With<Mesh3d>;
 #[cfg(feature = "meshlet")]
 type PreviousMeshFilter = Or<(With<Mesh3d>, With<MeshletMesh3d>)>;
 
+/// Meshes whose previous transform can be old, if every run of the system since they got their mesh has
+/// looked at them.
+#[cfg(not(feature = "meshlet"))]
+type MayHaveMoved = Or<(Changed<GlobalTransform>, Added<Mesh3d>)>;
+#[cfg(feature = "meshlet")]
+type MayHaveMoved = Or<(
+    Changed<GlobalTransform>,
+    Added<Mesh3d>,
+    Added<MeshletMesh3d>,
+)>;
+
 pub fn update_mesh_previous_global_transforms(
     mut commands: Commands,
     views: Query<&Camera, Or<(With<Camera3d>, With<ShadowView>)>>,
@@ -232,9 +243,17 @@ pub fn update_mesh_previous_global_transforms(
         (Entity, &GlobalTransform),
         (PreviousMeshFilter, Without<PreviousGlobalTransform>),
     >,
-    mut meshes: Query<(Ref<GlobalTransform>, &mut PreviousGlobalTransform), PreviousMeshFilter>,
+    mut meshes: ParamSet<(
+        Query<
+            (Ref<GlobalTransform>, &mut PreviousGlobalTransform),
+            (PreviousMeshFilter, MayHaveMoved),
+        >,
+        Query<(Ref<GlobalTransform>, &mut PreviousGlobalTransform), PreviousMeshFilter>,
+    )>,
+    mut has_missed_changes: Local<bool>,
 ) {
     if !views.iter().any(|camera| camera.is_active) {
+        *has_missed_changes = true;
         return;
     }
 
@@ -242,11 +261,17 @@ pub fn update_mesh_previous_global_transforms(
         let new_previous_transform = PreviousGlobalTransform(transform.affine());
         commands.entity(entity).try_insert(new_previous_transform);
     }
-    meshes.par_iter_mut().for_each(|(transform, mut previous)| {
-        if transform.is_changed_after(previous.last_changed()) {
-            *previous = PreviousGlobalTransform(transform.affine());
-        }
-    });
+    let update =
+        |(transform, mut previous): (Ref<GlobalTransform>, Mut<PreviousGlobalTransform>)| {
+            if transform.is_changed_after(previous.last_changed()) {
+                *previous = PreviousGlobalTransform(transform.affine());
+            }
+        };
+    if core::mem::take(&mut *has_missed_changes) {
+        meshes.p1().par_iter_mut().for_each(update);
+    } else {
+        meshes.p0().par_iter_mut().for_each(update);
+    }
 }
 
 #[derive(Resource, Clone)]
