@@ -64,6 +64,19 @@ fn shallow_damping(depth: f32) -> f32 {
     return smoothstep(0.0, 6.0, depth);
 }
 
+// Moves grid rows toward the horizon so they are denser there, and leaves the rest alone.
+// Returns the new offset from the horizon and how much it stretches the spacing (1 = none).
+fn squeeze(g: f32, p: f32) -> vec2<f32> {
+    let a = abs(g);
+    let xc = 0.5;
+    let gc = xc * pow(p, -1.0 / (p - 1.0));
+    if a < gc {
+        let r = a / xc;
+        return vec2<f32>(sign(g) * xc * pow(r, p), p * pow(r, p - 1.0));
+    }
+    return vec2<f32>(sign(g) * (gc / p + (a - gc)), 1.0);
+}
+
 @vertex
 fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var out: VertexOutput;
@@ -79,22 +92,10 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
         let hf = vec3<f32>(fwd.x / hl, 0.0, fwd.z / hl);
         let hp = view.clip_from_world * vec4<f32>(cam + hf * 1000.0, 1.0);
         let hn = hp.y / hp.w;
-        let lo = ocean.grid.y;
-        let hi = ocean.grid.z;
-        let p = ocean.grid.w;
-        if hp.w > 0.0 && hn > lo + 0.05 && hn < hi - 0.05 {
-            let x = ndc.y - hn;
-            if x < 0.0 {
-                let big = hn - lo;
-                let r = -x / big;
-                ndc.y = hn - big * pow(r, p);
-                warp_scale = p * pow(r, p - 1.0);
-            } else {
-                let big = hi - hn;
-                let r = x / big;
-                ndc.y = hn + big * pow(r, p);
-                warp_scale = p * pow(r, p - 1.0);
-            }
+        if hp.w > 0.0 {
+            let w = squeeze(ndc.y - hn, ocean.grid.w);
+            ndc.y = hn + w.x;
+            warp_scale = w.y;
         }
     }
 

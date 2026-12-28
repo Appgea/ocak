@@ -5,7 +5,7 @@
 //!
 //! Run: `cargo run --release --example ocak_ocean --no-default-features --features ocak,png,free_camera`
 //!
-//! Keys: 1-6 pick a scene, Space pauses time. Fly with the free camera (WASD, mouse, shift).
+//! Keys: 1-7 pick a scene, Space pauses time. Fly with the free camera (WASD, mouse, shift).
 //! Bench contract: `--bench` prints `frame time average: X ms` and exits.
 //! `--shoot DIR` writes one PNG per scene and exits. Extra: `--size 1280x720`, `--scenes a,b`,
 //! `--msaa 0|4`, `--no-ocean` (hide the sea, to measure the rest).
@@ -125,8 +125,8 @@ fn scenes() -> Vec<Scene> {
             camera: Vec3::new(0.0, 10.0, 0.0),
             yaw: 70.0,
             pitch: -9.0,
-            foam_threshold: 1.0,
-            foam_strength: 1.6,
+            foam_threshold: 0.88,
+            foam_strength: 1.15,
             deep: Vec3::new(0.012, 0.03, 0.035),
             ..base.clone()
         },

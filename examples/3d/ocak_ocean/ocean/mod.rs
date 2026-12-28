@@ -239,7 +239,7 @@ fn setup_ocean(
         NoFrustumCulling,
     ));
     commands.insert_resource(Ocean {
-        cpu: OceanCpu::new(data.clone(), &[128, 64], settings.choppiness),
+        cpu: OceanCpu::new(data.clone(), &[128, 128], settings.choppiness),
         time: f32::NAN,
         sea_level: settings.sea_level,
     });

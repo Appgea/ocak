@@ -176,7 +176,22 @@ pub fn spawn_boat(
     let hull = meshes.add(hull_mesh());
     let cabin = meshes.add(Cuboid::new(1.3, 0.75, 1.9));
     let mast = meshes.add(Cylinder::new(0.06, 5.2));
-    let sail = meshes.add(Cuboid::new(0.03, 3.8, 2.1));
+    // A triangle sail, billowed a little to the side.
+    let sail = meshes.add(
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![
+                    [0.0, 0.0, -0.9],
+                    [0.18, 1.9, -0.8],
+                    [0.0, 3.8, -0.75],
+                    [0.0, 0.0, 1.9],
+                    [0.2, 1.1, 1.0],
+                ],
+            )
+            .with_inserted_indices(Indices::U32(vec![0, 1, 3, 1, 4, 3, 1, 2, 4]))
+            .with_computed_smooth_normals(),
+    );
     commands
         .spawn((
             Name::new("Boat"),
@@ -199,7 +214,7 @@ pub fn spawn_boat(
             p.spawn((
                 Mesh3d(sail),
                 MeshMaterial3d(white),
-                Transform::from_xyz(0.0, 3.0, 0.2).with_rotation(Quat::from_rotation_y(0.12)),
+                Transform::from_xyz(0.0, 1.25, 0.0).with_rotation(Quat::from_rotation_y(0.12)),
             ));
         })
         .id()
