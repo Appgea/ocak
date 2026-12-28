@@ -381,6 +381,7 @@ impl Plugin for PbrPlugin {
                     extract_ambient_light_resource,
                     extract_ambient_light,
                     extract_shadow_filtering_method,
+                    extract_transmitted_shadows,
                     extract_shadow_lod_origin,
                     late_sweep_material_instances,
                 ),
@@ -401,7 +402,8 @@ impl Plugin for PbrPlugin {
                 ),
             )
             .init_gpu_resource::<LightMeta>()
-            .init_resource::<RenderShadowLodOrigin>();
+            .init_resource::<RenderShadowLodOrigin>()
+            .init_resource::<TransmittedShadows>();
 
         render_app
             .world_mut()

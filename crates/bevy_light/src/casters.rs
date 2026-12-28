@@ -95,7 +95,10 @@ pub(crate) fn planes_around_casters(
 /// Returns the part of the shadow map of a cascade, in texels, in which the shader can look for shadows on what the
 /// camera sees. Nothing outside of it needs to be drawn. `None` if that is not known, then the whole map counts.
 ///
-/// This is not for lights with soft shadows. The biases are those that the shader gets.
+/// This is not for lights with soft shadows, and not for a world with a [`TransmittedShadowReceiver`], which looks
+/// deeper. The biases are those that the shader gets.
+///
+/// [`TransmittedShadowReceiver`]: crate::TransmittedShadowReceiver
 pub fn seen_part_of_shadow_map(
     clip_from_view: &Mat4,
     camera_transform: &GlobalTransform,
@@ -224,7 +227,24 @@ mod tests {
     use bevy_camera::{CameraProjection, OrthographicProjection, PerspectiveProjection};
     use bevy_math::{Mat3A, Quat, Rect, Vec3, Vec3Swizzles};
 
-    use crate::cascade::calculate_cascade;
+    use bevy_asset::Handle;
+    use bevy_camera::{
+        primitives::{Aabb, CascadesFrusta, Frustum},
+        visibility::{
+            check_visibility_cpu_culling, CascadesVisibleEntities, InheritedVisibility, Visibility,
+            VisibilityIndex,
+        },
+        Camera,
+    };
+    use bevy_ecs::{prelude::*, system::RunSystemOnce};
+    use bevy_mesh::Mesh3d;
+    use bevy_shape::ViewFrustum;
+    use bevy_transform::components::Transform;
+
+    use crate::{
+        cascade::calculate_cascade, check_dir_light_mesh_visibility, Cascades,
+        TransmittedShadowReceiver,
+    };
 
     use super::*;
 
@@ -494,5 +514,58 @@ mod tests {
         }
         // The point of it all is that something is left out.
         assert!(part_of_maps < 0.8 * maps, "{part_of_maps} of {maps}");
+    }
+
+    /// What throws its shadow beside the view counts only if something may look for its shadow there.
+    #[test]
+    fn what_lets_light_through_looks_beside_the_view() {
+        let mut world = World::new();
+        world.init_resource::<VisibilityIndex>();
+        let camera = world.spawn((Camera::default(), Projection::default())).id();
+        let whole_cascade = Frustum(ViewFrustum::from_clip_from_world(&Mat4::orthographic_rh(
+            -50.0, 50.0, -50.0, 50.0, -50.0, 50.0,
+        )));
+        let light = world
+            .spawn((
+                DirectionalLight {
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                GlobalTransform::from(Transform::default().looking_to(Vec3::NEG_Y, Vec3::X)),
+                InheritedVisibility::VISIBLE,
+                CascadeShadowConfig {
+                    bounds: vec![10.0],
+                    overlap_proportion: 0.2,
+                    minimum_distance: 0.1,
+                },
+                Cascades {
+                    cascades: [(camera, vec![Cascade::default()])].into_iter().collect(),
+                },
+                CascadesFrusta {
+                    frusta: [(camera, vec![whole_cascade])].into_iter().collect(),
+                },
+            ))
+            .id();
+        let mut mesh = |x| {
+            let aabb = Aabb::from_min_max(Vec3::NEG_ONE, Vec3::ONE);
+            let place = GlobalTransform::from_xyz(x, 5.0, -5.0);
+            let mesh = Mesh3d(Handle::default());
+            let shown = (Visibility::Visible, InheritedVisibility::VISIBLE);
+            world.spawn((mesh, aabb, place, shown)).id()
+        };
+        let (above, beside) = (mesh(0.0), mesh(20.0));
+
+        let casters = |world: &mut World| {
+            world.run_system_once(check_visibility_cpu_culling).unwrap();
+            world
+                .run_system_once(check_dir_light_mesh_visibility)
+                .unwrap();
+            let casters = world.get::<CascadesVisibleEntities>(light).unwrap();
+            let casters = &casters.entities[&camera][0].entities;
+            [above, beside].map(|mesh| casters.contains(&mesh))
+        };
+        assert_eq!(casters(&mut world), [true, false]);
+        world.spawn(TransmittedShadowReceiver);
+        assert_eq!(casters(&mut world), [true, true]);
     }
 }

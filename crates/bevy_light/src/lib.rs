@@ -417,6 +417,7 @@ pub fn check_dir_light_mesh_visibility(
     mut index: ResMut<VisibilityIndex>,
     mut casters: ShadowCasters,
     cameras: Query<(&Projection, &GlobalTransform), With<Camera>>,
+    transmitted: Query<(), With<TransmittedShadowReceiver>>,
     mut directional_lights: Query<
         (
             Entity,
@@ -442,6 +443,9 @@ pub fn check_dir_light_mesh_visibility(
         light.shadow_maps_enabled && visibility.get()
     };
 
+    // These look for their shadow below their surface, as deep as their material is thick. That can be beside the view.
+    let everything_counts = !transmitted.is_empty();
+
     let mut questions = Vec::new();
     for (light, directional_light, shadows, frusta, _, layers, visibility) in &directional_lights {
         if casts(directional_light, visibility) {
@@ -452,7 +456,8 @@ pub fn check_dir_light_mesh_visibility(
                         cascade: Some((light, cascade)),
                     };
                     let planes = (|| {
-                        let (light_transform, config, cascades) = shadows?;
+                        let (light_transform, config, cascades) =
+                            shadows.filter(|_| !everything_counts)?;
                         let (projection, camera_transform) = cameras.get(camera).ok()?;
                         planes_around_casters(
                             directional_light,

@@ -25,7 +25,8 @@ use bevy_light::SunDisk;
 use bevy_light::{
     seen_part_of_shadow_map, spot_light_clip_from_view, spot_light_world_from_view, AmbientLight,
     CascadeShadowConfig, Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight,
-    PointLight, PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
+    PointLight, PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight,
+    TransmittedShadowReceiver, VolumetricLight,
 };
 use bevy_log::warn_once;
 use bevy_material::{
@@ -296,6 +297,18 @@ pub fn extract_shadow_filtering_method(
     }
     *previous_len = values.len();
     commands.try_insert_batch(values);
+}
+
+/// Whether the world has a [`TransmittedShadowReceiver`]. Such a thing looks for its shadow below its surface, as deep as
+/// its material is thick, and that can be beside what the camera sees.
+#[derive(Resource, Default)]
+pub struct TransmittedShadows(bool);
+
+pub fn extract_transmitted_shadows(
+    mut transmitted: ResMut<TransmittedShadows>,
+    receivers: Extract<Query<(), With<TransmittedShadowReceiver>>>,
+) {
+    transmitted.0 = !receivers.is_empty();
 }
 
 // This is needed because of the orphan rule not allowing implementing
@@ -1162,9 +1175,10 @@ pub fn prepare_lights(
         Query<&mut DirectionalLightViewEntities>,
     ),
     sorted_cameras: Res<SortedCameras>,
-    (gpu_preprocessing_support, decals): (
+    (gpu_preprocessing_support, decals, transmitted_shadows): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
+        Res<TransmittedShadows>,
     ),
     (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
         Query<&ShadowView>,
@@ -2040,6 +2054,7 @@ pub fn prepare_lights(
 
                 let seen_part = match light.soft_shadow_size {
                     Some(_) => None,
+                    None if transmitted_shadows.0 => None,
                     None => seen_part_of_shadow_map(
                         &extracted_view.clip_from_view,
                         &extracted_view.world_from_view,
