@@ -63,7 +63,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_phase::*,
     render_resource::*,
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{RenderAdapterInfo, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     texture::*,
     view::ExtractedView,
     Extract,
@@ -71,7 +71,7 @@ use bevy_render::{
 use bevy_shape::{HalfSpace, ViewFrustum};
 use bevy_transform::{components::GlobalTransform, prelude::Transform};
 use bevy_utils::default;
-use core::{any::TypeId, hash::Hash, iter, mem, ops::Range};
+use core::{any::TypeId, hash::Hash, iter, mem, num::NonZero, ops::Range};
 use decal::clustered::RenderClusteredDecals;
 use smallvec::SmallVec;
 #[cfg(feature = "trace")]
@@ -3035,7 +3035,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
 /// At present, these consist of the directional light shadows.
 pub fn per_view_shadow_pass<const IS_LATE: bool>(
     world: &World,
-    view: ViewQuery<&ViewLightEntities>,
+    view: ViewQuery<(&ViewLightEntities, &ViewShadowBindings)>,
     view_light_query: Query<(
         &ShadowView,
         &ExtractedView,
@@ -3050,11 +3050,13 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     pipeline_cache: Res<PipelineCache>,
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
+    (render_device, adapter_info): (Res<RenderDevice>, Res<RenderAdapterInfo>),
     mut ctx: RenderContext,
 ) {
+    let (view_lights, shadow_bindings) = view.into_inner();
+    let number_of_maps = view_lights.lights.len();
     // The late pass draws what occlusion culling held back, so without it there is nothing to do.
-    let view_lights: SmallVec<[_; MAX_CASCADES_PER_LIGHT]> = view
-        .into_inner()
+    let view_lights: SmallVec<[_; MAX_CASCADES_PER_LIGHT]> = view_lights
         .lights
         .iter()
         .filter_map(|&view_light_entity| {
@@ -3118,6 +3120,16 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         );
     }
 
+    if !IS_LATE && view_lights.len() == number_of_maps {
+        clear_shadow_maps_together(
+            view_lights.iter().map(|(_, (map, ..))| *map),
+            &shadow_bindings.directional_light_depth_texture,
+            &render_device,
+            &adapter_info,
+            &mut ctx,
+        );
+    }
+
     for (view_light_entity, (view_light, extracted_light_view, occlusion_culling, ..)) in
         view_lights
     {
@@ -3134,6 +3146,57 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     }
 
     time_span.end(ctx.command_encoder());
+}
+
+/// Clears the shadow maps of a view, which are the first layers of `texture`, with one pass instead of one for each.
+///
+/// Drivers can be slow at clearing one layer of an array. The one for the graphics chip in Ryzen processors takes almost
+/// 3 ms longer for four maps of 2048 one by one than for all of them together. A chip that draws in tiles is better off
+/// when each map is cleared where it is drawn.
+fn clear_shadow_maps_together<'a>(
+    maps: impl ExactSizeIterator<Item = &'a ShadowView> + Clone,
+    texture: &Texture,
+    render_device: &RenderDevice,
+    adapter_info: &RenderAdapterInfo,
+    ctx: &mut RenderContext,
+) {
+    let number = maps.len() as u32;
+    if number < 2
+        || adapter_info.transient_saves_memory != Some(false)
+        || !render_device.features().contains(WgpuFeatures::MULTIVIEW)
+        || render_device.limits().max_multiview_view_count.min(32) < number
+        || !maps.clone().all(|map| map.depth_attachment.is_undrawn())
+    {
+        return;
+    }
+
+    let all_maps = render_device.texture_view(
+        texture,
+        &TextureViewDescriptor {
+            label: Some("directional_light_shadow_maps_to_clear"),
+            dimension: Some(TextureViewDimension::D2Array),
+            array_layer_count: Some(number),
+            ..default()
+        },
+    );
+    ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("clear_shadow_maps"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: &all_maps,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(0.0),
+                store: StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: NonZero::new(u32::MAX >> (32 - number)),
+    });
+    for map in maps {
+        map.depth_attachment.mark_as_cleared();
+    }
 }
 
 /// A common helper function to render a shadow map.

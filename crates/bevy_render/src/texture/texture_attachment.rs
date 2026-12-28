@@ -382,26 +382,57 @@ impl DepthStencilViewAttachment {
     /// Marks this depth attachment as unused this frame so that it'll be
     /// cleared at first use.
     pub fn prepare_for_new_frame(&self) {
+        self.set_first_call(true);
+    }
+
+    /// Whether the next pass clears this attachment, because nothing has drawn to it yet.
+    pub fn is_undrawn(&self) -> bool {
         match &self.depth_stencil_data {
             DepthStencilData::DepthStencil {
                 depth_is_first_call,
                 stencil_is_first_call,
                 ..
             } => {
-                depth_is_first_call.store(true, Ordering::Relaxed);
-                stencil_is_first_call.store(true, Ordering::Relaxed);
+                depth_is_first_call.load(Ordering::Relaxed)
+                    && stencil_is_first_call.load(Ordering::Relaxed)
+            }
+            DepthStencilData::DepthOnly {
+                depth_is_first_call: is_first_call,
+                ..
+            }
+            | DepthStencilData::StencilOnly {
+                stencil_is_first_call: is_first_call,
+                ..
+            } => is_first_call.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Says that another pass has cleared this attachment, so that the next one keeps what is there.
+    pub fn mark_as_cleared(&self) {
+        self.set_first_call(false);
+    }
+
+    fn set_first_call(&self, first: bool) {
+        match &self.depth_stencil_data {
+            DepthStencilData::DepthStencil {
+                depth_is_first_call,
+                stencil_is_first_call,
+                ..
+            } => {
+                depth_is_first_call.store(first, Ordering::Relaxed);
+                stencil_is_first_call.store(first, Ordering::Relaxed);
             }
             DepthStencilData::DepthOnly {
                 depth_is_first_call,
                 ..
             } => {
-                depth_is_first_call.store(true, Ordering::Relaxed);
+                depth_is_first_call.store(first, Ordering::Relaxed);
             }
             DepthStencilData::StencilOnly {
                 stencil_is_first_call,
                 ..
             } => {
-                stencil_is_first_call.store(true, Ordering::Relaxed);
+                stencil_is_first_call.store(first, Ordering::Relaxed);
             }
         }
     }
