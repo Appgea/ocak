@@ -9,7 +9,8 @@ use bevy_image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 use bevy_log::error;
 use bevy_log::warn;
 use bevy_render::{
-    extract_component::ExtractComponentPlugin,
+    camera::ExtractedCamera,
+    extract_component::{ExtractComponentPlugin, UniformComponentPlugin},
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets,
     render_resource::{
@@ -24,13 +25,18 @@ use bevy_render::{
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
 use bitflags::bitflags;
 
+mod added_bloom;
 mod node;
 
+pub use added_bloom::{AddedBloom, AddedBloomTexture};
 pub use bevy_render::view::{DebandDither, Tonemapping};
 use bevy_utils::default;
 pub use node::{tonemapping, Tonemapper, TonemappingDraw, TonemappingView};
 
-use crate::FullscreenShader;
+use crate::{
+    joined_passes::{idle_unless, JoinedViews},
+    FullscreenShader,
+};
 
 /// 3D LUT (look up table) textures used for tonemapping
 #[derive(Resource, Clone, ExtractResource)]
@@ -88,6 +94,7 @@ impl Plugin for TonemappingPlugin {
         app.add_plugins((
             ExtractComponentPlugin::<Tonemapping>::default(),
             ExtractComponentPlugin::<DebandDither>::default(),
+            UniformComponentPlugin::<AddedBloom>::default(),
         ));
 
         app.add_systems(PostUpdate, check_tonemapping_none);
@@ -102,6 +109,14 @@ impl Plugin for TonemappingPlugin {
                 Render,
                 prepare_view_tonemapping_pipelines.in_set(RenderSystems::Prepare),
             );
+        idle_unless(render_app, tonemapping, |world, view| {
+            let view = world.entity(view);
+            view.get::<Tonemapping>()
+                .is_some_and(Tonemapping::is_enabled)
+                && view
+                    .get::<ExtractedCamera>()
+                    .is_some_and(|camera| camera.hdr)
+        });
     }
 }
 
@@ -148,6 +163,8 @@ pub fn check_tonemapping_none(
 #[derive(Resource)]
 pub struct TonemappingPipeline {
     texture_bind_group: BindGroupLayoutDescriptor,
+    /// The same with an [`AddedBloomTexture`] and an [`AddedBloom`].
+    texture_and_bloom_bind_group: BindGroupLayoutDescriptor,
     sampler: Sampler,
     fullscreen_shader: FullscreenShader,
     fragment_shader: Handle<Shader>,
@@ -166,6 +183,8 @@ bitflags! {
         /// Saturation/contrast/gamma/gain/lift for one or more sections
         /// (shadows, midtones, highlights) need to be adjusted.
         const SECTIONAL_COLOR_GRADING   = 0x04;
+        /// The bloom needs to be added first, see [`AddedBloom`].
+        const ADD_BLOOM                 = 0x08;
     }
 }
 
@@ -213,6 +232,13 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
             shader_defs.push("SECTIONAL_COLOR_GRADING".into());
         }
 
+        let layout = if key.flags.contains(TonemappingPipelineKeyFlags::ADD_BLOOM) {
+            shader_defs.push("ADD_BLOOM".into());
+            self.texture_and_bloom_bind_group.clone()
+        } else {
+            self.texture_bind_group.clone()
+        };
+
         match key.tonemapping {
             Tonemapping::None | Tonemapping::Linear => {
                 shader_defs.push("TONEMAP_METHOD_LINEAR".into());
@@ -256,7 +282,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
         }
         RenderPipelineDescriptor {
             label: Some("tonemapping pipeline".into()),
-            layout: vec![self.texture_bind_group.clone()],
+            layout: vec![layout],
             vertex: self.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.fragment_shader.clone(),
@@ -296,10 +322,21 @@ pub fn init_tonemapping_pipeline(
     let tonemap_texture_bind_group =
         BindGroupLayoutDescriptor::new("tonemapping_hdr_texture_bind_group_layout", &entries);
 
+    let entries = entries.extend_with_indices((
+        (5, texture_2d(TextureSampleType::Float { filterable: true })),
+        (6, sampler(SamplerBindingType::Filtering)),
+        (7, uniform_buffer::<AddedBloom>(true)),
+    ));
+    let texture_and_bloom_bind_group = BindGroupLayoutDescriptor::new(
+        "tonemapping_hdr_texture_and_bloom_bind_group_layout",
+        &entries,
+    );
+
     let sampler = render_device.create_sampler(&SamplerDescriptor::default());
 
     commands.insert_resource(TonemappingPipeline {
         texture_bind_group: tonemap_texture_bind_group,
+        texture_and_bloom_bind_group,
         sampler,
         fullscreen_shader: fullscreen_shader.clone(),
         fragment_shader: load_embedded_asset!(asset_server.as_ref(), "tonemapping_frag.wesl"),
@@ -307,24 +344,30 @@ pub fn init_tonemapping_pipeline(
 }
 
 #[derive(Component)]
-pub struct ViewTonemappingPipeline(CachedRenderPipelineId);
+pub struct ViewTonemappingPipeline {
+    id: CachedRenderPipelineId,
+    /// Whether it adds the bloom, and so has more in its bind group.
+    adds_bloom: bool,
+}
 
 pub fn prepare_view_tonemapping_pipelines(
     mut commands: Commands,
     pipeline_cache: Res<PipelineCache>,
     mut pipelines: ResMut<SpecializedRenderPipelines<TonemappingPipeline>>,
     upscaling_pipeline: Res<TonemappingPipeline>,
+    mut joined: ResMut<JoinedViews>,
     view_targets: Query<
         (
             Entity,
             &ExtractedView,
+            &ViewTarget,
             Option<&Tonemapping>,
             Option<&DebandDither>,
         ),
         With<ViewTarget>,
     >,
 ) {
-    for (entity, view, tonemapping, dither) in view_targets.iter() {
+    for (entity, view, target, tonemapping, dither) in view_targets.iter() {
         // As an optimization, we omit parts of the shader that are unneeded.
         let mut flags = TonemappingPipelineKeyFlags::empty();
         flags.set(
@@ -342,17 +385,34 @@ pub fn prepare_view_tonemapping_pipelines(
                 .any(|section| *section != default()),
         );
 
-        let key = TonemappingPipelineKey {
-            target_format: view.target_format,
+        let output_format = target
+            .out_texture_view_format()
+            .filter(|_| joined.output.contains(&entity));
+        let mut key = TonemappingPipelineKey {
+            target_format: output_format.unwrap_or(view.target_format),
             deband_dither: *dither.unwrap_or(&DebandDither::Disabled),
             tonemapping: *tonemapping.unwrap_or(&Tonemapping::None),
             flags,
         };
-        let pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+        let mut pipeline = ViewTonemappingPipeline {
+            id: pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key),
+            adds_bloom: false,
+        };
+        if joined.bloom.contains(&entity) {
+            key.flags |= TonemappingPipelineKeyFlags::ADD_BLOOM;
+            let id = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+            // Until this one is ready, the bloom goes on in a pass of its own.
+            if pipeline_cache.get_render_pipeline(id).is_some() {
+                pipeline = ViewTonemappingPipeline {
+                    id,
+                    adds_bloom: true,
+                };
+            } else {
+                joined.bloom.remove(&entity);
+            }
+        }
 
-        commands
-            .entity(entity)
-            .insert(ViewTonemappingPipeline(pipeline));
+        commands.entity(entity).insert(pipeline);
     }
 }
 

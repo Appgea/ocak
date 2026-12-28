@@ -6,6 +6,7 @@ use crate::UiCameraView;
 use bevy_core_pipeline::{
     joined_passes::{nothing_between, JoinedPasses, JoinedViews},
     tonemapping::{tonemapping, Tonemapper, Tonemapping, TonemappingView},
+    upscaling::ViewUpscalingPipeline,
 };
 use bevy_ecs::{
     entity::EntityHash,
@@ -61,9 +62,29 @@ pub(crate) fn join_tonemapping_and_ui(
     world.resource_mut::<JoinedViews>().tonemapping = joined;
 }
 
+/// The UI of a view in [`JoinedViews::output`] is drawn into another format.
+pub(crate) fn use_format_of_output(
+    joined: Res<JoinedViews>,
+    views: Query<(&ViewTarget, &UiCameraView)>,
+    mut ui_views: Query<&mut ExtractedView>,
+) {
+    for view in &joined.output {
+        if let Ok((target, ui_view)) = views.get(*view)
+            && let Some(format) = target.out_texture_view_format()
+            && let Ok(mut ui_view) = ui_views.get_mut(ui_view.0)
+        {
+            ui_view.target_format = format;
+        }
+    }
+}
+
 pub fn ui_pass(
     world: &World,
-    view: ViewQuery<(&UiCameraView, Option<TonemappingView>)>,
+    view: ViewQuery<(
+        &UiCameraView,
+        Option<TonemappingView>,
+        Option<&ViewUpscalingPipeline>,
+    )>,
     ui_view_query: Query<(&ExtractedView, &UiViewTarget)>,
     ui_view_target_query: Query<(&ViewTarget, &ExtractedCamera)>,
     transparent_render_phases: Res<ViewSortedRenderPhases<TransparentUi>>,
@@ -72,7 +93,8 @@ pub fn ui_pass(
     mut ctx: RenderContext,
 ) {
     let draws_tonemapping = joined.tonemapping.contains(&view.entity());
-    let (ui_camera_view, tonemapping_view) = view.into_inner();
+    let draws_into_output = joined.output.contains(&view.entity());
+    let (ui_camera_view, tonemapping_view, upscaling_pipeline) = view.into_inner();
     let ui_view_entity = ui_camera_view.0;
 
     let Ok((extracted_view, ui_view_target)) = ui_view_query.get(ui_view_entity) else {
@@ -96,17 +118,24 @@ pub fn ui_pass(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let tonemapping_draw = tonemapping_view
-        .filter(|_| draws_tonemapping)
-        .and_then(|view| tonemapper.prepare(ctx.render_device(), view));
-    let color_attachment = match &tonemapping_draw {
-        Some(draw) => draw.color_attachment(),
-        None => target.get_unsampled_color_attachment(),
+    let empty_color = target.undrawn_clear_color();
+    let needs_copy = draws_into_output && empty_color.is_none() && !target.needs_present();
+    let first_draw = if draws_tonemapping {
+        tonemapping_view.and_then(|view| tonemapper.prepare(ctx.render_device(), view))
+    } else {
+        upscaling_pipeline
+            .filter(|_| needs_copy)
+            .and_then(|pipeline| tonemapper.copy(ctx.render_device(), target, pipeline))
+    };
+    let color_attachment = match &first_draw {
+        Some(draw) => Some(draw.color_attachment()),
+        None if draws_into_output => target.out_texture_color_attachment(empty_color),
+        None => Some(target.get_unsampled_color_attachment()),
     };
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("ui"),
-        color_attachments: &[Some(color_attachment)],
+        color_attachments: &[color_attachment],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -114,9 +143,9 @@ pub fn ui_pass(
     });
     let pass_span = diagnostics.pass_span(&mut render_pass, "ui");
 
-    if let Some(draw) = &tonemapping_draw {
+    if let Some(draw) = &first_draw {
         render_pass.set_render_pipeline(draw.pipeline);
-        render_pass.set_bind_group(0, &draw.bind_group, &[draw.view_uniform_offset]);
+        render_pass.set_bind_group(0, &draw.bind_group, draw.dynamic_offsets());
         render_pass.draw(0..3, 0..1);
     }
 

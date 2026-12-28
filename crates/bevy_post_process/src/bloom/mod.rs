@@ -13,11 +13,15 @@ use bevy_app::{App, Plugin};
 use bevy_asset::embedded_asset;
 use bevy_color::{Gray, LinearRgba};
 use bevy_core_pipeline::{
+    joined_passes::{
+        any_joined_passes, idle_unless, join_main_passes, nothing_between, JoinedPasses,
+        JoinedViews,
+    },
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
-    tonemapping::tonemapping,
+    tonemapping::{tonemapping, AddedBloom, AddedBloomTexture, Tonemapping},
 };
-use bevy_ecs::prelude::*;
-use bevy_math::{ops, UVec2};
+use bevy_ecs::{entity::EntityHashSet, prelude::*};
+use bevy_math::{ops, UVec2, Vec2};
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
@@ -68,6 +72,10 @@ impl Plugin for BloomPlugin {
             .add_systems(
                 Render,
                 (
+                    join_bloom_and_tonemapping
+                        .after(join_main_passes)
+                        .before(RenderSystems::Prepare)
+                        .run_if(any_joined_passes),
                     prepare_downsampling_pipeline.in_set(RenderSystems::Prepare),
                     prepare_upsampling_pipeline.in_set(RenderSystems::Prepare),
                     prepare_bloom_textures.in_set(RenderSystems::PrepareResources),
@@ -82,7 +90,82 @@ impl Plugin for BloomPlugin {
                 Core2d,
                 bloom.before(tonemapping).in_set(Core2dSystems::PostProcess),
             );
+        idle_unless(render_app, bloom, |world, view| {
+            world.entity(view).contains::<Bloom>()
+        });
     }
+}
+
+/// Finds the views whose bloom is added to the picture by [`tonemapping`], see [`JoinedPasses`].
+fn join_bloom_and_tonemapping(
+    world: &mut World,
+    views: &mut QueryState<
+        (
+            Entity,
+            &ExtractedCamera,
+            &Tonemapping,
+            &Bloom,
+            &BloomDownsamplingPipelineIds,
+            &UpsamplingPipelineIds,
+        ),
+        With<JoinedPasses>,
+    >,
+    views_with_bloom: &mut QueryState<Entity, With<AddedBloom>>,
+) {
+    views.update_archetypes(world);
+    let world_ref = &*world;
+    let pipeline_cache = world_ref.resource::<PipelineCache>();
+    let added: Vec<_> = views
+        .iter_manual(world_ref)
+        .filter(|(view, camera, view_tonemapping, settings, down, up)| {
+            camera.hdr
+                && camera.viewport.is_none()
+                && view_tonemapping.is_enabled()
+                && settings.intensity != 0.0
+                && settings.scale == Vec2::ONE
+                // Without these there is no bloom to add.
+                && [down.first, down.main, up.id_main, up.id_final]
+                    .into_iter()
+                    .all(|id| pipeline_cache.get_render_pipeline(id).is_some())
+                && nothing_between(
+                    world_ref,
+                    camera.schedule,
+                    *view,
+                    bloom.system_type_id(),
+                    tonemapping.system_type_id(),
+                )
+        })
+        .map(|(view, _, _, settings, ..)| {
+            let bloom = compute_blend_factor(settings, 0.0, (mip_count(settings) - 1) as f32);
+            let picture = match settings.composite_mode {
+                BloomCompositeMode::EnergyConserving => 1.0 - bloom,
+                BloomCompositeMode::Additive => 1.0,
+            };
+            let padding = Vec2::ZERO;
+            (
+                view,
+                AddedBloom {
+                    picture,
+                    bloom,
+                    padding,
+                },
+            )
+        })
+        .collect();
+    let joined: EntityHashSet = added.iter().map(|(view, _)| *view).collect();
+    let left: Vec<_> = views_with_bloom
+        .iter(world)
+        .filter(|view| !joined.contains(view))
+        .collect();
+    for view in left {
+        world
+            .entity_mut(view)
+            .remove::<(AddedBloom, AddedBloomTexture)>();
+    }
+    for (view, bloom) in added {
+        world.entity_mut(view).insert(bloom);
+    }
+    world.resource_mut::<JoinedViews>().bloom = joined;
 }
 
 pub fn bloom(
@@ -99,8 +182,10 @@ pub fn bloom(
     downsampling_pipeline_res: Res<BloomDownsamplingPipeline>,
     pipeline_cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<BloomUniforms>>,
+    joined: Res<JoinedViews>,
     mut ctx: RenderContext,
 ) {
+    let is_added_by_tonemapping = joined.bloom.contains(&view.entity());
     let (
         camera,
         view_target,
@@ -133,6 +218,7 @@ pub fn bloom(
         return;
     };
 
+    let render_device = ctx.render_device().clone();
     let view_texture = view_target.main_texture_view();
     let view_texture_unsampled = view_target.get_unsampled_color_attachment();
 
@@ -156,7 +242,7 @@ pub fn bloom(
 
     // First downsample pass
     {
-        let view = &bloom_texture.view(0);
+        let view = &bloom_texture.view(&render_device, 0);
         let mut downsampling_first_pass =
             command_encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("bloom_downsampling_first_pass"),
@@ -182,7 +268,7 @@ pub fn bloom(
 
     // Other downsample passes
     for mip in 1..bloom_texture.mip_count {
-        let view = &bloom_texture.view(mip);
+        let view = &bloom_texture.view(&render_device, mip);
         let mut downsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_downsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -207,7 +293,7 @@ pub fn bloom(
 
     // Upsample passes except the final one
     for mip in (1..bloom_texture.mip_count).rev() {
-        let view = &bloom_texture.view(mip - 1);
+        let view = &bloom_texture.view(&render_device, mip - 1);
         let mut upsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_upsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -240,7 +326,7 @@ pub fn bloom(
     }
 
     // Final upsample pass
-    {
+    if !is_added_by_tonemapping {
         let mut upsampling_final_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_upsampling_final_pass"),
             color_attachments: &[Some(view_texture_unsampled)],
@@ -295,35 +381,45 @@ impl BloomTexture {
         not(target_arch = "wasm32"),
         feature = "webgpu"
     ))]
-    fn view(&self, base_mip_level: u32) -> TextureView {
-        self.texture.texture.create_view(&TextureViewDescriptor {
-            base_mip_level,
-            mip_level_count: Some(1u32),
-            ..Default::default()
-        })
+    fn view(&self, render_device: &RenderDevice, base_mip_level: u32) -> TextureView {
+        render_device.texture_view(
+            &self.texture.texture,
+            &TextureViewDescriptor {
+                base_mip_level,
+                mip_level_count: Some(1u32),
+                ..Default::default()
+            },
+        )
     }
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    fn view(&self, base_mip_level: u32) -> TextureView {
-        self.texture[base_mip_level as usize]
-            .texture
-            .create_view(&TextureViewDescriptor {
+    fn view(&self, render_device: &RenderDevice, base_mip_level: u32) -> TextureView {
+        render_device.texture_view(
+            &self.texture[base_mip_level as usize].texture,
+            &TextureViewDescriptor {
                 base_mip_level: 0,
                 mip_level_count: Some(1u32),
                 ..Default::default()
-            })
+            },
+        )
     }
+}
+
+fn mip_count(bloom: &Bloom) -> u32 {
+    // How many times we can halve the resolution minus one so we don't go unnecessarily low
+    bloom.max_mip_dimension.ilog2().max(2) - 1
 }
 
 fn prepare_bloom_textures(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
+    downsampling_pipeline: Res<BloomDownsamplingPipeline>,
+    joined: Res<JoinedViews>,
     views: Query<(Entity, &ExtractedCamera, &Bloom)>,
 ) {
     for (entity, camera, bloom) in &views {
         if let Some(viewport) = camera.physical_viewport_size {
-            // How many times we can halve the resolution minus one so we don't go unnecessarily low
-            let mip_count = bloom.max_mip_dimension.ilog2().max(2) - 1;
+            let mip_count = mip_count(bloom);
             let mip_height_ratio = if viewport.y != 0 {
                 bloom.max_mip_dimension as f32 / viewport.y as f32
             } else {
@@ -369,9 +465,14 @@ fn prepare_bloom_textures(
                 })
                 .collect();
 
-            commands
-                .entity(entity)
-                .insert(BloomTexture { texture, mip_count });
+            let bloom_texture = BloomTexture { texture, mip_count };
+            if joined.bloom.contains(&entity) {
+                commands.entity(entity).insert(AddedBloomTexture {
+                    view: bloom_texture.view(&render_device, 0),
+                    sampler: downsampling_pipeline.sampler.clone(),
+                });
+            }
+            commands.entity(entity).insert(bloom_texture);
         }
     }
 }
@@ -436,7 +537,7 @@ fn prepare_bloom_bind_groups(
                 "bloom_downsampling_bind_group",
                 &pipeline_cache.get_bind_group_layout(&downsampling_pipeline.bind_group_layout),
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip - 1),
+                    &bloom_texture.view(&render_device, mip - 1),
                     sampler,
                     uniforms.binding().unwrap(),
                 )),
@@ -449,7 +550,7 @@ fn prepare_bloom_bind_groups(
                 "bloom_upsampling_bind_group",
                 &pipeline_cache.get_bind_group_layout(&upsampling_pipeline.bind_group_layout),
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip),
+                    &bloom_texture.view(&render_device, mip),
                     sampler,
                     uniforms.binding().unwrap(),
                 )),

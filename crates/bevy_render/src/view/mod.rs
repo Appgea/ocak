@@ -921,6 +921,16 @@ impl ViewTarget {
         }
     }
 
+    /// The clear color of the main texture, if nobody drew into it in this frame so far. The texture
+    /// is not cleared yet.
+    pub fn undrawn_clear_color(&self) -> Option<LinearRgba> {
+        if self.main_texture.load(Ordering::SeqCst) == 0 {
+            self.main_textures.a.undrawn_clear_color()
+        } else {
+            self.main_textures.b.undrawn_clear_color()
+        }
+    }
+
     /// The "main" unsampled texture.
     pub fn main_texture(&self) -> &Texture {
         if self.main_texture.load(Ordering::SeqCst) == 0 {

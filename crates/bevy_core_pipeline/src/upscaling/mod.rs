@@ -37,6 +37,13 @@ impl Plugin for UpscalingPlugin {
 #[derive(Component)]
 pub struct ViewUpscalingPipeline(CachedRenderPipelineId, BlitPipelineKey);
 
+impl ViewUpscalingPipeline {
+    /// The pipeline that copies the main texture into the output.
+    pub fn id(&self) -> CachedRenderPipelineId {
+        self.0
+    }
+}
+
 /// This is not required on first startup but is required during render recovery
 fn clear_view_upscaling_pipelines(
     mut commands: Commands,

@@ -32,6 +32,9 @@ pub fn main_opaque_pass_2d(
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
+    if joined.empty.contains(&view_entity) {
+        return;
+    }
     let (camera, extracted_view, target, depth) = view.into_inner();
 
     let (Some(opaque_phase), Some(alpha_mask_phase)) = (

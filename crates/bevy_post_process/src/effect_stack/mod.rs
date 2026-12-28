@@ -34,6 +34,7 @@ use bevy_ecs::{
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
     system::{Commands, Query, Res, ResMut},
+    world::World,
 };
 use bevy_image::Image;
 use bevy_render::{
@@ -60,6 +61,7 @@ use bevy_utils::prelude::default;
 
 use crate::{bloom::bloom, dof::depth_of_field};
 use bevy_core_pipeline::{
+    joined_passes::idle_unless,
     schedule::{Core2d, Core3d},
     tonemapping::tonemapping,
     FullscreenShader,
@@ -178,6 +180,7 @@ impl Plugin for EffectStackPlugin {
                 post_processing.after(depth_of_field).before(tonemapping),
             )
             .add_systems(Core2d, post_processing.after(bloom).before(tonemapping));
+        idle_unless(render_app, post_processing, has_an_effect);
     }
 }
 
@@ -534,4 +537,57 @@ pub(crate) fn prepare_post_processing_uniforms(
     post_processing_uniform_buffers
         .film_grain
         .write_buffer(&render_device, &render_queue);
+}
+
+fn has_an_effect(world: &World, view: Entity) -> bool {
+    let view = world.entity(view);
+    view.contains::<ChromaticAberration>()
+        || view.contains::<Vignette>()
+        || view.contains::<LensDistortion>()
+        || view.contains::<FilmGrain>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::SubApp;
+    use bevy_core_pipeline::joined_passes::nothing_between;
+    use bevy_ecs::{schedule::ScheduleLabel, system::IntoSystem};
+
+    fn before() {}
+    fn after() {}
+
+    #[test]
+    fn every_effect_keeps_the_passes_around_it_apart() {
+        let mut app = SubApp::new();
+        idle_unless(&mut app, post_processing, has_an_effect);
+        app.add_schedule(Core3d::base_schedule())
+            .add_systems(Core3d, (before, post_processing, after).chain());
+        let world = app.world_mut();
+        world.schedule_scope(Core3d, |world, schedule| {
+            schedule.initialize(world).unwrap();
+        });
+
+        let plain = world.spawn_empty().id();
+        let views = [
+            world.spawn(ChromaticAberration::default()).id(),
+            world.spawn(Vignette::default()).id(),
+            world.spawn(LensDistortion::default()).id(),
+            world.spawn(FilmGrain::default()).id(),
+        ];
+
+        let is_joined = |view| {
+            nothing_between(
+                world,
+                Core3d.intern(),
+                view,
+                before.system_type_id(),
+                after.system_type_id(),
+            )
+        };
+        assert!(is_joined(plain));
+        for view in views {
+            assert!(!is_joined(view));
+        }
+    }
 }

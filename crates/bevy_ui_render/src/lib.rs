@@ -46,7 +46,9 @@ use bevy_ui::{
 use bevy_app::prelude::*;
 use bevy_asset::{AssetEvent, AssetEventSystems, AssetId, Assets};
 use bevy_color::{Alpha, ColorToComponents, LinearRgba};
-use bevy_core_pipeline::joined_passes::{any_joined_passes, idle_unless, join_main_passes};
+use bevy_core_pipeline::joined_passes::{
+    any_joined_passes, idle_unless, join_main_passes, join_output,
+};
 use bevy_core_pipeline::schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems};
 use bevy_core_pipeline::upscaling::upscaling;
 use bevy_ecs::prelude::*;
@@ -290,6 +292,9 @@ impl Plugin for UiRenderPlugin {
             .add_systems(
                 Render,
                 (
+                    use_format_of_output
+                        .after(join_output)
+                        .before(RenderSystems::Queue),
                     queue_uinodes.in_set(RenderSystems::Queue),
                     sort_phase_system::<TransparentUi>.in_set(RenderSystems::PhaseSort),
                     join_tonemapping_and_ui
@@ -308,7 +313,7 @@ impl Plugin for UiRenderPlugin {
                 Core3d,
                 ui_pass.after(Core3dSystems::PostProcess).before(upscaling),
             );
-        // It draws no depth.
+        // It draws no depth, and it knows where the picture is.
         idle_unless(render_app, ui_pass, |_, _| false);
 
         app.add_plugins(UiTextureSlicerPlugin);

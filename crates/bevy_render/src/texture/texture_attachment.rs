@@ -80,6 +80,14 @@ impl ColorAttachment {
         }
     }
 
+    /// The color that the first pass is going to clear this texture to.
+    pub(crate) fn undrawn_clear_color(&self) -> Option<LinearRgba> {
+        let is_undrawn = self.is_first_call.load(Ordering::SeqCst);
+        self.clear_color
+            .filter(|_| is_undrawn)
+            .map(|WgpuColor { r, g, b, a }| LinearRgba::new(r as f32, g as f32, b as f32, a as f32))
+    }
+
     pub(crate) fn mark_as_cleared(&self) {
         self.is_first_call.store(false, Ordering::SeqCst);
     }

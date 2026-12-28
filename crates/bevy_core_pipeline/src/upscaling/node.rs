@@ -1,4 +1,4 @@
-use crate::{blit::BlitPipeline, upscaling::ViewUpscalingPipeline};
+use crate::{blit::BlitPipeline, joined_passes::JoinedViews, upscaling::ViewUpscalingPipeline};
 use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
 use bevy_ecs::prelude::*;
 use bevy_render::{
@@ -23,10 +23,17 @@ pub fn upscaling(
     pipeline_cache: Res<PipelineCache>,
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
+    joined: Res<JoinedViews>,
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
+    let draws_into_output = joined.output.contains(&view.entity());
+    let is_empty = joined.empty.contains(&view.entity());
     let (target, upscaling_target, camera) = view.into_inner();
+    if draws_into_output && target.needs_present() {
+        // The picture is there already, see `JoinedPasses`.
+        return;
+    }
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {
@@ -41,7 +48,8 @@ pub fn upscaling(
         ClearColorConfig::Custom(color) => Some(color),
         ClearColorConfig::None => None,
     };
-    let converted_clear_color = clear_color.map(Into::into);
+    let empty_color = target.undrawn_clear_color().filter(|_| is_empty);
+    let converted_clear_color = empty_color.or(clear_color.map(Into::into));
 
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
@@ -99,9 +107,12 @@ pub fn upscaling(
             render_pass.set_scissor_rect(position.x, position.y, size.x, size.y);
         }
 
-        render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, bind_group, &[]);
-        render_pass.draw(0..3, 0..1);
+        // The clear color is all there is to see otherwise.
+        if empty_color.is_none() {
+            render_pass.set_pipeline(pipeline);
+            render_pass.set_bind_group(0, bind_group, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
     }
 
     time_span.end(ctx.command_encoder());
