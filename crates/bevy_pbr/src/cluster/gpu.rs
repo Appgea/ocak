@@ -308,6 +308,12 @@ pub struct ViewGpuClusteringBuffers {
     ///
     /// Since this buffer is small, [`StorageBuffer`] is fine to use.
     cluster_metadata_buffer: StorageBuffer<ClusterMetadata>,
+    /// The offsets and counts in the [`ViewClusterBindings`] that these buffers belong to.
+    offsets_and_counts_buffer: Option<Buffer>,
+    /// Whether the last frame may have counted something in that buffer.
+    has_counts: bool,
+    /// Whether that has to be cleared before this frame counts.
+    clear_counts: bool,
 }
 
 impl ViewGpuClusteringBuffers {
@@ -324,7 +330,29 @@ impl ViewGpuClusteringBuffers {
             scratchpad_offsets_and_counts_buffer: UninitBufferVec::new(
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
             ),
+            offsets_and_counts_buffer: None,
+            has_counts: false,
+            clear_counts: false,
         }
+    }
+
+    /// Whether the buffers of the last frame can stay for a frame of this size.
+    ///
+    /// New ones are full of zeros. These can hold the counts of the last frame, which only the
+    /// passes of a frame with clusterable objects clear.
+    fn can_stay(
+        &self,
+        bindings: &ViewClusterBindings,
+        cluster_count: usize,
+        readback_data: &ViewClusteringReadbackData,
+        has_objects: bool,
+    ) -> bool {
+        let buffer = bindings
+            .offsets_and_counts_buffer(cluster_count, readback_data.max_index_list_capacity);
+        buffer.is_some()
+            && buffer.map(Buffer::id) == self.offsets_and_counts_buffer.as_ref().map(Buffer::id)
+            && self.z_slices_buffer.len() == readback_data.z_slice_list_capacity
+            && (has_objects || !self.has_counts)
     }
 }
 
@@ -892,10 +920,6 @@ fn cluster_on_gpu(
         return;
     };
 
-    let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
-    let time_span = diagnostics.time_span(render_context.command_encoder(), "clustering");
-
     // If there are no real clusterable objects, skip the clustering passes
     // entirely. The GPU light binding may still contain dummy padding lights;
     // those aren't counted as real.
@@ -916,9 +940,12 @@ fn cluster_on_gpu(
             }
             Err(_) => error!("Failed to lock clustering readback data; not clustering."),
         }
-        time_span.end(render_context.command_encoder());
         return;
     }
+
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(render_context.command_encoder(), "clustering");
 
     // Fetch a staging buffer for us to perform readback with.
     let Ok((staging_buffer, readback_generation)) =
@@ -936,6 +963,12 @@ fn cluster_on_gpu(
 
     let command_encoder = render_context.command_encoder();
     command_encoder.push_debug_group("clustering");
+
+    if view_gpu_clustering_buffers.clear_counts
+        && let Some(buffer) = &view_gpu_clustering_buffers.offsets_and_counts_buffer
+    {
+        command_encoder.clear_buffer(buffer, 0, None);
+    }
 
     // Pass 1: Z slicing.
     run_clustering_z_slicing_pass(
@@ -1589,9 +1622,17 @@ fn upload_view_gpu_clustering_buffers(
             .z_slices_buffer
             .write_buffer(&render_device);
 
-        view_gpu_clustering_buffers
-            .cluster_metadata_buffer
-            .write_buffer(&render_device, &render_queue);
+        // The GPU changes what is in this buffer, so it is written in every frame that uses it.
+        if view_gpu_clustering_buffers.has_counts
+            || view_gpu_clustering_buffers
+                .cluster_metadata_buffer
+                .buffer()
+                .is_none()
+        {
+            view_gpu_clustering_buffers
+                .cluster_metadata_buffer
+                .write_buffer(&render_device, &render_queue);
+        }
 
         // Make sure the scratchpad buffer is nonempty, and upload it.
         if view_gpu_clustering_buffers
@@ -1658,12 +1699,13 @@ pub fn extract_clusters_for_gpu_clustering(
 /// views.
 pub(crate) fn prepare_clusters_for_gpu_clustering(
     mut commands: Commands,
-    views_query: Query<(
+    mut views_query: Query<(
         Entity,
         &MainEntity,
         &ExtractedClusterConfig,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
+        Option<(&ViewClusterBindings, &mut ViewGpuClusteringBuffers)>,
     )>,
     render_clustered_decals: Res<RenderClusteredDecals>,
     render_device: Res<RenderDevice>,
@@ -1689,16 +1731,12 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         extracted_cluster_config,
         maybe_environment_maps,
         maybe_irradiance_volumes,
-    ) in &views_query
+        maybe_last_buffers,
+    ) in &mut views_query
     {
-        // Allocate the cluster array.
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(BufferBindingType::Storage { read_only: false });
-        view_clusters_bindings.clear();
         let cluster_count = extracted_cluster_config.dimensions.x as usize
             * extracted_cluster_config.dimensions.y as usize
             * extracted_cluster_config.dimensions.z as usize;
-        view_clusters_bindings.reserve_clusters(cluster_count);
 
         all_view_main_entities.insert(*view_main_entity);
 
@@ -1716,8 +1754,6 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             warn!("Failed to acquire lock for view clustering buffer size data; skipping buffer creation for view: {}", view_entity.to_bits());
             continue;
         };
-
-        let mut view_gpu_clustering_buffers = ViewGpuClusteringBuffers::new();
 
         // Count the number of each type of clusterable object that we have.
         let clustered_light_count = gpu_clustered_lights_storage.data.len() as u32;
@@ -1766,6 +1802,33 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             cluster_metadata.clustered_light_count = 0;
             cluster_metadata.index_list_capacity = 0;
         }
+
+        // Most frames can use the buffers of the last one.
+        let has_objects = !all_real_clusterable_object_counts_zero;
+        if let Some((view_clusters_bindings, mut view_gpu_clustering_buffers)) = maybe_last_buffers
+            && view_gpu_clustering_buffers.can_stay(
+                view_clusters_bindings,
+                cluster_count,
+                &view_clustering_buffer_size_data,
+                has_objects,
+            )
+        {
+            *view_gpu_clustering_buffers
+                .cluster_metadata_buffer
+                .get_mut() = cluster_metadata;
+            view_gpu_clustering_buffers.clear_counts = view_gpu_clustering_buffers.has_counts;
+            view_gpu_clustering_buffers.has_counts = has_objects;
+            continue;
+        }
+
+        // Allocate the cluster array.
+        let mut view_clusters_bindings =
+            ViewClusterBindings::new(BufferBindingType::Storage { read_only: false });
+        view_clusters_bindings.clear();
+        view_clusters_bindings.reserve_clusters(cluster_count);
+
+        let mut view_gpu_clustering_buffers = ViewGpuClusteringBuffers::new();
+        view_gpu_clustering_buffers.has_counts = has_objects;
         *view_gpu_clustering_buffers
             .cluster_metadata_buffer
             .get_mut() = cluster_metadata;
@@ -1784,6 +1847,12 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         view_clusters_bindings
             .reserve_indices(view_clustering_buffer_size_data.max_index_list_capacity);
         view_clusters_bindings.write_buffers(render_device, &render_queue);
+        view_gpu_clustering_buffers.offsets_and_counts_buffer = view_clusters_bindings
+            .offsets_and_counts_buffer(
+                cluster_count,
+                view_clustering_buffer_size_data.max_index_list_capacity,
+            )
+            .cloned();
 
         // Allocate scratchpad offsets and counts.
         view_gpu_clustering_buffers

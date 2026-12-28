@@ -1,7 +1,7 @@
-use super::RenderQueue;
+use super::{kept::Kept, RenderQueue};
 use crate::render_resource::{
     BindGroup, BindGroupLayout, Buffer, ComputePipeline, RawMeshPipelineDescriptor,
-    RawRenderPipelineDescriptor, RenderPipeline, Sampler, Texture,
+    RawRenderPipelineDescriptor, RenderPipeline, Sampler, Texture, TextureView,
 };
 use crate::renderer::wgpu_wrapper;
 use bevy_ecs::resource::Resource;
@@ -19,6 +19,7 @@ wgpu_wrapper! {
 #[derive(Resource, Clone)]
 pub struct RenderDevice {
     device: WgpuDevice,
+    kept: Kept,
 }
 
 impl From<wgpu::Device> for RenderDevice {
@@ -31,6 +32,7 @@ impl RenderDevice {
     pub fn new(device: wgpu::Device) -> Self {
         Self {
             device: WgpuDevice::new(device),
+            kept: Kept::default(),
         }
     }
 
@@ -150,19 +152,39 @@ impl RenderDevice {
     }
 
     /// Creates a new [`BindGroup`](wgpu::BindGroup).
-    #[inline]
+    ///
+    /// If one with the same layout and the same entries was asked for in the last frames, that one is
+    /// returned instead.
     pub fn create_bind_group<'a>(
         &self,
         label: impl Into<wgpu::Label<'a>>,
         layout: &'a BindGroupLayout,
         entries: &'a [BindGroupEntry<'a>],
     ) -> BindGroup {
-        let wgpu_bind_group = self.device.create_bind_group(&BindGroupDescriptor {
-            label: label.into(),
-            layout,
-            entries,
-        });
-        BindGroup::from(wgpu_bind_group)
+        self.kept.bind_group(layout, entries, || {
+            BindGroup::from(self.device.create_bind_group(&BindGroupDescriptor {
+                label: label.into(),
+                layout,
+                entries,
+            }))
+        })
+    }
+
+    /// Returns a view of `texture`, for systems that need the same one in every frame.
+    ///
+    /// Unlike [`Texture::create_view`] this returns the view of an earlier call with the same
+    /// `descriptor`, if that was in the last frames. So the bind groups with this view can stay too.
+    pub fn texture_view(
+        &self,
+        texture: &Texture,
+        descriptor: &wgpu::TextureViewDescriptor,
+    ) -> TextureView {
+        self.kept.view(texture, descriptor)
+    }
+
+    /// Drops the bind groups and texture views that nobody asked for in the last frames.
+    pub(super) fn end_frame(&self) {
+        self.kept.end_frame();
     }
 
     /// Creates a [`BindGroupLayout`](wgpu::BindGroupLayout).

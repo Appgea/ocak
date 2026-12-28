@@ -12,8 +12,8 @@ use bevy_light::{
 use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
-        BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
-        ShaderType, StorageBuffer, UniformBuffer,
+        BindingResource, Buffer, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec,
+        ShaderSize, ShaderType, StorageBuffer, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -796,6 +796,24 @@ impl ViewClusterBindings {
                 clusterable_object_index_lists.write_buffer(render_device, render_queue);
                 cluster_offsets_and_counts.write_buffer(render_device, render_queue);
             }
+        }
+    }
+
+    /// The buffer that the clustering on the GPU counts in, if there is one for `clusters` clusters
+    /// and `indices` indices.
+    pub(crate) fn offsets_and_counts_buffer(
+        &self,
+        clusters: usize,
+        indices: usize,
+    ) -> Option<&Buffer> {
+        match &self.buffers {
+            ViewClusterBuffers::Storage {
+                cluster_offsets_and_counts,
+                ..
+            } if (self.n_offsets, self.n_indices) == (clusters, indices) => {
+                cluster_offsets_and_counts.buffer()
+            }
+            _ => None,
         }
     }
 

@@ -490,6 +490,9 @@ type WithAnyPrepass = Or<(
     With<DeferredPrepass>,
 )>;
 
+/// The views that draw something before the main pass.
+type WithEarlyPass = Or<(WithAnyPrepass, With<ShadowView>)>;
+
 impl Plugin for GpuMeshPreprocessPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "mesh_preprocess.wesl");
@@ -1143,7 +1146,7 @@ pub fn late_gpu_preprocess(
 /// The early prepass is the prepass that draws objects that were visible in the
 /// previous frame.
 pub fn early_prepass_build_indirect_parameters(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<&ExtractedView, WithEarlyPass>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -1153,7 +1156,7 @@ pub fn early_prepass_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        &[current_view.into_inner().retained_view_entity],
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1170,7 +1173,7 @@ pub fn early_prepass_build_indirect_parameters(
 /// the previous frame but became visible this frame (disocclusions). It'll be
 /// skipped if occlusion culling is disabled.
 pub fn late_prepass_build_indirect_parameters(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<&ExtractedView, (WithEarlyPass, With<OcclusionCulling>)>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -1180,7 +1183,7 @@ pub fn late_prepass_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        &[current_view.into_inner().retained_view_entity],
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1204,7 +1207,7 @@ pub fn main_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        &[current_view.into_inner().retained_view_entity],
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1216,9 +1219,11 @@ pub fn main_build_indirect_parameters(
 
 /// Shared logic common to all render graph systems that build indirect
 /// parameters for multi-draw indirect calls.
+///
+/// All `views` that will be drawn next go into one compute pass.
 pub(crate) fn run_build_indirect_parameters(
     ctx: &mut RenderContext,
-    retained_view_entity: RetainedViewEntity,
+    views: &[RetainedViewEntity],
     build_indirect_params_bind_groups: Option<&BuildIndirectParametersBindGroups>,
     pipeline_cache: &PipelineCache,
     indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
@@ -1232,18 +1237,13 @@ pub(crate) fn run_build_indirect_parameters(
     let Some(indirect_parameters_buffers) = indirect_parameters_buffers else {
         return;
     };
-    let Some(view_build_indirect_parameters_uniform_indices) =
-        build_indirect_parameters_uniform_indices.get(&retained_view_entity)
-    else {
+    let views: SmallVec<[_; 4]> = views
+        .iter()
+        .filter_map(|view| build_indirect_parameters_uniform_indices.get(view))
+        .collect();
+    if views.is_empty() {
         return;
-    };
-
-    let command_encoder = ctx.command_encoder();
-
-    let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
+    }
 
     // Fetch the pipeline.
     let (
@@ -1280,6 +1280,13 @@ pub(crate) fn run_build_indirect_parameters(
         return;
     };
 
+    let command_encoder = ctx.command_encoder();
+
+    let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+
     // Loop over each phase. As each has as separate set of buffers, we need to
     // build indirect parameters individually for each phase.
     for (phase_type_id, phase_build_indirect_params_bind_groups) in
@@ -1290,11 +1297,13 @@ pub(crate) fn run_build_indirect_parameters(
         else {
             continue;
         };
-        let Some(build_indirect_parameters_uniform_index) =
-            view_build_indirect_parameters_uniform_indices.get(phase_type_id)
-        else {
+        let views_in_phase: SmallVec<[_; 4]> = views
+            .iter()
+            .filter_map(|view| view.get(phase_type_id))
+            .collect();
+        if views_in_phase.is_empty() {
             continue;
-        };
+        }
 
         // Build indexed indirect parameters.
         if let (
@@ -1316,7 +1325,7 @@ pub(crate) fn run_build_indirect_parameters(
             compute_pass.set_pipeline(build_indexed_indirect_params_pipeline);
 
             for indexed_build_indirect_parameters_metadata in
-                &build_indirect_parameters_uniform_index.indexed
+                views_in_phase.iter().flat_map(|view| &view.indexed)
             {
                 compute_pass.set_bind_group(
                     0,
@@ -1352,7 +1361,7 @@ pub(crate) fn run_build_indirect_parameters(
             compute_pass.set_pipeline(build_non_indexed_indirect_params_pipeline);
 
             for non_indexed_build_indirect_parameters_metadata in
-                &build_indirect_parameters_uniform_index.non_indexed
+                views_in_phase.iter().flat_map(|view| &view.non_indexed)
             {
                 compute_pass.set_bind_group(
                     0,

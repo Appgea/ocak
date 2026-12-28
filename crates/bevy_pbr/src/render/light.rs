@@ -72,6 +72,7 @@ use bevy_transform::{components::GlobalTransform, prelude::Transform};
 use bevy_utils::default;
 use core::{any::TypeId, hash::Hash, iter, mem, ops::Range};
 use decal::clustered::RenderClusteredDecals;
+use smallvec::SmallVec;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 use tracing::{error, warn};
@@ -1555,35 +1556,35 @@ pub fn prepare_lights(
         },
     );
 
-    let point_light_depth_texture_view =
-        point_light_depth_texture
-            .texture
-            .create_view(&TextureViewDescriptor {
-                label: Some("point_light_shadow_map_array_texture_view"),
-                format: None,
-                // NOTE: iOS Simulator is missing CubeArray support so we use Cube instead.
-                // See https://github.com/bevyengine/bevy/pull/12052 - remove if support is added.
-                #[cfg(all(
-                    not(target_abi = "sim"),
-                    any(
-                        not(feature = "webgl"),
-                        not(target_arch = "wasm32"),
-                        feature = "webgpu"
-                    )
-                ))]
-                dimension: Some(TextureViewDimension::CubeArray),
-                #[cfg(any(
-                    target_abi = "sim",
-                    all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu"))
-                ))]
-                dimension: Some(TextureViewDimension::Cube),
-                usage: None,
-                aspect: TextureAspect::DepthOnly,
-                base_mip_level: 0,
-                mip_level_count: None,
-                base_array_layer: 0,
-                array_layer_count: None,
-            });
+    let point_light_depth_texture_view = render_device.texture_view(
+        &point_light_depth_texture.texture,
+        &TextureViewDescriptor {
+            label: Some("point_light_shadow_map_array_texture_view"),
+            format: None,
+            // NOTE: iOS Simulator is missing CubeArray support so we use Cube instead.
+            // See https://github.com/bevyengine/bevy/pull/12052 - remove if support is added.
+            #[cfg(all(
+                not(target_abi = "sim"),
+                any(
+                    not(feature = "webgl"),
+                    not(target_arch = "wasm32"),
+                    feature = "webgpu"
+                )
+            ))]
+            dimension: Some(TextureViewDimension::CubeArray),
+            #[cfg(any(
+                target_abi = "sim",
+                all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu"))
+            ))]
+            dimension: Some(TextureViewDimension::Cube),
+            usage: None,
+            aspect: TextureAspect::DepthOnly,
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+        },
+    );
 
     let directional_light_depth_texture = texture_cache.get(
         &render_device,
@@ -1604,27 +1605,27 @@ pub fn prepare_lights(
         },
     );
 
-    let directional_light_depth_texture_view =
-        directional_light_depth_texture
-            .texture
-            .create_view(&TextureViewDescriptor {
-                label: Some("directional_light_shadow_map_array_texture_view"),
-                format: None,
-                #[cfg(any(
-                    not(feature = "webgl"),
-                    not(target_arch = "wasm32"),
-                    feature = "webgpu"
-                ))]
-                dimension: Some(TextureViewDimension::D2Array),
-                #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-                dimension: Some(TextureViewDimension::D2),
-                usage: None,
-                aspect: TextureAspect::DepthOnly,
-                base_mip_level: 0,
-                mip_level_count: None,
-                base_array_layer: 0,
-                array_layer_count: None,
-            });
+    let directional_light_depth_texture_view = render_device.texture_view(
+        &directional_light_depth_texture.texture,
+        &TextureViewDescriptor {
+            label: Some("directional_light_shadow_map_array_texture_view"),
+            format: None,
+            #[cfg(any(
+                not(feature = "webgl"),
+                not(target_arch = "wasm32"),
+                feature = "webgpu"
+            ))]
+            dimension: Some(TextureViewDimension::D2Array),
+            #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
+            dimension: Some(TextureViewDimension::D2),
+            usage: None,
+            aspect: TextureAspect::DepthOnly,
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+        },
+    );
 
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
@@ -2007,20 +2008,20 @@ pub fn prepare_lights(
                         far_bound: *bound,
                     };
 
-                let depth_texture_view =
-                    directional_light_depth_texture
-                        .texture
-                        .create_view(&TextureViewDescriptor {
-                            label: Some("directional_light_shadow_map_array_texture_view"),
-                            format: None,
-                            dimension: Some(TextureViewDimension::D2),
-                            usage: None,
-                            aspect: TextureAspect::All,
-                            base_mip_level: 0,
-                            mip_level_count: None,
-                            base_array_layer: directional_depth_texture_array_index,
-                            array_layer_count: Some(1u32),
-                        });
+                let depth_texture_view = render_device.texture_view(
+                    &directional_light_depth_texture.texture,
+                    &TextureViewDescriptor {
+                        label: Some("directional_light_shadow_map_array_texture_view"),
+                        format: None,
+                        dimension: Some(TextureViewDimension::D2),
+                        usage: None,
+                        aspect: TextureAspect::All,
+                        base_mip_level: 0,
+                        mip_level_count: None,
+                        base_array_layer: directional_depth_texture_array_index,
+                        array_layer_count: Some(1u32),
+                    },
+                );
 
                 // NOTE: For point and spotlights, we reuse the same depth attachment for all views.
                 // However, for directional lights, we want a new depth attachment for each view,
@@ -3017,54 +3018,75 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
     mut ctx: RenderContext,
 ) {
-    let view_lights = view.into_inner();
+    // The late pass draws what occlusion culling held back, so without it there is nothing to do.
+    let view_lights: SmallVec<[_; MAX_CASCADES_PER_LIGHT]> = view
+        .into_inner()
+        .lights
+        .iter()
+        .filter_map(|&view_light_entity| {
+            let view_light = view_light_query.get(view_light_entity).ok()?;
+            let (_, _, occlusion_culling, ..) = view_light;
+            (occlusion_culling || !IS_LATE).then_some((view_light_entity, view_light))
+        })
+        .collect();
+    if view_lights.is_empty() {
+        return;
+    }
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
 
-    for view_light_entity in view_lights.lights.iter().copied() {
-        let Ok((
-            view_light,
-            extracted_light_view,
-            occlusion_culling,
-            has_preprocess_bind_groups,
-            has_skip_gpu_preprocess,
-            has_no_indirect_drawing,
-        )) = view_light_query.get(view_light_entity)
-        else {
-            continue;
-        };
-
-        // Make sure to build indirect parameters here, as the normal
-        // `*_prepass_build_indirect_parameters` functions only run for root
-        // views, and this shadow view isn't a root view.
-        if has_preprocess_bind_groups
-            && !has_skip_gpu_preprocess
-            && !has_no_indirect_drawing
-            && let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
-                (&preprocess_pipelines, &build_indirect_parameters_metadata)
-        {
-            run_build_indirect_parameters(
-                &mut ctx,
-                extracted_light_view.retained_view_entity,
-                build_indirect_params_bind_groups.as_deref(),
-                &pipeline_cache,
-                indirect_parameters_buffers.as_deref(),
-                build_indirect_parameters_metadata,
-                if IS_LATE {
-                    &preprocess_pipelines.late_phase
-                } else {
-                    &preprocess_pipelines.early_phase
+    // Make sure to build indirect parameters here, as the normal
+    // `*_prepass_build_indirect_parameters` functions only run for root
+    // views, and these shadow views aren't root views.
+    if let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
+        (&preprocess_pipelines, &build_indirect_parameters_metadata)
+    {
+        let indirectly_drawn: SmallVec<[_; MAX_CASCADES_PER_LIGHT]> = view_lights
+            .iter()
+            .filter_map(
+                |(
+                    _,
+                    (
+                        _,
+                        extracted_light_view,
+                        _,
+                        has_preprocess_bind_groups,
+                        has_skip_gpu_preprocess,
+                        has_no_indirect_drawing,
+                    ),
+                )| {
+                    (*has_preprocess_bind_groups
+                        && !has_skip_gpu_preprocess
+                        && !has_no_indirect_drawing)
+                        .then_some(extracted_light_view.retained_view_entity)
                 },
-                if IS_LATE {
-                    "late_view_shadow_indirect_parameters_building"
-                } else {
-                    "early_view_shadow_indirect_parameters_building"
-                },
-            );
-        }
+            )
+            .collect();
+        run_build_indirect_parameters(
+            &mut ctx,
+            &indirectly_drawn,
+            build_indirect_params_bind_groups.as_deref(),
+            &pipeline_cache,
+            indirect_parameters_buffers.as_deref(),
+            build_indirect_parameters_metadata,
+            if IS_LATE {
+                &preprocess_pipelines.late_phase
+            } else {
+                &preprocess_pipelines.early_phase
+            },
+            if IS_LATE {
+                "late_view_shadow_indirect_parameters_building"
+            } else {
+                "early_view_shadow_indirect_parameters_building"
+            },
+        );
+    }
 
+    for (view_light_entity, (view_light, extracted_light_view, occlusion_culling, ..)) in
+        view_lights
+    {
         // Draw the shadow map.
         view_shadow_pass::<IS_LATE>(
             view_light_entity,

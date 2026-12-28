@@ -1,8 +1,8 @@
-use core::{marker::PhantomData, num::NonZero};
+use core::marker::PhantomData;
 
 use crate::{
     render_resource::{make_buffer_label, Buffer},
-    renderer::{RenderDevice, RenderQueue},
+    renderer::{BufferWrite, RenderDevice, RenderQueue},
 };
 use encase::{
     internal::{AlignmentValue, BufferMut, WriteInto},
@@ -301,14 +301,9 @@ impl<T: ShaderType> DynamicUniformBuffer<T> {
         }
 
         if let Some(buffer) = self.buffer.as_deref() {
-            let buffer_view =
-                queue.write_buffer_with(buffer, 0, NonZero::<u64>::new(buffer.size())?)?;
             Some(DynamicUniformBufferWriter {
                 buffer: encase::DynamicUniformBuffer::new_with_alignment(
-                    QueueWriteBufferViewWrapper {
-                        capacity: capacity as usize,
-                        buffer_view,
-                    },
+                    BufferWriteWrapper(queue.write_later(buffer, capacity as usize)),
                     alignment.get(),
                 ),
                 _marker: PhantomData,
@@ -359,7 +354,7 @@ impl<T: ShaderType + WriteInto> DynamicUniformBuffer<T> {
 ///
 /// For more information, see [`DynamicUniformBuffer::get_writer`].
 pub struct DynamicUniformBufferWriter<T> {
-    buffer: encase::DynamicUniformBuffer<QueueWriteBufferViewWrapper>,
+    buffer: encase::DynamicUniformBuffer<BufferWriteWrapper>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -369,33 +364,23 @@ impl<T: ShaderType + WriteInto> DynamicUniformBufferWriter<T> {
     }
 }
 
-/// A wrapper to work around the orphan rule so that [`wgpu::QueueWriteBufferView`] can implement
-/// [`BufferMut`].
-struct QueueWriteBufferViewWrapper {
-    buffer_view: wgpu::QueueWriteBufferView,
-    // Must be kept separately and cannot be retrieved from buffer_view, as the read-only access will
-    // invoke a panic.
-    capacity: usize,
-}
+/// The bytes of a buffer, as a [`BufferMut`].
+struct BufferWriteWrapper(BufferWrite);
 
-impl BufferMut for QueueWriteBufferViewWrapper {
+impl BufferMut for BufferWriteWrapper {
     #[inline]
     fn capacity(&self) -> usize {
-        self.capacity
+        self.0.bytes.len()
     }
 
     #[inline]
     fn write<const N: usize>(&mut self, offset: usize, val: &[u8; N]) {
-        self.buffer_view
-            .slice(offset..offset + val.len())
-            .copy_from_slice(val);
+        self.0.bytes[offset..offset + val.len()].copy_from_slice(val);
     }
 
     #[inline]
     fn write_slice(&mut self, offset: usize, val: &[u8]) {
-        self.buffer_view
-            .slice(offset..offset + val.len())
-            .copy_from_slice(val);
+        self.0.bytes[offset..offset + val.len()].copy_from_slice(val);
     }
 }
 

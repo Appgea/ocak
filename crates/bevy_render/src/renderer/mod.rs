@@ -1,9 +1,13 @@
+mod kept;
+mod queue;
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
 mod render_context;
 mod render_device;
 mod wgpu_wrapper;
 
+pub(crate) use queue::BufferWrite;
+pub use queue::RenderQueue;
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
@@ -26,7 +30,7 @@ use bevy_render::camera::ExtractedCamera;
 use bevy_window::RawHandleWrapperHolder;
 use wgpu::{
     Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance, InstanceFlags,
-    PowerPreference, Queue, RequestAdapterOptions, Trace,
+    PowerPreference, RequestAdapterOptions, Trace,
 };
 
 /// Schedule label for the root render graph schedule. This schedule runs once per frame
@@ -91,8 +95,31 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    // The first submission after the GPU has finished an earlier one cleans up after that one: command
+    // pools, bind groups, staging buffers. This takes about as long as the submission itself, which
+    // everything else waits for, so another thread does it while the next frame is recorded.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let render_device = world.resource::<RenderDevice>().clone();
+        bevy_tasks::ComputeTaskPool::get()
+            .spawn(async move {
+                // A lost device shows in the submission too.
+                let _ = render_device.poll(wgpu::PollType::Poll);
+            })
+            .detach();
+    }
+
     world.run_schedule(RenderGraph);
 
+    // Every submission costs the driver time, so there is no second one without work for it. If the
+    // render graph submitted nothing, an empty one still has to hand on what was written to the queue
+    // and to look for finished readbacks.
+    let submitted = world
+        .get_resource_mut::<PendingCommandBuffers>()
+        .is_some_and(|mut pending| pending.take_submitted());
+    if !submitted
+        || crate::view::screenshot::has_screenshot_commands(world)
+        || crate::gpu_readback::has_readback_commands(world)
     {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
@@ -135,13 +162,11 @@ pub fn render_system(
     }
 
     crate::view::screenshot::collect_screenshots(world);
+
+    world.resource::<RenderDevice>().end_frame();
 }
 
 wgpu_wrapper! {
-    /// This queue is used to enqueue tasks for the GPU to execute asynchronously.
-    #[derive(Resource, Clone)]
-    pub struct RenderQueue(Queue);
-
     /// The handle to the physical device being used for rendering.
     /// See [`Adapter`] for more info.
     #[derive(Resource, Clone, Debug)]
@@ -477,9 +502,12 @@ pub async fn initialize_renderer(
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
 
+    let device = RenderDevice::from(device);
+    let queue = RenderQueue::new(queue).gather_writes(&device);
+
     RenderResources(
-        RenderDevice::from(device),
-        RenderQueue::new(queue),
+        device,
+        queue,
         RenderAdapterInfo::new(adapter_info),
         RenderAdapter::new(adapter),
         RenderInstance::new(instance),
