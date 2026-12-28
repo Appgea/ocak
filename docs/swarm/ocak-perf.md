@@ -141,6 +141,12 @@ cargo build --release --example many_cubes --example many_lights --example many_
 .\target\release\examples\many_cubes.exe --bench --instance-count 120000 --shadows --rotate-cubes
 ```
 
+To compare two builds, keep both programs. This runs them in the order old, new, new, old and prints times and processor cycles:
+
+```powershell
+python tools\bench_pair.py old\many_shadows.exe new\many_shadows.exe 2 -- --count 300
+```
+
 ![A town of 100,000 objects under one sun](shots/ocak-perf-many_shadows.png)
 
 Open: on the AMD chip one shadow map of 2048 with only the ground in it costs 0.5 ms, two cost 2.4, three 3.4 and four 4.2 to 4.4 (`many_shadows --bench --count 1 --cascades N`). So a map that is one layer of several costs about twice as much as a map alone. The cause is probably that this driver clears one layer of an array the slow way. Not tried yet: one pass that clears all layers together.
