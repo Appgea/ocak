@@ -1,10 +1,13 @@
 //! Finds out what can throw a shadow of a [`DirectionalLight`] on something that a camera sees.
 //!
 //! A cascade is a square around its part of the view, large enough for every direction that the camera may turn to.
-//! More than half of what lies in the square throws its shadow beside the view, and need not be drawn.
+//! More than half of what lies in the square throws its shadow beside the view, and need not be drawn. And what is
+//! drawn, such as the ground, need not fill all of the shadow map.
+
+use core::f32::consts::SQRT_2;
 
 use bevy_camera::Projection;
-use bevy_math::{Affine3A, Vec3A};
+use bevy_math::{Affine3A, Mat4, URect, Vec2, Vec3A};
 use bevy_shape::HalfSpace;
 use bevy_transform::components::GlobalTransform;
 use smallvec::SmallVec;
@@ -55,17 +58,13 @@ pub(crate) fn planes_around_casters(
     if light.soft_shadow_size.is_some() {
         return None;
     }
-    let far = *config.bounds.get(number)?;
-    let near = if number > 0 {
-        (1.0 - config.overlap_proportion) * config.bounds[number - 1]
-    } else {
-        // What is nearer than the shadows should begin still looks for them in the first cascade.
-        match projection {
-            Projection::Perspective(_) => 0.0,
-            Projection::Orthographic(projection) => projection.near.min(config.minimum_distance),
-            Projection::Custom(_) => return None,
-        }
+    // What is nearer than the shadows should begin still looks for them in the first cascade.
+    let first_near = match projection {
+        Projection::Perspective(_) => 0.0,
+        Projection::Orthographic(projection) => projection.near.min(config.minimum_distance),
+        Projection::Custom(_) => return None,
     };
+    let (near, far) = near_and_far(config, number, first_near)?;
 
     // Seen from the camera the numbers are small, so there they are more exact.
     let Affine3A {
@@ -76,12 +75,14 @@ pub(crate) fn planes_around_casters(
         .get_frustum_corners(-near, -far)
         .map(|corner| rotation * corner);
 
-    // How far from the fragment the shader looks for its shadow: the filters use up to five texels, and one of them
-    // a bit more than a centimeter.
-    let margin = (light.shadow_normal_bias.abs() + 6.0) * cascade.texel_size
-        + light.shadow_depth_bias.abs()
-        + 0.02
-        + 1e-5 * camera.abs().max_element();
+    // The shader gets the bias with a factor for the worst case, which is a diagonal.
+    let normal_bias = light.shadow_normal_bias * SQRT_2;
+    let margin = reach_of_shader(
+        normal_bias,
+        light.shadow_depth_bias,
+        cascade.texel_size,
+        camera,
+    );
     let to_light = light_transform.rotation() * Vec3A::Z;
     let mut planes = planes_around(&corners, to_light, margin);
     for plane in &mut planes {
@@ -89,6 +90,91 @@ pub(crate) fn planes_around_casters(
         *plane = HalfSpace::new(normal.extend(plane.d() - normal.dot(camera)));
     }
     Some(planes)
+}
+
+/// Returns the part of the shadow map of a cascade, in texels, in which the shader can look for shadows on what the
+/// camera sees. Nothing outside of it needs to be drawn. `None` if that is not known, then the whole map counts.
+///
+/// This is not for lights with soft shadows. The biases are those that the shader gets.
+pub fn seen_part_of_shadow_map(
+    clip_from_view: &Mat4,
+    camera_transform: &GlobalTransform,
+    config: &CascadeShadowConfig,
+    number: usize,
+    cascade: &Cascade,
+    normal_bias: f32,
+    depth_bias: f32,
+    map_size: u32,
+) -> Option<URect> {
+    let [x, y, z, w] = [
+        clip_from_view.x_axis,
+        clip_from_view.y_axis,
+        clip_from_view.z_axis,
+        clip_from_view.w_axis,
+    ];
+    if [x.y, x.w, y.x, y.w] != [0.0; 4] {
+        return None;
+    }
+    let first_near = match (z.w, w.w) {
+        (-1.0, 0.0) => 0.0,
+        // The near end has the depth one.
+        (0.0, 1.0) if x.z == 0.0 && y.z == 0.0 => ((w.z - 1.0) / z.z).min(config.minimum_distance),
+        _ => return None,
+    };
+    let (near, far) = near_and_far(config, number, first_near)?;
+
+    let camera = camera_transform.translation_vec3a();
+    // The map can be smaller than the cascade was made for.
+    let texel = 2.0 / (cascade.clip_from_cascade.x_axis.x * map_size as f32);
+    let margin = reach_of_shader(
+        normal_bias,
+        depth_bias,
+        texel.max(cascade.texel_size),
+        camera,
+    ) / texel;
+    let (mut from, mut to) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+    for depth in [-near, -far] {
+        let scale = z.w * depth + w.w;
+        for (side, height) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            let corner = Vec3A::new(
+                (side * scale - z.x * depth - w.x) / x.x,
+                (height * scale - z.y * depth - w.y) / y.y,
+                depth,
+            );
+            let corner = camera_transform.affine().transform_point3a(corner);
+            let place = cascade.clip_from_world.project_point3a(corner);
+            let place = Vec2::new(0.5 + 0.5 * place.x, 0.5 - 0.5 * place.y) * map_size as f32;
+            from = from.min(place);
+            to = to.max(place);
+        }
+    }
+    if !(from.is_finite() && to.is_finite() && margin.is_finite()) {
+        return None;
+    }
+    let end = Vec2::splat(map_size as f32);
+    let from = (from - margin).floor().clamp(Vec2::ZERO, end);
+    let to = (to + margin).ceil().clamp(from, end);
+    Some(URect::from_corners(from.as_uvec2(), to.as_uvec2()))
+}
+
+/// Where the part of the view for a cascade begins and ends. Neighbors overlap.
+fn near_and_far(
+    config: &CascadeShadowConfig,
+    number: usize,
+    first_near: f32,
+) -> Option<(f32, f32)> {
+    let far = *config.bounds.get(number)?;
+    let near = match number {
+        0 => first_near,
+        _ => (1.0 - config.overlap_proportion) * config.bounds[number - 1],
+    };
+    Some((near, far))
+}
+
+/// How far from a fragment the shader looks for its shadow: the filters use up to five texels, and one of them a bit
+/// more than a centimeter.
+fn reach_of_shader(normal_bias: f32, depth_bias: f32, texel: f32, camera: Vec3A) -> f32 {
+    (normal_bias.abs() + 6.0) * texel + depth_bias.abs() + 0.02 + 1e-5 * camera.abs().max_element()
 }
 
 /// Returns planes around the space that `corners` cover when they are drawn out toward the light without end.
@@ -136,7 +222,9 @@ fn planes_around(corners: &[Vec3A; 8], to_light: Vec3A, margin: f32) -> SmallVec
 #[cfg(test)]
 mod tests {
     use bevy_camera::{CameraProjection, OrthographicProjection, PerspectiveProjection};
-    use bevy_math::{Mat3A, Quat, Rect, Vec3};
+    use bevy_math::{Mat3A, Quat, Rect, Vec3, Vec3Swizzles};
+
+    use crate::cascade::calculate_cascade;
 
     use super::*;
 
@@ -318,5 +406,93 @@ mod tests {
         assert!(!holds(0, 0.0, -9.0, -5.0));
         assert!(holds(0, 0.0, 9.0, -10.0) && !holds(0, 0.0, 9.0, -10.7));
         assert!(!holds(1, 0.0, 9.0, -7.3) && holds(1, 0.0, 9.0, -8.0));
+    }
+
+    #[test]
+    fn the_shader_reads_only_the_seen_part() {
+        let mut random = Random(5);
+        let (mut part_of_maps, mut maps) = (0.0, 0.0);
+        for _ in 0..1000 {
+            let projection = if random.part() < 0.7 {
+                Projection::Perspective(PerspectiveProjection {
+                    fov: random.between(0.2, 2.0),
+                    aspect_ratio: random.between(0.4, 2.5),
+                    ..Default::default()
+                })
+            } else {
+                let half = Vec3::new(random.between(1.0, 40.0), random.between(1.0, 40.0), 0.0);
+                Projection::Orthographic(OrthographicProjection {
+                    near: random.between(-20.0, 1.0),
+                    area: Rect::from_corners(-half.truncate(), half.truncate()),
+                    ..OrthographicProjection::default_3d()
+                })
+            };
+            let turn = |to: Vec3A| Quat::from_rotation_arc(Vec3::Z, Vec3::from(to));
+            let camera = GlobalTransform::from(
+                bevy_transform::components::Transform::from_translation(
+                    (random.direction() * random.between(0.0, 3000.0)).into(),
+                )
+                .with_rotation(turn(random.direction())),
+            );
+            let to_light = random.direction();
+            let world_from_light = Mat4::from_quat(turn(to_light));
+            let config = CascadeShadowConfig {
+                bounds: vec![
+                    random.between(3.0, 20.0),
+                    50.0,
+                    random.between(100.0, 400.0),
+                ],
+                overlap_proportion: 0.2,
+                minimum_distance: 0.1,
+            };
+            let number = (random.part() * 3.0) as usize;
+            let nearest = match &projection {
+                Projection::Orthographic(projection) => projection.near.min(0.1),
+                _ => 0.0,
+            };
+            let (near, far) = near_and_far(&config, number, nearest).unwrap();
+            let size = 512 << (random.part() * 4.0) as u32;
+            let cascade = calculate_cascade(
+                projection.get_frustum_corners(-near.max(0.1), -far),
+                size as f32,
+                world_from_light,
+                world_from_light.inverse() * camera.to_matrix(),
+            );
+            let (normal_bias, depth_bias) = (random.between(0.0, 5.0), random.between(0.0, 0.1));
+            let part = seen_part_of_shadow_map(
+                &projection.get_clip_from_view(),
+                &camera,
+                &config,
+                number,
+                &cascade,
+                normal_bias,
+                depth_bias,
+                size,
+            )
+            .unwrap();
+            assert!(part.max.max_element() <= size);
+            part_of_maps += part.size().as_vec2().element_product() / (size * size) as f32;
+            maps += 1.0;
+
+            let corners = projection
+                .get_frustum_corners(-near, -far)
+                .map(|corner| camera.affine().transform_point3a(corner));
+            for _ in 0..100 {
+                let place = [(); 3].map(|_| random.between(-0.1, 1.1).clamp(0.0, 1.0));
+                let seen = inside(&corners, place)
+                    + random.direction() * normal_bias * cascade.texel_size
+                    + to_light * depth_bias;
+                let on_map = cascade.clip_from_world.project_point3a(seen).xy();
+                let on_map = (on_map * Vec2::new(0.5, -0.5) + 0.5) * size as f32;
+                let filter = Vec2::new(random.between(-5.0, 5.0), random.between(-5.0, 5.0));
+                let read = (on_map + filter).clamp(Vec2::ZERO, Vec2::splat(size as f32));
+                assert!(
+                    read.cmpge(part.min.as_vec2()).all() && read.cmple(part.max.as_vec2()).all(),
+                    "{read} is not in {part:?} of {size}, {projection:?}"
+                );
+            }
+        }
+        // The point of it all is that something is left out.
+        assert!(part_of_maps < 0.8 * maps, "{part_of_maps} of {maps}");
     }
 }

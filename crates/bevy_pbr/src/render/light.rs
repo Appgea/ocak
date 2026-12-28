@@ -23,16 +23,16 @@ use bevy_light::cascade::Cascade;
 use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectType};
 use bevy_light::SunDisk;
 use bevy_light::{
-    spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
-    Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
-    PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
+    seen_part_of_shadow_map, spot_light_clip_from_view, spot_light_world_from_view, AmbientLight,
+    CascadeShadowConfig, Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight,
+    PointLight, PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
 };
 use bevy_log::warn_once;
 use bevy_material::{
     key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     MaterialProperties,
 };
-use bevy_math::{ops, proj, Mat4, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
+use bevy_math::{ops, proj, Mat4, URect, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
 use bevy_mesh::{Mesh3d, MeshVertexBufferLayoutRef};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
@@ -1018,6 +1018,8 @@ pub struct PointAndSpotLightViewEntities(Vec<Entity>);
 pub struct ShadowView {
     pub depth_attachment: DepthStencilViewAttachment,
     pub pass_name: String,
+    /// The part of the shadow map that can be read, in texels. `None` means all of it.
+    pub seen_part: Option<URect>,
 }
 
 #[derive(Component)]
@@ -2036,6 +2038,20 @@ pub fn prepare_lights(
 
                 directional_depth_texture_array_index += 1;
 
+                let seen_part = match light.soft_shadow_size {
+                    Some(_) => None,
+                    None => seen_part_of_shadow_map(
+                        &extracted_view.clip_from_view,
+                        &extracted_view.world_from_view,
+                        &light.cascade_shadow_config,
+                        cascade_index,
+                        cascade,
+                        light.shadow_normal_bias,
+                        light.shadow_depth_bias,
+                        directional_light_depth_texture.texture.width(),
+                    ),
+                };
+
                 let mut frustum = *frustum;
                 // Push the near clip plane out to infinity for directional lights
                 frustum.half_spaces[ViewFrustum::NEAR_PLANE_IDX] = HalfSpace::new(
@@ -2056,6 +2072,7 @@ pub fn prepare_lights(
                         pass_name: format!(
                             "shadow_directional_light_{light_index}_cascade_{cascade_index}"
                         ),
+                        seen_part,
                     },
                     ExtractedView {
                         retained_view_entity,
@@ -2270,6 +2287,7 @@ fn create_point_shadow_maps(
                     light_index,
                     face_index_to_name(face_index)
                 ),
+                seen_part: None,
             },
             ExtractedView {
                 retained_view_entity,
@@ -2364,6 +2382,7 @@ fn create_spot_shadow_map(
         ShadowView {
             depth_attachment,
             pass_name: format!("shadow_spot_light_{light_index}"),
+            seen_part: None,
         },
         ExtractedView {
             retained_view_entity,
@@ -3134,6 +3153,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
         occlusion_query_set: None,
         multiview_mask: None,
     });
+
+    if let Some(part) = view_light.seen_part {
+        render_pass.set_scissor_rect(part.min.x, part.min.y, part.width(), part.height());
+    }
 
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");

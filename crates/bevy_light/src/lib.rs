@@ -54,6 +54,7 @@ use cascade::build_directional_light_cascades;
 mod casters;
 pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades};
 use casters::planes_around_casters;
+pub use casters::seen_part_of_shadow_map;
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,

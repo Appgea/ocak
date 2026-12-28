@@ -261,7 +261,7 @@ pub fn build_directional_light_cascades(
 /// first the bottom right, top right, top left, bottom left for the near plane, then similar for the far plane.
 ///
 /// See this [reference](https://developer.download.nvidia.com/SDK/10.5/opengl/src/cascaded_shadow_maps/doc/cascaded_shadow_maps.pdf) for more details.
-fn calculate_cascade(
+pub(crate) fn calculate_cascade(
     frustum_corners: [Vec3A; 8],
     cascade_texture_size: f32,
     world_from_light: Mat4,
