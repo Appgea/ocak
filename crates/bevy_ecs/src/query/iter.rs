@@ -240,7 +240,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     #[inline]
     pub(super) unsafe fn fold_over_table_range<B, Func>(
         &mut self,
-        mut accum: B,
+        accum: B,
         func: &mut Func,
         table: &'w Table,
         rows: Range<u32>,
@@ -259,40 +259,77 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             table,
         );
 
-        let entities = table.entities();
-        for row in rows {
+        // SAFETY: `set_table` was called prior, and the caller assures that `rows` are in the range of the table.
+        unsafe { self.fold_over_filtered_rows(accum, func, table.entities(), rows) }
+    }
+
+    /// Executes the equivalent of [`Iterator::fold`] over rows of the current table that follow each other.
+    ///
+    /// # Safety
+    ///  - `set_table` or `set_archetype` must have been called for `D` and `F`, and `entities` must be the entities of
+    ///    that table.
+    ///  - all `rows` must be in `[0, table.entity_count)`, and in the current archetype.
+    #[inline]
+    unsafe fn fold_over_filtered_rows<B, Func>(
+        &mut self,
+        mut accum: B,
+        func: &mut Func,
+        entities: &'w [Entity],
+        rows: Range<u32>,
+    ) -> B
+    where
+        Func: FnMut(B, D::Item<'w, 's>) -> B,
+    {
+        let query_state = self.query_state;
+        let mut fetch = |accum: B, row: u32| {
             // SAFETY: Caller assures `row` in range of the current archetype.
-            let entity = unsafe { entities.get_unchecked(row as usize) };
+            let entity = unsafe { *entities.get_unchecked(row as usize) };
             // SAFETY: This is from an exclusive range, so it can't be max.
             let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(row)) };
-
-            // SAFETY: set_table was called prior.
-            // Caller assures `row` in range of the current archetype.
-            let fetched = unsafe {
-                !F::filter_fetch(
-                    &self.query_state.filter_state,
-                    &mut self.cursor.filter,
-                    *entity,
-                    row,
-                )
-            };
-            if fetched {
-                continue;
-            }
 
             // SAFETY:
             // - set_table was called prior.
             // - Caller assures `row` in range of the current archetype.
             // - Each row is unique, so each entity is only alive once
             // - `D: IterQueryData`
-            if let Some(item) = D::fetch(
-                &self.query_state.fetch_state,
-                &mut self.cursor.fetch,
-                *entity,
-                row,
-            ) {
-                accum = func(accum, item);
+            let item = unsafe {
+                D::fetch(
+                    &query_state.fetch_state,
+                    &mut self.cursor.fetch,
+                    entity,
+                    row,
+                )
+            };
+            match item {
+                Some(item) => func(accum, item),
+                None => accum,
             }
+        };
+
+        if F::IS_ARCHETYPAL {
+            for row in rows {
+                accum = fetch(accum, row);
+            }
+            return accum;
+        }
+
+        let mut first_row = rows.start;
+        while first_row < rows.end {
+            let count = (rows.end - first_row).min(64);
+            // SAFETY: Caller assures that these rows are in range of the current archetype.
+            let mut included = unsafe {
+                filtered_rows::<F>(
+                    &query_state.filter_state,
+                    &mut self.cursor.filter,
+                    entities,
+                    first_row..first_row + count,
+                )
+            };
+            while included != 0 {
+                accum = fetch(accum, first_row + included.trailing_zeros());
+                included &= included - 1;
+            }
+            first_row += count;
         }
         accum
     }
@@ -381,7 +418,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     #[inline]
     pub(super) unsafe fn fold_over_dense_archetype_range<B, Func>(
         &mut self,
-        mut accum: B,
+        accum: B,
         func: &mut Func,
         archetype: &'w Archetype,
         rows: Range<u32>,
@@ -410,43 +447,29 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             archetype,
             table,
         );
-        let entities = table.entities();
-        for row in rows {
-            // SAFETY: Caller assures `row` in range of the current archetype.
-            let entity = unsafe { *entities.get_unchecked(row as usize) };
-            // SAFETY: This is from an exclusive range, so it can't be max.
-            let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(row)) };
-
-            // SAFETY: set_table was called prior.
-            // Caller assures `row` in range of the current archetype.
-            let filter_matched = unsafe {
-                F::filter_fetch(
-                    &self.query_state.filter_state,
-                    &mut self.cursor.filter,
-                    entity,
-                    row,
-                )
-            };
-            if !filter_matched {
-                continue;
-            }
-
-            // SAFETY:
-            // - set_table was called prior.
-            // - Caller assures `row` in range of the current archetype.
-            // - Each row is unique, so each entity is only alive once
-            // - `D: IterQueryData`
-            if let Some(item) = D::fetch(
-                &self.query_state.fetch_state,
-                &mut self.cursor.fetch,
-                entity,
-                row,
-            ) {
-                accum = func(accum, item);
-            }
-        }
-        accum
+        // SAFETY: `set_archetype` was called prior. The caller assures that `rows` are in the range of the archetype, and
+        // that its table has no entities of other archetypes.
+        unsafe { self.fold_over_filtered_rows(accum, func, table.entities(), rows) }
     }
+}
+
+/// Asks the filter about up to 64 rows of a table. Bit `n` of the answer belongs to the row `rows.start + n`.
+///
+/// # Safety
+///  - `F::set_table` or `F::set_archetype` must have been called, and `entities` must be the entities of that table.
+///  - `rows` must have 1 to 64 rows, all in the range of the current table and archetype.
+#[inline]
+unsafe fn filtered_rows<F: QueryFilter>(
+    state: &F::State,
+    filter: &mut F::Fetch<'_>,
+    entities: &[Entity],
+    rows: Range<u32>,
+) -> u64 {
+    // SAFETY: The caller assures that all rows are in the table.
+    let entities = unsafe { entities.get_unchecked(rows.start as usize..rows.end as usize) };
+    // SAFETY: The invariants are upheld by the caller.
+    let included = unsafe { F::filter_fetch_rows(state, filter, entities, rows.start) };
+    included & (!0 >> (64 - (rows.end - rows.start)))
 }
 
 impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
@@ -2997,6 +3020,10 @@ struct QueryIterationCursor<'w, 's, D: QueryData, F: QueryFilter> {
     current_len: u32,
     // either table row or archetype index, depending on whether both `D`'s and `F`'s fetches are dense
     current_row: u32,
+    // The filter was asked about the rows before this one. Only used if the fetches are dense and `F` is not archetypal.
+    filtered_end: u32,
+    // Which of these rows are included. The lowest bit belongs to `current_row`.
+    filtered: u64,
 }
 
 impl<D: QueryData, F: QueryFilter> Clone for QueryIterationCursor<'_, '_, D, F> {
@@ -3010,6 +3037,8 @@ impl<D: QueryData, F: QueryFilter> Clone for QueryIterationCursor<'_, '_, D, F> 
             filter: self.filter.clone(),
             current_len: self.current_len,
             current_row: self.current_row,
+            filtered_end: self.filtered_end,
+            filtered: self.filtered,
         }
     }
 }
@@ -3050,6 +3079,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             is_dense: query_state.is_dense,
             current_len: 0,
             current_row: 0,
+            filtered_end: 0,
+            filtered: 0,
         }
     }
 
@@ -3063,6 +3094,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             storage_id_iter: self.storage_id_iter.clone(),
             current_len: self.current_len,
             current_row: self.current_row,
+            filtered_end: self.filtered_end,
+            filtered: self.filtered,
         }
     }
 
@@ -3169,6 +3202,34 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     self.table_entities = table.entities();
                     self.current_len = table.entity_count();
                     self.current_row = 0;
+                    self.filtered_end = 0;
+                }
+
+                // Go to the next row that the filter includes.
+                if !F::IS_ARCHETYPAL {
+                    if self.filtered == 0 {
+                        self.current_row = self.filtered_end;
+                        if self.current_row == self.current_len {
+                            continue;
+                        }
+                        self.filtered_end += (self.current_len - self.current_row).min(64);
+                        // SAFETY: set_table was called prior, and all these rows are in range of the current table.
+                        self.filtered = unsafe {
+                            filtered_rows::<F>(
+                                &query_state.filter_state,
+                                &mut self.filter,
+                                self.table_entities,
+                                self.current_row..self.filtered_end,
+                            )
+                        };
+                        if self.filtered == 0 {
+                            continue;
+                        }
+                    }
+                    let excluded = self.filtered.trailing_zeros();
+                    self.current_row += excluded;
+                    // In two steps, because all 64 bits together would be too much for one.
+                    self.filtered = self.filtered >> excluded >> 1;
                 }
 
                 // SAFETY: set_table was called prior.
@@ -3178,10 +3239,6 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                 // SAFETY: The row is less than the u32 len, so it must not be max.
                 let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(self.current_row)) };
                 self.current_row += 1;
-
-                if !F::filter_fetch(&query_state.filter_state, &mut self.filter, *entity, row) {
-                    continue;
-                }
 
                 // SAFETY:
                 // - set_table was called prior.
@@ -3295,12 +3352,13 @@ impl<T> Ord for NeutralOrd<T> {
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
     use std::println;
 
     use crate::component::Component;
     use crate::entity::Entity;
-    use crate::prelude::{With, World};
+    use crate::prelude::{Added, Changed, Or, With, World};
+    use crate::query::QueryFilter;
 
     #[derive(Component, Debug, PartialEq, PartialOrd, Clone, Copy)]
     struct A(f32);
@@ -3310,6 +3368,87 @@ mod tests {
 
     #[derive(Component)]
     struct Marker;
+
+    /// Filters answer for 64 rows at a time, so the rows around the borders of these blocks matter here.
+    #[test]
+    fn change_filters_find_every_changed_row() {
+        #[derive(Component, Default)]
+        struct Plain(u32);
+        #[derive(Component, Default)]
+        #[component(summary_tick)]
+        struct Summed(u32);
+        #[derive(Component, Default)]
+        #[component(storage = "SparseSet")]
+        struct Sparse(u32);
+
+        fn check<F: QueryFilter>(world: &mut World, expected: &[Entity]) {
+            let mut query = world.query_filtered::<Entity, F>();
+            let mut one_by_one = Vec::new();
+            for entity in &mut query.iter(world) {
+                one_by_one.push(entity);
+            }
+            let mut folded = Vec::new();
+            query.iter(world).for_each(|entity| folded.push(entity));
+            // Starts one by one and ends with a fold.
+            let mut rest = query.iter(world);
+            let mut both: Vec<_> = rest.by_ref().take(3).collect();
+            rest.for_each(|entity| both.push(entity));
+            for mut found in [one_by_one, folded, both] {
+                found.sort();
+                assert_eq!(found, expected, "{}", core::any::type_name::<F>());
+            }
+        }
+
+        for count in [1, 63, 64, 65, 128, 200] {
+            let mut world = World::new();
+            let mut entities: Vec<_> = world
+                .spawn_batch((0..count).map(|_| (Plain::default(), Summed::default())))
+                .collect();
+            // These are in a table of their own.
+            entities.extend(
+                world.spawn_batch((0..count).map(|_| (Summed::default(), Sparse::default()))),
+            );
+            entities.sort();
+            check::<Or<(Added<Plain>, Changed<Summed>)>>(&mut world, &entities);
+
+            for step in 1..70 {
+                world.clear_trackers();
+                check::<Changed<Summed>>(&mut world, &[]);
+                check::<Or<(Changed<Plain>, Changed<Summed>, Changed<Sparse>)>>(&mut world, &[]);
+
+                let (mut plain, mut summed, mut sparse) = (vec![], vec![], vec![]);
+                for (index, &entity) in entities.iter().enumerate() {
+                    if let Some(mut value) = world.get_mut::<Plain>(entity)
+                        && index % step == 0
+                    {
+                        value.0 += 1;
+                        plain.push(entity);
+                    }
+                    if index % (step + 3) == 1 {
+                        world.get_mut::<Summed>(entity).unwrap().0 += 1;
+                        summed.push(entity);
+                    }
+                    if let Some(mut value) = world.get_mut::<Sparse>(entity)
+                        && index % (step + 1) == 2
+                    {
+                        value.0 += 1;
+                        sparse.push(entity);
+                    }
+                }
+                check::<Changed<Plain>>(&mut world, &plain);
+                check::<Changed<Summed>>(&mut world, &summed);
+                check::<Changed<Sparse>>(&mut world, &sparse);
+                check::<Added<Summed>>(&mut world, &[]);
+
+                let mut any = [&plain[..], &summed, &sparse].concat();
+                any.sort();
+                any.dedup();
+                check::<Or<(Changed<Plain>, Changed<Summed>, Changed<Sparse>)>>(&mut world, &any);
+                summed.retain(|entity| plain.contains(entity));
+                check::<(Changed<Plain>, Changed<Summed>)>(&mut world, &summed);
+            }
+        }
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "This test takes ~70s on CI")]

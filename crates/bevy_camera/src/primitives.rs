@@ -59,6 +59,7 @@ impl MeshAabb for Mesh {
 /// [`Mesh3d`]: bevy_mesh::Mesh
 #[derive(Component, Clone, Copy, Debug, Default, Reflect, PartialEq)]
 #[reflect(Component, Default, Debug, PartialEq, Clone)]
+#[component(summary_tick)]
 pub struct Aabb {
     pub center: Vec3A,
     pub half_extents: Vec3A,
@@ -193,6 +194,7 @@ impl From<Sphere> for Aabb {
 /// precedence.
 #[derive(Component, Clone, Copy, Debug, Default, Reflect)]
 #[reflect(Component, Clone, Debug, Default)]
+#[component(summary_tick)]
 pub struct Sphere {
     /// The center of the sphere.
     ///

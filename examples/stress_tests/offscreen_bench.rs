@@ -89,6 +89,35 @@ pub fn limit_threads() {
     }
 }
 
+/// Processor cycles that all threads of this program have used so far. Other programs that run at the same
+/// time change the frame time more than this number.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "Windows only tells it through its C interface")]
+fn cycles() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0;
+    // SAFETY: the handle of the own process is always valid, and `cycles` outlives the call.
+    let found = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+    (found != 0).then_some(cycles)
+}
+
+#[cfg(not(windows))]
+fn cycles() -> Option<u64> {
+    None
+}
+
+/// The number of timed frames. `BENCH_FRAMES` changes it, for a steadier number or a longer way.
+fn timed_frames() -> usize {
+    std::env::var("BENCH_FRAMES")
+        .ok()
+        .and_then(|frames| frames.parse().ok())
+        .unwrap_or(120)
+}
+
 /// Times whichever single camera the scene spawned, 2D or 3D.
 pub fn install(app: &mut App, shots: Option<PathBuf>) {
     app.insert_resource(BenchmarkMode);
@@ -120,7 +149,10 @@ pub fn install(app: &mut App, shots: Option<PathBuf>) {
                 target,
                 shots: shots.clone(),
                 frame: 0,
+                last_frame: WARM_UP + timed_frames(),
                 start: None,
+                cycles: None,
+                frames: Vec::new(),
                 times: times.clone(),
             });
         },
@@ -133,9 +165,16 @@ struct Bench {
     target: Handle<Image>,
     shots: Option<PathBuf>,
     frame: usize,
+    last_frame: usize,
     start: Option<Instant>,
+    cycles: Option<u64>,
+    /// When each timed frame ended.
+    frames: Vec<Instant>,
     times: SharedTimes,
 }
+
+/// Frames before the clock starts. Shaders compile and buffers grow in them.
+const WARM_UP: usize = 90;
 
 fn measure(
     mut commands: Commands,
@@ -148,16 +187,34 @@ fn measure(
         return;
     }
     bench.frame += 1;
+    if bench.start.is_some() {
+        bench.frames.push(Instant::now());
+    }
     match bench.frame {
-        90 => {
+        WARM_UP => {
             *bench.times.lock().unwrap() = StageTimes::default();
+            bench.cycles = cycles();
             bench.start = Some(Instant::now());
         }
-        210 => {
+        frame if frame == bench.last_frame => {
+            let frames = bench.frames.len();
             println!(
                 "frame time average: {:.4} ms",
-                bench.start.unwrap().elapsed().as_secs_f64() * 1000.0 / 120.0
+                bench.start.unwrap().elapsed().as_secs_f64() * 1000.0 / frames as f64
             );
+            let mut each: Vec<_> = std::iter::once(&bench.start.unwrap())
+                .chain(&bench.frames)
+                .zip(&bench.frames)
+                .map(|(from, to)| to.duration_since(*from).as_secs_f64() * 1000.0)
+                .collect();
+            each.sort_by(f64::total_cmp);
+            println!("frame time median: {:.4} ms", each[frames / 2]);
+            if let Some((from, to)) = bench.cycles.zip(cycles()) {
+                println!(
+                    "processor cycles: {:.2} million a frame",
+                    (to - from) as f64 / 1e6 / frames as f64
+                );
+            }
             let times = std::mem::take(&mut *bench.times.lock().unwrap());
             for (stage, times) in [
                 ("main schedule", times.main),

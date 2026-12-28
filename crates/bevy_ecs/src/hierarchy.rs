@@ -104,6 +104,7 @@ use core::slice;
 )]
 #[relationship(relationship_target = Children)]
 #[doc(alias = "IsChild", alias = "Parent")]
+#[component(summary_tick)]
 pub struct ChildOf(#[entities] pub Entity);
 
 impl ChildOf {
@@ -149,6 +150,7 @@ impl FromWorld for ChildOf {
 #[cfg_attr(feature = "bevy_reflect", derive(bevy_reflect::Reflect))]
 #[cfg_attr(feature = "bevy_reflect", reflect(Component, FromWorld, Default))]
 #[doc(alias = "IsParent")]
+#[component(summary_tick)]
 pub struct Children(Vec<Entity>);
 
 impl Children {

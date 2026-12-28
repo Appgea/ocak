@@ -3776,6 +3776,17 @@ category = "Stress Tests"
 wasm = true
 
 [[example]]
+name = "many_shadows"
+path = "examples/stress_tests/many_shadows.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.many_shadows]
+name = "Many Shadows"
+description = "A land with 100,000 objects under one sun. Tests what visibility and shadows cost when nearly everything stands still and the camera glides"
+category = "Stress Tests"
+wasm = true
+
+[[example]]
 name = "many_sprites"
 path = "examples/stress_tests/many_sprites.rs"
 doc-scrape-examples = true

@@ -66,6 +66,7 @@ use bevy_mesh::{mark_3d_meshes_as_changed_if_their_assets_changed, Mesh, Mesh2d,
 /// - when overwriting a [`Mesh`]'s transform on the GPU side (e.g. overwriting `MeshInputUniform`'s
 ///   `world_from_local`), resulting in stale CPU-side positions.
 #[derive(Component, Default)]
+#[component(summary_tick)]
 pub struct NoCpuCulling;
 
 /// User indication of whether an entity is visible. Propagates down the entity hierarchy.
@@ -80,6 +81,7 @@ pub struct NoCpuCulling;
 #[derive(Component, Clone, Copy, Reflect, Debug, PartialEq, Eq, Default)]
 #[reflect(Component, Default, Debug, PartialEq, Clone)]
 #[require(InheritedVisibility, ViewVisibility)]
+#[component(summary_tick)]
 pub enum Visibility {
     /// An entity with `Visibility::Inherited` will inherit the Visibility of its [`ChildOf`] target.
     ///
@@ -161,6 +163,7 @@ impl PartialEq<&Visibility> for Visibility {
 /// [`VisibilityPropagate`]: VisibilitySystems::VisibilityPropagate
 #[derive(Component, Deref, Debug, Default, Clone, Copy, Reflect, PartialEq, Eq)]
 #[reflect(Component, Default, Debug, PartialEq, Clone)]
+#[component(summary_tick)]
 pub struct InheritedVisibility(bool);
 
 impl InheritedVisibility {
@@ -208,6 +211,7 @@ impl InheritedVisibility {
 #[derive(Clone, Component, Default, Reflect, Deref, DerefMut)]
 #[reflect(Component, Default, Clone)]
 #[component(clone_behavior=Ignore)]
+#[component(summary_tick)]
 pub struct VisibilityClass(pub SmallVec<[TypeId; 1]>);
 
 /// Algorithmically computed indication of whether an entity is visible and should be extracted for
@@ -223,6 +227,7 @@ pub struct VisibilityClass(pub SmallVec<[TypeId; 1]>);
 /// [`CheckVisibility`]: VisibilitySystems::CheckVisibility
 #[derive(Component, Debug, Default, Clone, Copy, Reflect, PartialEq, Eq)]
 #[reflect(Component, Default, Debug, PartialEq, Clone)]
+#[component(summary_tick)]
 pub struct ViewVisibility(
     /// Bit packed booleans to track current and previous view visibility state.
     ///
@@ -315,6 +320,7 @@ impl<'a> SetViewVisibility for Mut<'a, ViewVisibility> {
 ///   to appear in the reflection of a [`Mesh`] within.
 #[derive(Debug, Component, Default, Reflect, Clone, PartialEq)]
 #[reflect(Component, Default, Debug)]
+#[component(summary_tick)]
 pub struct NoFrustumCulling;
 
 /// Use this component to enable dynamic skinned mesh bounds. The [`Aabb`]

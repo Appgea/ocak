@@ -1,6 +1,6 @@
 use crate::{
     archetype::Archetype,
-    change_detection::Tick,
+    change_detection::{Tick, MAX_CHANGE_AGE},
     component::{Component, ComponentId, Components, StorageType},
     entity::{Entities, Entity},
     query::{DebugCheckedUnwrap, FilteredAccess, FilteredAccessSet, StorageSwitch, WorldQuery},
@@ -10,6 +10,7 @@ use crate::{
 use bevy_ptr::{ThinSlicePtr, UnsafeCellDeref};
 use bevy_utils::prelude::DebugName;
 use core::{cell::UnsafeCell, marker::PhantomData};
+use nonmax::NonMaxU32;
 use variadics_please::all_tuples;
 
 /// Types that filter the results of a [`Query`].
@@ -110,6 +111,77 @@ pub unsafe trait QueryFilter: WorldQuery {
         entity: Entity,
         table_row: TableRow,
     ) -> bool;
+
+    /// Gives the answers of [`QueryFilter::filter_fetch`] for up to 64 rows that follow each other in the table.
+    /// Bit `n` is set if `entities[n]`, which is in the row `first_row + n`, should be included in the query results.
+    /// Bits without an entity can have any value.
+    ///
+    /// Filters that look at change ticks answer for many rows with one instruction here. This makes queries fast
+    /// that visit many entities of which only a few changed.
+    ///
+    /// # Safety
+    ///
+    /// Must always be called _after_ [`WorldQuery::set_table`] or [`WorldQuery::set_archetype`]. `entities` must be the
+    /// entities of the table rows that start with `first_row`, 64 at most, all in the range of the current table and archetype.
+    #[inline]
+    unsafe fn filter_fetch_rows(
+        state: &Self::State,
+        fetch: &mut Self::Fetch<'_>,
+        entities: &[Entity],
+        first_row: u32,
+    ) -> u64 {
+        // SAFETY: The invariants are upheld by the caller.
+        unsafe { filter_fetch_each_row::<Self>(state, fetch, entities, first_row) }
+    }
+}
+
+/// Asks [`QueryFilter::filter_fetch`] about each row on its own.
+///
+/// # Safety
+///
+/// The same as for [`QueryFilter::filter_fetch_rows`].
+#[doc(hidden)]
+#[inline]
+pub unsafe fn filter_fetch_each_row<F: QueryFilter + ?Sized>(
+    state: &F::State,
+    fetch: &mut F::Fetch<'_>,
+    entities: &[Entity],
+    first_row: u32,
+) -> u64 {
+    let mut included = 0;
+    for (index, &entity) in entities.iter().enumerate() {
+        // SAFETY: The caller promises that the row is in the table, so its number is smaller than `u32::MAX`.
+        let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(first_row + index as u32)) };
+        // SAFETY: The invariants are upheld by the caller.
+        included |= u64::from(unsafe { F::filter_fetch(state, fetch, entity, row) }) << index;
+    }
+    included
+}
+
+/// Compares up to 64 change ticks like [`Tick::is_newer_than`] does. Bit `n` of the result belongs to `ticks[n]`.
+///
+/// # Safety
+///
+/// Nothing may write to the ticks at the same time.
+#[inline]
+unsafe fn newer_ticks(ticks: &[UnsafeCell<Tick>], last_run: Tick, this_run: Tick) -> u64 {
+    debug_assert!(ticks.len() <= 64);
+    // The part that is the same for all ticks.
+    let ticks_since_system = this_run.relative_to(last_run).get().min(MAX_CHANGE_AGE);
+    // One byte for each tick, because the compiler turns this loop into vector instructions.
+    let mut newer = [0u8; 64];
+    for (newer, tick) in newer.iter_mut().zip(ticks) {
+        // SAFETY: The caller promises that nothing writes to the tick.
+        let ticks_since_insert = this_run.relative_to(unsafe { *tick.get() }).get();
+        *newer = u8::from(ticks_since_insert < ticks_since_system);
+    }
+    // Then eight bytes at a time become eight bits: the multiplication moves each of them to its place in the top byte.
+    let mut bits = 0;
+    for (index, bytes) in newer.as_chunks::<8>().0.iter().enumerate() {
+        let byte = u64::from_le_bytes(*bytes).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        bits |= byte << (index * 8);
+    }
+    bits
 }
 
 /// Filter that selects entities with a component `T`.
@@ -224,6 +296,16 @@ unsafe impl<T: Component> QueryFilter for With<T> {
     ) -> bool {
         true
     }
+
+    #[inline(always)]
+    unsafe fn filter_fetch_rows(
+        _state: &Self::State,
+        _fetch: &mut Self::Fetch<'_>,
+        _entities: &[Entity],
+        _first_row: u32,
+    ) -> u64 {
+        !0
+    }
 }
 
 /// Filter that selects entities without a component `T`.
@@ -334,6 +416,16 @@ unsafe impl<T: Component> QueryFilter for Without<T> {
         _table_row: TableRow,
     ) -> bool {
         true
+    }
+
+    #[inline(always)]
+    unsafe fn filter_fetch_rows(
+        _state: &Self::State,
+        _fetch: &mut Self::Fetch<'_>,
+        _entities: &[Entity],
+        _first_row: u32,
+    ) -> u64 {
+        !0
     }
 }
 
@@ -562,6 +654,29 @@ macro_rules! impl_or_query_filter {
                     // so we treat them as matching for non-archetypal queries, as well.
                     || !(false $(|| $filter.matches)*))
             }
+
+            #[inline]
+            unsafe fn filter_fetch_rows(
+                state: &Self::State,
+                fetch: &mut Self::Fetch<'_>,
+                entities: &[Entity],
+                first_row: u32
+            ) -> u64 {
+                let ($($state,)*) = state;
+                let ($($filter,)*) = fetch;
+                // For the special cases see `filter_fetch`.
+                if Self::IS_ARCHETYPAL || !(false $(|| $filter.matches)*) {
+                    return !0;
+                }
+                let mut included = 0;
+                $(
+                    if $filter.matches {
+                        // SAFETY: The invariants are upheld by the caller.
+                        included |= unsafe { $filter::filter_fetch_rows($state, &mut $filter.fetch, entities, first_row) };
+                    }
+                )*
+                included
+            }
         }
     };
 }
@@ -596,6 +711,19 @@ macro_rules! impl_tuple_query_filter {
                 let ($($name,)*) = fetch;
                 // SAFETY: The invariants are upheld by the caller.
                 true $(&& unsafe { $name::filter_fetch($state, $name, entity, table_row) })*
+            }
+
+            #[inline]
+            unsafe fn filter_fetch_rows(
+                state: &Self::State,
+                fetch: &mut Self::Fetch<'_>,
+                entities: &[Entity],
+                first_row: u32
+            ) -> u64 {
+                let ($($state,)*) = state;
+                let ($($name,)*) = fetch;
+                // SAFETY: The invariants are upheld by the caller.
+                !0 $(& unsafe { $name::filter_fetch_rows($state, $name, entities, first_row) })*
             }
         }
     };
@@ -687,6 +815,16 @@ unsafe impl<T: Component> QueryFilter for Allow<T> {
         _: TableRow,
     ) -> bool {
         true
+    }
+
+    #[inline(always)]
+    unsafe fn filter_fetch_rows(
+        _: &Self::State,
+        _: &mut Self::Fetch<'_>,
+        _: &[Entity],
+        _: u32,
+    ) -> u64 {
+        !0
     }
 }
 
@@ -921,6 +1059,33 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
             },
         )
     }
+
+    #[inline]
+    unsafe fn filter_fetch_rows(
+        state: &Self::State,
+        fetch: &mut Self::Fetch<'_>,
+        entities: &[Entity],
+        first_row: u32,
+    ) -> u64 {
+        if !Self::IS_DENSE {
+            // SAFETY: The invariants are upheld by the caller.
+            return unsafe { filter_fetch_each_row::<Self>(state, fetch, entities, first_row) };
+        }
+        fetch.ticks.extract(
+            |table| {
+                // SAFETY: set_table was previously called
+                let table = unsafe { table.debug_checked_unwrap() };
+                let first = first_row as usize;
+                // SAFETY: The caller ensures that the rows are in range. `update_component_access` registered that this
+                // filter reads the component, so nothing writes to its ticks now.
+                unsafe {
+                    let ticks = table.slice_unchecked(first..first + entities.len());
+                    newer_ticks(ticks, fetch.last_run, fetch.this_run)
+                }
+            },
+            |_| 0,
+        )
+    }
 }
 
 /// A filter on a component that only retains results the first time after they have been added or mutably dereferenced.
@@ -1003,6 +1168,8 @@ pub struct ChangedFetch<'w, T: Component> {
         // Can be `None` when the component has never been inserted
         Option<&'w ComponentSparseSet>,
     >,
+    // The summary tick of the current table tells that none of its rows changed.
+    unchanged: bool,
     last_run: Tick,
     this_run: Tick,
 }
@@ -1011,6 +1178,7 @@ impl<T: Component> Clone for ChangedFetch<'_, T> {
     fn clone(&self) -> Self {
         Self {
             ticks: self.ticks,
+            unchanged: self.unchanged,
             last_run: self.last_run,
             this_run: self.this_run,
         }
@@ -1048,6 +1216,7 @@ unsafe impl<T: Component> WorldQuery for Changed<T> {
                     unsafe { world.storages().sparse_sets.get(id) }
                 },
             ),
+            unchanged: false,
             last_run,
             this_run,
         }
@@ -1072,6 +1241,8 @@ unsafe impl<T: Component> WorldQuery for Changed<T> {
             unsafe {
                 Self::set_table(fetch, component_id, table);
             }
+            // A summary tick only counts for queries that iterate tables, see `Column::get_summary_tick`.
+            fetch.unchanged = false;
         }
     }
 
@@ -1081,14 +1252,17 @@ unsafe impl<T: Component> WorldQuery for Changed<T> {
         &component_id: &'s ComponentId,
         table: &'w Table,
     ) {
-        let table_ticks = Some(
-            table
-                .get_changed_ticks_slice_for(component_id)
-                .debug_checked_unwrap()
-                .into(),
-        );
+        // SAFETY: The caller assures that the table has the component. A column has as many ticks as the table has rows.
+        let (column, table_ticks) = unsafe {
+            let column = table.get_column(component_id).debug_checked_unwrap();
+            let ticks = column.get_changed_ticks_slice(table.entity_count() as usize);
+            (column, Some(ticks.into()))
+        };
         // SAFETY: set_table is only called when T::STORAGE_TYPE = StorageType::Table
         unsafe { fetch.ticks.set_table(table_ticks) };
+        fetch.unchanged = column
+            .get_summary_tick()
+            .is_some_and(|tick| !tick.get().is_newer_than(fetch.last_run, fetch.this_run));
     }
 
     #[inline]
@@ -1157,6 +1331,36 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 
                 tick.deref().is_newer_than(fetch.last_run, fetch.this_run)
             },
+        )
+    }
+
+    #[inline]
+    unsafe fn filter_fetch_rows(
+        state: &Self::State,
+        fetch: &mut Self::Fetch<'_>,
+        entities: &[Entity],
+        first_row: u32,
+    ) -> u64 {
+        if !Self::IS_DENSE {
+            // SAFETY: The invariants are upheld by the caller.
+            return unsafe { filter_fetch_each_row::<Self>(state, fetch, entities, first_row) };
+        }
+        if fetch.unchanged {
+            return 0;
+        }
+        fetch.ticks.extract(
+            |table| {
+                // SAFETY: set_table was previously called
+                let table = unsafe { table.debug_checked_unwrap() };
+                let first = first_row as usize;
+                // SAFETY: The caller ensures that the rows are in range. `update_component_access` registered that this
+                // filter reads the component, so nothing writes to its ticks now.
+                unsafe {
+                    let ticks = table.slice_unchecked(first..first + entities.len());
+                    newer_ticks(ticks, fetch.last_run, fetch.this_run)
+                }
+            },
+            |_| 0,
         )
     }
 }

@@ -86,6 +86,17 @@ pub fn derive_query_filter_impl(input: TokenStream) -> TokenStream {
             ) -> bool {
                 true #(&& <#field_types>::filter_fetch(&_state.#field_aliases, &mut _fetch.#field_aliases, _entity, _table_row))*
             }
+
+            #[allow(unused_variables)]
+            #[inline]
+            unsafe fn filter_fetch_rows<'__w>(
+                _state: &Self::State,
+                _fetch: &mut <Self as #path::query::WorldQuery>::Fetch<'__w>,
+                _entities: &[#path::entity::Entity],
+                _first_row: u32,
+            ) -> u64 {
+                !0 #(& <#field_types>::filter_fetch_rows(&_state.#field_aliases, &mut _fetch.#field_aliases, _entities, _first_row))*
+            }
         }
     };
 

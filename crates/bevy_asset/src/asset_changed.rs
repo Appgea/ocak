@@ -10,7 +10,10 @@ use bevy_ecs::{
     change_detection::Tick,
     component::ComponentId,
     prelude::{Entity, Resource, World},
-    query::{FilteredAccess, FilteredAccessSet, QueryData, QueryFilter, ReadFetch, WorldQuery},
+    query::{
+        filter_fetch_each_row, FilteredAccess, FilteredAccessSet, QueryData, QueryFilter,
+        ReadFetch, WorldQuery,
+    },
     resource::IS_RESOURCE,
     storage::{Table, TableRow},
     world::unsafe_world_cell::UnsafeWorldCell,
@@ -307,6 +310,21 @@ unsafe impl<A: AsAssetId> QueryFilter for AssetChanged<A> {
                 handle.is_some_and(|handle| fetch.check.has_changed(handle))
             }
         })
+    }
+
+    #[inline]
+    unsafe fn filter_fetch_rows(
+        state: &Self::State,
+        fetch: &mut Self::Fetch<'_>,
+        entities: &[Entity],
+        first_row: u32,
+    ) -> u64 {
+        if fetch.inner.is_none() {
+            // No asset of this type changed.
+            return 0;
+        }
+        // SAFETY: The invariants are upheld by the caller.
+        unsafe { filter_fetch_each_row::<Self>(state, fetch, entities, first_row) }
     }
 }
 
