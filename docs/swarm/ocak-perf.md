@@ -127,6 +127,7 @@ What made the difference. The message of every commit has its own numbers.
 - 554085dcf: one submission a frame, small writes gathered in one buffer, bind groups kept over frames.
 - da574a5bf: a cascade draws only what can throw a shadow on the part of the view it is for.
 - 16a5e3e69: a large thing such as the ground fills only the part of a shadow map that the view can read.
+- 86f337615: one pass clears all shadow maps of a view.
 - b8da7931c: a camera with `JoinedPasses` adds the bloom, sets the tones and draws the UI in one pass, right into the window.
 - b48656b94: a pixel that faces away from the sun does not look up its shadow.
 
@@ -149,7 +150,7 @@ python tools\bench_pair.py old\many_shadows.exe new\many_shadows.exe 2 -- --coun
 
 ![A town of 100,000 objects under one sun](shots/ocak-perf-many_shadows.png)
 
-Open: on the AMD chip one shadow map of 2048 with only the ground in it costs 0.5 ms, two cost 2.4, three 3.4 and four 4.2 to 4.4 (`many_shadows --bench --count 1 --cascades N`). So a map that is one layer of several costs about twice as much as a map alone. The cause is probably that this driver clears one layer of an array the slow way. Not tried yet: one pass that clears all layers together.
+The driver of the AMD chip is slow at clearing one layer of an array. One shadow map of 2048 with only the ground in it cost 0.5 ms, two cost 2.4, three 3.4 and four 4.2 to 4.4 (`many_shadows --bench --count 1 --cascades N`). Since 86f337615 one pass clears all maps of a view together. There 120,000 cubes with sun shadows now take 2.5 and 2.4 ms a frame instead of 4.0 and 4.0, and their shadow pass 0.3 ms instead of 2.7. Chips that draw in tiles, as in phones, still clear each map where it is drawn.
 
 Tried on the AMD chip and left out, because it costs more than it gives or nearly the same: a depth prepass (Sur 30.5 to 34.9 ms, Climb 53.1 to 58.3), not storing the samples of the picture after they are resolved, a black clear color.
 
