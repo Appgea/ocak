@@ -4000,5 +4000,19 @@ fn test_write_physical_layout() {
 
 /// The name as written, or with the module's in front and a number behind.
 fn is_half(name: &str) -> bool {
-    name.starts_with("half_") || name.contains("_half_") && !name.contains("_half_space")
+    // A joiner of shader files may put `_1`, the length of a name part, in front.
+    name.match_indices("half_").any(|(at, _)| {
+        !name[..at].ends_with(|c: char| c.is_ascii_alphabetic()) && name[at..].trim_end_matches(|c: char| c.is_ascii_digit() || c == '_') != "half_space"
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn half_functions_are_known_by_name() {
+    for name in ["half_sky", "half_sky_1", "_1kural_ocak_air__1half_painted"] {
+        assert!(is_half(name), "{name}");
+    }
+    for name in ["behalf_of", "sphere_intersects_plane_half_space", "lit"] {
+        assert!(!is_half(name), "{name}");
+    }
 }
