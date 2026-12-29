@@ -1760,6 +1760,26 @@ impl Writer {
         self.saved_cached = cached;
         self.temp_list = temp_list;
 
+        // What a function called `half_...` works out may be worked out with half as many bits. See HALF.md.
+        if ir_function.name.as_deref().is_some_and(is_half) {
+            let floats = [self.get_f32_type_id(), self.get_vec2f_type_id()]
+                .into_iter()
+                .chain([crate::VectorSize::Tri, crate::VectorSize::Quad].map(|size| {
+                    self.get_numeric_type_id(NumericType::Vector { size, scalar: crate::Scalar::F32 })
+                }))
+                .collect::<Vec<_>>();
+            let found = function
+                .blocks
+                .iter()
+                .flat_map(|block| block.body.iter())
+                .filter(|one| one.type_id.is_some_and(|ty| floats.contains(&ty)))
+                .filter_map(|one| one.result_id)
+                .collect::<Vec<_>>();
+            for id in found {
+                self.decorate(id, spirv::Decoration::RelaxedPrecision, &[]);
+            }
+        }
+
         function.to_words(&mut self.logical_layout.function_definitions);
 
         if let Some(EntryPointContext {
@@ -3976,4 +3996,9 @@ fn test_write_physical_layout() {
     assert_eq!(writer.physical_layout.bound, 0);
     writer.write_physical_layout();
     assert_eq!(writer.physical_layout.bound, 3);
+}
+
+/// The name as written, or with the module's in front and a number behind.
+fn is_half(name: &str) -> bool {
+    name.starts_with("half_") || name.contains("_half_") && !name.contains("_half_space")
 }
