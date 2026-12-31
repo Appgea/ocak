@@ -738,26 +738,8 @@ pub(crate) fn collect_screenshots(world: &mut World) {
             });
             rx.recv().await.unwrap();
             let data = buffer_slice.get_mapped_range().unwrap();
-            // we immediately move the data to CPU memory to avoid holding the mapped view for long
-            let mut result = Vec::from(&*data);
+            let result = pack_screenshot_rows(&data, width as usize * pixel_size, height as usize);
             drop(data);
-
-            if result.len() != ((width * height) as usize * pixel_size) {
-                // Our buffer has been padded because we needed to align to a multiple of 256.
-                // We remove this padding here
-                let initial_row_bytes = width as usize * pixel_size;
-                let buffered_row_bytes =
-                    gpu_readback::align_byte_size(width * pixel_size as u32) as usize;
-
-                let mut take_offset = buffered_row_bytes;
-                let mut place_offset = initial_row_bytes;
-                for _ in 1..height {
-                    result.copy_within(take_offset..take_offset + buffered_row_bytes, place_offset);
-                    take_offset += buffered_row_bytes;
-                    place_offset += initial_row_bytes;
-                }
-                result.truncate(initial_row_bytes * height as usize);
-            }
 
             if let Err(e) = sender.send((
                 entity,
@@ -778,5 +760,34 @@ pub(crate) fn collect_screenshots(world: &mut World) {
         };
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
+    }
+}
+
+fn pack_screenshot_rows(data: &[u8], row_bytes: usize, height: usize) -> Vec<u8> {
+    let stride = RenderDevice::align_copy_bytes_per_row(row_bytes);
+    if stride == row_bytes {
+        return data[..row_bytes * height].to_vec();
+    }
+
+    let mut pixels = Vec::with_capacity(row_bytes * height);
+    for row in data[..stride * height].chunks_exact(stride) {
+        pixels.extend_from_slice(&row[..row_bytes]);
+    }
+    pixels
+}
+
+#[test]
+fn screenshot_discards_padding_and_preserves_row_order() {
+    for row_bytes in [4, 252, 256, 260, 3140] {
+        let stride = RenderDevice::align_copy_bytes_per_row(row_bytes);
+        let mut mapped = vec![255; stride * 3];
+        for (index, row) in mapped.chunks_exact_mut(stride).enumerate() {
+            row[..row_bytes].fill(index as u8);
+        }
+        let packed = pack_screenshot_rows(&mapped, row_bytes, 3);
+        assert_eq!(packed.len(), row_bytes * 3);
+        for (index, row) in packed.chunks_exact(row_bytes).enumerate() {
+            assert!(row.iter().all(|&byte| byte == index as u8));
+        }
     }
 }
