@@ -13,7 +13,9 @@ use core::{
 };
 use nonmax::NonMaxU32;
 use offset_allocator::{Allocation, Allocator};
-use wgpu::{BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor, WriteOnly};
+use wgpu::{
+    BufferDescriptor, BufferSize, BufferUsages, CommandEncoder, CommandEncoderDescriptor, WriteOnly,
+};
 
 use crate::{
     render_resource::Buffer,
@@ -528,13 +530,19 @@ where
         // buffer for a slab we're about to throw away.
         self.allocator.free_empty_slabs(self.empty_slabs.drain());
 
+        // Each surviving slab copies from its own old buffer. Submit the copies
+        // together before uploads can overwrite reused slots in the new buffers.
+        let mut copies = None;
         for (slab_id, slab_to_grow) in self.slabs_to_reallocate.drain() {
             // The slab may have been freed just above.
             if !self.allocator.slabs.contains_key(&slab_id) {
                 continue;
             }
             self.allocator
-                .reallocate_slab(render_device, render_queue, slab_id, slab_to_grow);
+                .reallocate_slab(render_device, &mut copies, slab_id, slab_to_grow);
+        }
+        if let Some(encoder) = copies {
+            render_queue.submit([encoder.finish()]);
         }
     }
 }
@@ -916,7 +924,7 @@ where
     fn reallocate_slab(
         &mut self,
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
+        copies: &mut Option<CommandEncoder>,
         slab_id: SlabId<I>,
         slab_to_grow: SlabToReallocate,
     ) {
@@ -959,9 +967,10 @@ where
 
         let Some(old_buffer) = old_buffer else { return };
 
-        // In order to do buffer copies, we need a command encoder.
-        let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some(&*format!("{} slab resize encoder", I::label())),
+        let encoder = copies.get_or_insert_with(|| {
+            render_device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some(&*format!("{} slab resize encoder", I::label())),
+            })
         });
 
         // Copy the data from the old buffer into the new one.
@@ -972,9 +981,6 @@ where
             0,
             slab_to_grow.old_slot_capacity as u64 * slab.element_layout.slot_size(),
         );
-
-        let command_buffer = encoder.finish();
-        render_queue.submit([command_buffer]);
     }
 
     /// Records the location of the given newly-allocated data in the
