@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 bevy = { path = "../..", default-features = false, features = ["std", "async_executor", "bevy_render", "bevy_core_pipeline", "bevy_light", "bevy_window", "bevy_pbr", "bevy_log", "multi_threaded"] }
-wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan", "dx12"] }
+wgpu = { version = "31", default-features = false, features = ["wgsl", "vulkan", "dx12"] }
 bytemuck = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

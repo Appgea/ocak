@@ -92,7 +92,7 @@ image = { version = "0.25.2", default-features = false }
 # and Bevy instead wraps `wgpu` types to verify they are not used off their origin thread.
 # `std` keeps the error scopes of each thread apart. Without it all threads share them, and shader
 # modules that are made side by side panic with "Mismatched pop_error_scope call".
-wgpu = { version = "30", default-features = false, features = [
+wgpu = { version = "31", default-features = false, features = [
   "std",
   "wgsl",
   "dx12",
@@ -100,7 +100,7 @@ wgpu = { version = "30", default-features = false, features = [
   "vulkan",
   "fragile-send-sync-non-atomic-wasm",
 ] }
-wgpu-types = { version = "30", default-features = false }
+wgpu-types = { version = "31", default-features = false }
 bytemuck = { version = "1.5", features = ["derive", "must_cast"] }
 downcast-rs = { version = "2", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false }
@@ -131,7 +131,7 @@ static_assertions = "1"
 proptest = "1"
 proptest-derive = "0.8"
 # noop backend used for tests via test_utils.rs
-wgpu = { version = "30", default-features = false, features = ["noop"] }
+wgpu = { version = "31", default-features = false, features = ["noop"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_system_properties = "0.1.7"
