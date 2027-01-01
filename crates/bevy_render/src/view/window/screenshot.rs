@@ -126,9 +126,13 @@ struct ScreenshotPreparedState {
     pub texture: Texture,
     pub buffer: Buffer,
     recycle: Option<async_channel::Sender<Buffer>>,
-    pub bind_group: BindGroup,
-    pub pipeline_id: CachedRenderPipelineId,
+    restore: ScreenshotRestore,
     pub size: Extent3d,
+}
+
+enum ScreenshotRestore {
+    Copy(Texture),
+    Draw(BindGroup, CachedRenderPipelineId),
 }
 
 #[derive(Resource, Deref, DerefMut)]
@@ -436,7 +440,7 @@ fn prepare_screenshots(
                 let (texture_view, state) = prepare_screenshot_state(
                     gpu_image.texture_descriptor.size,
                     view_format,
-                    Some(&mut transfers),
+                    Some((&gpu_image.texture, &mut transfers)),
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
@@ -483,7 +487,7 @@ fn prepare_screenshots(
 fn prepare_screenshot_state(
     size: Extent3d,
     format: TextureFormat,
-    transfers: Option<&mut ImageTransfers>,
+    image: Option<(&Texture, &mut ImageTransfers)>,
     render_device: &RenderDevice,
     pipeline: &ScreenshotToScreenPipeline,
     pipeline_cache: &PipelineCache,
@@ -504,8 +508,12 @@ fn prepare_screenshot_state(
     let texture_view = texture.create_view(&Default::default());
     let bytes =
         gpu_readback::get_aligned_size(size, format.pixel_size().unwrap_or(0) as u32) as u64;
-    let (available, recycle) = match transfers {
-        Some(pool) if bytes != 0 => {
+    let copy_target = image
+        .as_ref()
+        .map(|(target, _)| *target)
+        .filter(|target| can_copy_screenshot(target, format));
+    let (available, recycle) = match image {
+        Some((_, pool)) if bytes != 0 => {
             let (buffer, sender) = pool.take(bytes);
             (buffer, Some(sender))
         }
@@ -519,12 +527,19 @@ fn prepare_screenshot_state(
             mapped_at_creation: false,
         })
     });
-    let bind_group = render_device.create_bind_group(
-        "screenshot-to-screen-bind-group",
-        &pipeline_cache.get_bind_group_layout(&pipeline.bind_group_layout),
-        &BindGroupEntries::single(&texture_view),
-    );
-    let pipeline_id = pipelines.specialize(pipeline_cache, pipeline, format);
+    let restore = if let Some(target) = copy_target {
+        ScreenshotRestore::Copy(target.clone())
+    } else {
+        let bind_group = render_device.create_bind_group(
+            "screenshot-to-screen-bind-group",
+            &pipeline_cache.get_bind_group_layout(&pipeline.bind_group_layout),
+            &BindGroupEntries::single(&texture_view),
+        );
+        ScreenshotRestore::Draw(
+            bind_group,
+            pipelines.specialize(pipeline_cache, pipeline, format),
+        )
+    };
 
     (
         texture_view,
@@ -532,8 +547,7 @@ fn prepare_screenshot_state(
             texture,
             buffer,
             recycle,
-            bind_group,
-            pipeline_id,
+            restore,
             size,
         },
     )
@@ -732,6 +746,27 @@ pub(crate) fn submit_screenshot_commands(
     }
 }
 
+fn can_copy_screenshot(target: &wgpu::Texture, view_format: TextureFormat) -> bool {
+    target.usage().contains(TextureUsages::COPY_DST)
+        && target.dimension() == wgpu::TextureDimension::D2
+        && target.depth_or_array_layers() == 1
+        && target.mip_level_count() == 1
+        && target.sample_count() == 1
+        && matches!(
+            view_format.remove_srgb_suffix(),
+            TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm
+        )
+        && target.format().remove_srgb_suffix() == view_format.remove_srgb_suffix()
+}
+
+fn copy_screenshot(encoder: &mut CommandEncoder, source: &wgpu::Texture, target: &wgpu::Texture) {
+    encoder.copy_texture_to_texture(
+        source.as_image_copy(),
+        target.as_image_copy(),
+        source.size(),
+    );
+}
+
 fn render_screenshot(
     encoder: &mut CommandEncoder,
     prepared: &RenderScreenshotsPrepared,
@@ -757,7 +792,14 @@ fn render_screenshot(
             extent,
         );
 
-        if let Some(pipeline) = pipelines.get_render_pipeline(prepared_state.pipeline_id) {
+        let (bind_group, pipeline_id) = match &prepared_state.restore {
+            ScreenshotRestore::Copy(target) => {
+                copy_screenshot(encoder, &prepared_state.texture, target);
+                return;
+            }
+            ScreenshotRestore::Draw(group, id) => (group, *id),
+        };
+        if let Some(pipeline) = pipelines.get_render_pipeline(pipeline_id) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("screenshot_to_screen_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -775,7 +817,7 @@ fn render_screenshot(
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &prepared_state.bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -993,4 +1035,77 @@ fn failed_or_abandoned_map_cannot_deliver_pixels() {
     let (tx, rx) = async_channel::bounded(1);
     drop(tx);
     assert!(block_on(read_screenshot(&buffer, rx, 4, 1)).is_err());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn first_image_capture_restores_srgb_and_alpha_without_a_pipeline() {
+    use bevy_platform::future::block_on;
+    use wgpu::TextureFormat::{Bgra8UnormSrgb, Rgba16Float, Rgba8Unorm, Rgba8UnormSrgb};
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("No graphics adapter available for screenshot readback");
+        return;
+    };
+    eprintln!("Screenshot restore on {:?}", adapter.get_info());
+    let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+    let size = Extent3d {
+        width: 3,
+        height: 1,
+        depth_or_array_layers: 1,
+    };
+    let descriptor = |format| wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    };
+    let pixels = [0, 3, 255, 0, 17, 128, 254, 113, 255, 192, 42, 255];
+    for (storage, view) in [
+        (Rgba8Unorm, Rgba8UnormSrgb),
+        (Bgra8UnormSrgb, Bgra8UnormSrgb),
+    ] {
+        let source = device.create_texture(&descriptor(view));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            view_formats: &[view],
+            ..descriptor(storage)
+        });
+        assert!(can_copy_screenshot(&target, view));
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: pixels.len() as u64,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_texture(source.as_image_copy(), &pixels, Default::default(), size);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        copy_screenshot(&mut encoder, &source, &target);
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: Default::default(),
+            },
+            size,
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(&*slice.get_mapped_range().unwrap(), &pixels);
+    }
+    let no_copy = device.create_texture(&wgpu::TextureDescriptor {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        ..descriptor(Rgba8Unorm)
+    });
+    assert!(!can_copy_screenshot(&no_copy, Rgba8Unorm));
+    assert!(!can_copy_screenshot(
+        &device.create_texture(&descriptor(Rgba16Float)),
+        Rgba16Float
+    ));
 }
