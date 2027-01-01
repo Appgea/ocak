@@ -60,6 +60,7 @@ impl Plugin for BloomPlugin {
             return;
         };
         render_app
+            .add_observer(release_bloom_resources)
             .init_gpu_resource::<SpecializedRenderPipelines<BloomDownsamplingPipeline>>()
             .init_gpu_resource::<SpecializedRenderPipelines<BloomUpsamplingPipeline>>()
             .add_systems(
@@ -94,6 +95,14 @@ impl Plugin for BloomPlugin {
             world.entity(view).contains::<Bloom>()
         });
     }
+}
+
+// Inactive cameras keep their render entity. Drop its handles so they don't
+// keep the bloom pyramid alive after the texture cache evicts it.
+fn release_bloom_resources(removed: On<Remove<Bloom>>, mut commands: Commands) {
+    commands
+        .entity(removed.entity)
+        .try_remove::<(BloomTexture, BloomBindGroups)>();
 }
 
 /// Finds the views whose bloom is added to the picture by [`tonemapping`], see [`JoinedPasses`].
