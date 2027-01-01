@@ -130,9 +130,9 @@ fn finish_diagnostics_frame(
     render_device: Res<RenderDevice>,
     mutex: Res<RenderDiagnosticsMutex>,
 ) {
-    let mutex = mutex.0.clone();
+    let mutex = mutex.as_ref().clone();
     recorder.finish_frame(&render_device, move |diagnostics| {
-        *mutex.lock().unwrap() = Some(diagnostics);
+        mutex.push(diagnostics);
     });
 }
 

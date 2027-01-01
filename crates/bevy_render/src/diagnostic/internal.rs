@@ -1,7 +1,7 @@
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
     ops::{DerefMut, Range},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 use std::thread::{self, ThreadId};
 
@@ -24,6 +24,10 @@ use super::RecordDiagnostics;
 const MAX_TIMESTAMP_QUERIES: u32 = 256;
 const MAX_PIPELINE_STATISTICS: u32 = 128;
 const MAX_QUERY_FRAMES: usize = 4;
+
+const MAP_PENDING: u8 = 0;
+const MAP_READY: u8 = 1;
+const MAP_FAILED: u8 = 2;
 
 const TIMESTAMP_SIZE: u64 = 8;
 const PIPELINE_STATISTICS_SIZE: u64 = 40;
@@ -147,7 +151,8 @@ impl DiagnosticsRecorder {
             let timestamp = internal.timestamp_period_ns;
             let metal = internal.metal;
             if internal.submitted_frames[idx].run_mapped_callback(timestamp, metal) {
-                let removed = internal.submitted_frames.swap_remove(idx);
+                // Preserve submission order when several readbacks finish together.
+                let removed = internal.submitted_frames.remove(idx);
                 internal.finished_frames.push(removed);
             } else {
                 idx += 1;
@@ -304,13 +309,22 @@ struct FrameData {
     open_spans: Vec<SpanRecord>,
     closed_spans: Vec<SpanRecord>,
     value_buffers: Vec<(Buffer, Cow<'static, str>, bool)>,
-    is_mapped: Arc<AtomicBool>,
+    map_state: Arc<AtomicU8>,
     callback: Option<Box<dyn FnOnce(RenderDiagnostics) + Send + Sync + 'static>>,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
 }
 
 impl FrameData {
+    fn new_read_buffer(device: &Device, size: u64) -> Buffer {
+        device.create_buffer(&BufferDescriptor {
+            label: Some("render_statistics_read_buffer"),
+            size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    }
+
     fn new(
         device: &RenderDevice,
         features: Features,
@@ -351,12 +365,7 @@ impl FrameData {
                 usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let read_buffer = wgpu_device.create_buffer(&BufferDescriptor {
-                label: Some("render_statistics_read_buffer"),
-                size: buffer_size,
-                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let read_buffer = Self::new_read_buffer(wgpu_device, buffer_size);
             (Some(resolve_buffer), Some(read_buffer))
         } else {
             (None, None)
@@ -378,7 +387,7 @@ impl FrameData {
             open_spans: Vec::new(),
             closed_spans: Vec::new(),
             value_buffers: Vec::new(),
-            is_mapped: Arc::new(AtomicBool::new(false)),
+            map_state: Arc::new(AtomicU8::new(MAP_PENDING)),
             callback: None,
             #[cfg(feature = "tracing-tracy")]
             tracy_gpu_context,
@@ -667,14 +676,14 @@ impl FrameData {
 
         self.callback = Some(Box::new(callback));
 
-        let is_mapped = self.is_mapped.clone();
+        let map_state = self.map_state.clone();
         read_buffer.slice(..).map_async(MapMode::Read, move |res| {
             if let Err(e) = res {
                 bevy_log::warn!("Failed to download render statistics buffer: {e}");
-                return;
+                map_state.store(MAP_FAILED, Ordering::Release);
+            } else {
+                map_state.store(MAP_READY, Ordering::Release);
             }
-
-            is_mapped.store(true, Ordering::Release);
         });
         true
     }
@@ -684,9 +693,18 @@ impl FrameData {
         let Some(read_buffer) = &self.read_buffer else {
             return true;
         };
-        if !self.is_mapped.load(Ordering::Acquire) {
-            // need to wait more
-            return false;
+        match self.map_state.load(Ordering::Acquire) {
+            MAP_PENDING => return false,
+            MAP_FAILED => {
+                // A failed map is terminal. Return the slot to the pool with a
+                // fresh buffer and no measurements from this submission.
+                self.callback = None;
+                self.value_buffers.clear();
+                self.read_buffer = Some(Self::new_read_buffer(&self.device, self.buffer_size));
+                self.map_state.store(MAP_PENDING, Ordering::Relaxed);
+                return true;
+            }
+            _ => {}
         }
         let Some(callback) = self.callback.take() else {
             return true;
@@ -817,7 +835,9 @@ impl FrameData {
         }
 
         for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
-            let buffer = buffer.get_mapped_range(..).unwrap();
+            let Ok(buffer) = buffer.get_mapped_range(..) else {
+                continue;
+            };
             diagnostics.push(RenderDiagnostic {
                 path: DiagnosticPath::from_components(
                     core::iter::once("render").chain(core::iter::once(diagnostic_path.as_ref())),
@@ -835,9 +855,83 @@ impl FrameData {
 
         drop(data);
         read_buffer.unmap();
-        self.is_mapped.store(false, Ordering::Release);
+        self.map_state.store(MAP_PENDING, Ordering::Relaxed);
 
         true
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod readback_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_maps_return_all_slots_and_fresh_timestamps_in_order() {
+        let (device, queue) = crate::test_utils::create_dummy_device();
+        let frame = || {
+            FrameData::new(
+                &device,
+                Features::empty(),
+                #[cfg(feature = "tracing-tracy")]
+                None,
+            )
+        };
+        let mut recorder = DiagnosticsRecorder(WgpuDiagnosticsRecorderInternal::new(
+            DiagnosticsRecorderInternal {
+                timestamp_period_ns: 1.0,
+                metal: false,
+                features: Features::empty(),
+                allocated_query_frames: MAX_QUERY_FRAMES,
+                current_frame: Mutex::new(frame()),
+                submitted_frames: Vec::new(),
+                finished_frames: Vec::new(),
+                #[cfg(feature = "tracing-tracy")]
+                tracy_gpu_context: None,
+            },
+        ));
+        // A dummy device has no timestamp queries. Supply the two timestamp
+        // words ourselves and exercise the real mapping and recycling path.
+        for _ in 0..MAX_QUERY_FRAMES {
+            let mut slot = frame();
+            slot.buffer_size = 16;
+            slot.num_timestamps = 2;
+            slot.read_buffer = Some(FrameData::new_read_buffer(&slot.device, 16));
+            assert!(slot.finish(|_| panic!("cancelled data delivered")));
+            slot.read_buffer.as_ref().unwrap().unmap();
+            recorder.0.submitted_frames.push(slot);
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        recorder.begin_frame();
+        assert!(recorder.0.submitted_frames.is_empty());
+        assert_eq!(recorder.0.finished_frames.len(), MAX_QUERY_FRAMES);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        for index in 0..MAX_QUERY_FRAMES {
+            let mut slot = recorder.0.finished_frames.pop().unwrap();
+            assert!(slot.callback.is_none());
+            slot.begin();
+            slot.num_timestamps = 2;
+            slot.closed_spans.push(SpanRecord {
+                thread_id: thread::current().id(),
+                path_range: 0..0,
+                pass_kind: None,
+                begin_timestamp_index: Some(0),
+                end_timestamp_index: Some(1),
+                begin_instant: None,
+                end_instant: None,
+                pipeline_statistics_index: None,
+            });
+            let end = (index as u64 + 1) * 1_000_000;
+            queue.write_buffer(slot.read_buffer.as_ref().unwrap(), 8, &end.to_le_bytes());
+            queue.submit([]);
+            let results = results.clone();
+            assert!(slot.finish(move |batch| {
+                results.lock().unwrap().push(batch.0.last().unwrap().value);
+            }));
+            recorder.0.submitted_frames.push(slot);
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        recorder.begin_frame();
+        assert_eq!(*results.lock().unwrap(), [1.0, 2.0, 3.0, 4.0]);
     }
 }
 
@@ -855,33 +949,85 @@ pub struct RenderDiagnostic {
 
 /// Stores render diagnostics before they can be synced with the main app.
 ///
-/// This mutex is locked twice per frame:
-///  1. in `PreUpdate`, during [`sync_diagnostics`],
-///  2. after rendering has finished and statistics have been downloaded from GPU.
+/// Several GPU frames can finish during one render update, followed by a
+/// CPU-only frame if the query pool was full.
 #[derive(Debug, Default, Clone, Resource)]
-pub struct RenderDiagnosticsMutex(pub(crate) Arc<Mutex<Option<RenderDiagnostics>>>);
+pub struct RenderDiagnosticsMutex(Arc<Mutex<alloc::collections::VecDeque<RenderDiagnostics>>>);
+
+impl RenderDiagnosticsMutex {
+    pub(super) fn push(&self, frame: RenderDiagnostics) {
+        let mut ready = self.0.lock().unwrap();
+        if ready.len() == MAX_QUERY_FRAMES + 1 {
+            ready.pop_front();
+        }
+        ready.push_back(frame);
+    }
+}
 
 /// Updates render diagnostics measurements.
-pub fn sync_diagnostics(mutex: Res<RenderDiagnosticsMutex>, mut store: ResMut<DiagnosticsStore>) {
-    let Some(diagnostics) = mutex.0.lock().ok().and_then(|mut v| v.take()) else {
-        return;
-    };
-
-    let time = Instant::now();
-
-    for diagnostic in &diagnostics.0 {
-        if store.get(&diagnostic.path).is_none() {
-            store.add(Diagnostic::new(diagnostic.path.clone()).with_suffix(diagnostic.suffix));
+pub fn sync_diagnostics(
+    mutex: Res<RenderDiagnosticsMutex>,
+    mut store: ResMut<DiagnosticsStore>,
+    mut frames: bevy_ecs::system::Local<alloc::collections::VecDeque<RenderDiagnostics>>,
+    mut last: bevy_ecs::system::Local<Option<Instant>>,
+) {
+    core::mem::swap(&mut *frames, &mut *mutex.0.lock().unwrap());
+    for frame in frames.drain(..) {
+        // Keep camera samples together and separate successive frames even on
+        // clocks with coarse resolution. These are receipt times, not GPU times.
+        let mut time = Instant::now();
+        if let Some(previous) = *last
+            && time <= previous
+        {
+            time = previous + core::time::Duration::from_nanos(1);
         }
-
-        store
-            .get_mut(&diagnostic.path)
-            .unwrap()
-            .add_measurement(DiagnosticMeasurement {
-                time,
-                value: diagnostic.value,
-            });
+        *last = Some(time);
+        for diagnostic in frame.0 {
+            if store.get(&diagnostic.path).is_none() {
+                store.add(Diagnostic::new(diagnostic.path.clone()).with_suffix(diagnostic.suffix));
+            }
+            store
+                .get_mut(&diagnostic.path)
+                .unwrap()
+                .add_measurement(DiagnosticMeasurement {
+                    time,
+                    value: diagnostic.value,
+                });
+        }
     }
+}
+
+#[test]
+fn completed_gpu_frames_and_cpu_fallback_survive_one_sync() {
+    let mut world = bevy_ecs::world::World::new();
+    let mut schedule = bevy_ecs::schedule::Schedule::default();
+    schedule.add_systems(sync_diagnostics);
+    let ready = RenderDiagnosticsMutex::default();
+    world.insert_resource(ready.clone());
+    world.init_resource::<DiagnosticsStore>();
+    let gpu = DiagnosticPath::new("render/eye/elapsed_gpu");
+    let cpu = DiagnosticPath::new("render/eye/elapsed_cpu");
+    let sample = |path: &DiagnosticPath, value| RenderDiagnostic {
+        path: path.clone(),
+        suffix: "ms",
+        value,
+    };
+    ready.push(RenderDiagnostics(vec![
+        sample(&gpu, 3.0),
+        sample(&gpu, 7.0),
+    ]));
+    for i in 1..MAX_QUERY_FRAMES {
+        ready.push(RenderDiagnostics(vec![sample(&gpu, i as f64)]));
+    }
+    ready.push(RenderDiagnostics(vec![sample(&cpu, 12.0)]));
+    schedule.run(&mut world);
+    schedule.run(&mut world);
+    let store = world.resource::<DiagnosticsStore>();
+    let samples: Vec<_> = store.get(&gpu).unwrap().measurements().collect();
+    assert_eq!(samples.len(), MAX_QUERY_FRAMES + 1);
+    assert_eq!(samples[0].time, samples[1].time);
+    assert!(samples[1..].windows(2).all(|p| p[0].time < p[1].time));
+    assert_eq!(store.get(&cpu).unwrap().value(), Some(12.0));
 }
 
 pub trait WriteTimestamp {
