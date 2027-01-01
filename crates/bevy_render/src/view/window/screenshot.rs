@@ -726,18 +726,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
         };
         let buffer = prepared.buffer.clone();
 
+        let mapped = map_screenshot(&buffer);
         let finish = async move {
-            let (tx, rx) = async_channel::bounded(1);
-            let buffer_slice = buffer.slice(..);
-            // The polling for this map call is done every frame when the command queue is submitted.
-            buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-                if let Err(err) = result {
-                    panic!("{}", err.to_string());
-                }
-                tx.try_send(()).unwrap();
-            });
-            rx.recv().await.unwrap();
-            let data = buffer_slice.get_mapped_range().unwrap();
+            mapped.recv().await.unwrap();
+            let data = buffer.slice(..).get_mapped_range().unwrap();
             let result = pack_screenshot_rows(&data, width as usize * pixel_size, height as usize);
             drop(data);
 
@@ -761,6 +753,37 @@ pub(crate) fn collect_screenshots(world: &mut World) {
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
     }
+}
+
+fn map_screenshot(buffer: &Buffer) -> async_channel::Receiver<()> {
+    let (tx, rx) = async_channel::bounded(1);
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            result.expect("Failed to map screenshot buffer");
+            let _ = tx.try_send(());
+        });
+    rx
+}
+
+#[test]
+fn screenshot_can_finish_after_one_poll_even_if_the_worker_starts_late() {
+    let (device, queue) = crate::test_utils::create_dummy_device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, &[1, 2, 3, 4]);
+    queue.submit([]);
+    let mapped = map_screenshot(&buffer);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    mapped.try_recv().unwrap();
+    assert_eq!(
+        &*buffer.slice(..).get_mapped_range().unwrap(),
+        &[1, 2, 3, 4]
+    );
 }
 
 fn pack_screenshot_rows(data: &[u8], row_bytes: usize, height: usize) -> Vec<u8> {
