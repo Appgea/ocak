@@ -23,8 +23,8 @@ use crate::{
     renderer::{RenderDevice, RenderQueue},
     sync_world::MainEntity,
     texture::{
-        CachedTexture, ColorAttachment, DepthStencilAttachment, GpuImage, ManualTextureViews,
-        OutputColorAttachment, TextureCache,
+        CachedTexture, ColorAttachment, DeferredTexture, DepthStencilAttachment, GpuImage,
+        ManualTextureViews, OutputColorAttachment, TextureCache,
     },
     GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
@@ -37,6 +37,7 @@ use bevy_extract_macros::ExtractComponent;
 use bevy_image::ToExtents;
 use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
+use bevy_platform::sync::OnceLock;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::components::GlobalTransform;
 use core::{
@@ -783,9 +784,9 @@ pub struct ViewUniformOffset {
 
 #[derive(Component, Clone)]
 pub struct ViewTarget {
-    main_textures: MainTargetTextures,
+    main_textures: Arc<MainTargetTextures>,
     main_texture_format: TextureFormat,
-    /// 0 represents `main_textures.a`, 1 represents `main_textures.b`
+    /// Index of the current attachment in the ping-pong pair.
     /// This is shared across view targets with the same render target
     main_texture: Arc<AtomicUsize>,
     /// The final output attachment this view will present to, if available.
@@ -903,41 +904,35 @@ impl From<ColorGrading> for ColorGradingUniform {
 pub struct NoIndirectDrawing;
 
 impl ViewTarget {
+    fn current(&self) -> &ColorAttachment {
+        self.main_textures
+            .attachment(self.main_texture.load(Ordering::SeqCst))
+    }
+
+    fn other(&self) -> &ColorAttachment {
+        self.main_textures
+            .attachment(self.main_texture.load(Ordering::SeqCst) ^ 1)
+    }
+
     /// Retrieve this target's main texture's color attachment.
     pub fn get_color_attachment(&self) -> RenderPassColorAttachment<'_> {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
-            self.main_textures.a.get_attachment()
-        } else {
-            self.main_textures.b.get_attachment()
-        }
+        self.current().get_attachment()
     }
 
     /// Retrieve this target's "unsampled" main texture's color attachment.
     pub fn get_unsampled_color_attachment(&self) -> RenderPassColorAttachment<'_> {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
-            self.main_textures.a.get_unsampled_attachment()
-        } else {
-            self.main_textures.b.get_unsampled_attachment()
-        }
+        self.current().get_unsampled_attachment()
     }
 
     /// The clear color of the main texture, if nobody drew into it in this frame so far. The texture
     /// is not cleared yet.
     pub fn undrawn_clear_color(&self) -> Option<LinearRgba> {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
-            self.main_textures.a.undrawn_clear_color()
-        } else {
-            self.main_textures.b.undrawn_clear_color()
-        }
+        self.current().undrawn_clear_color()
     }
 
     /// The "main" unsampled texture.
     pub fn main_texture(&self) -> &Texture {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
-            &self.main_textures.a.texture.texture
-        } else {
-            &self.main_textures.b.texture.texture
-        }
+        &self.current().texture.texture
     }
 
     /// The _other_ "main" unsampled texture.
@@ -947,20 +942,12 @@ impl ViewTarget {
     /// A use case for this is to be able to prepare a bind group for all main textures
     /// ahead of time.
     pub fn main_texture_other(&self) -> &Texture {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
-            &self.main_textures.b.texture.texture
-        } else {
-            &self.main_textures.a.texture.texture
-        }
+        &self.other().texture.texture
     }
 
     /// The "main" unsampled texture.
     pub fn main_texture_view(&self) -> &TextureView {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
-            &self.main_textures.a.texture.default_view
-        } else {
-            &self.main_textures.b.texture.default_view
-        }
+        &self.current().texture.default_view
     }
 
     /// The _other_ "main" unsampled texture view.
@@ -970,18 +957,13 @@ impl ViewTarget {
     /// A use case for this is to be able to prepare a bind group for all main textures
     /// ahead of time.
     pub fn main_texture_other_view(&self) -> &TextureView {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
-            &self.main_textures.b.texture.default_view
-        } else {
-            &self.main_textures.a.texture.default_view
-        }
+        &self.other().texture.default_view
     }
 
     /// The "main" sampled texture.
     pub fn sampled_main_texture(&self) -> Option<&Texture> {
         self.main_textures
-            .a
-            .resolve_target
+            .sampled
             .as_ref()
             .map(|sampled| &sampled.texture)
     }
@@ -989,8 +971,7 @@ impl ViewTarget {
     /// The "main" sampled texture view.
     pub fn sampled_main_texture_view(&self) -> Option<&TextureView> {
         self.main_textures
-            .a
-            .resolve_target
+            .sampled
             .as_ref()
             .map(|sampled| &sampled.default_view)
     }
@@ -1042,24 +1023,15 @@ impl ViewTarget {
     /// _must_ ensure `source` is copied to `destination`, with or without modifications.
     /// Failing to do so will cause the current main texture information to be lost.
     pub fn post_process_write(&self) -> PostProcessWrite<'_> {
-        let old_is_a_main_texture = self.main_texture.fetch_xor(1, Ordering::SeqCst);
-        // if the old main texture is a, then the post processing must write from a to b
-        if old_is_a_main_texture == 0 {
-            self.main_textures.b.mark_as_cleared();
-            PostProcessWrite {
-                source: &self.main_textures.a.texture.default_view,
-                source_texture: &self.main_textures.a.texture.texture,
-                destination: &self.main_textures.b.texture.default_view,
-                destination_texture: &self.main_textures.b.texture.texture,
-            }
-        } else {
-            self.main_textures.a.mark_as_cleared();
-            PostProcessWrite {
-                source: &self.main_textures.b.texture.default_view,
-                source_texture: &self.main_textures.b.texture.texture,
-                destination: &self.main_textures.a.texture.default_view,
-                destination_texture: &self.main_textures.a.texture.texture,
-            }
+        let old = self.main_texture.fetch_xor(1, Ordering::SeqCst);
+        let source = self.main_textures.attachment(old);
+        let destination = self.main_textures.attachment(old ^ 1);
+        destination.mark_as_cleared();
+        PostProcessWrite {
+            source: &source.texture.default_view,
+            source_texture: &source.texture.texture,
+            destination: &destination.texture.default_view,
+            destination_texture: &destination.texture.texture,
         }
     }
 }
@@ -1314,13 +1286,25 @@ pub fn prepare_view_uniforms(
     }
 }
 
-#[derive(Clone)]
 struct MainTargetTextures {
-    a: ColorAttachment,
-    b: ColorAttachment,
-    /// 0 represents `main_textures.a`, 1 represents `main_textures.b`
-    /// This is shared across view targets with the same render target
-    main_texture: Arc<AtomicUsize>,
+    textures: [Arc<DeferredTexture>; 2],
+    // Cameras sharing the target share textures, but each camera clears independently.
+    attachments: [OnceLock<ColorAttachment>; 2],
+    sampled: Option<CachedTexture>,
+    clear_color: Option<WgpuColor>,
+}
+
+impl MainTargetTextures {
+    fn attachment(&self, index: usize) -> &ColorAttachment {
+        self.attachments[index].get_or_init(|| {
+            ColorAttachment::new(
+                self.textures[index].get().clone(),
+                self.sampled.clone(),
+                None,
+                self.clear_color,
+            )
+        })
+    }
 }
 
 /// Prepares the view target [`OutputColorAttachment`] for each view in the current frame.
@@ -1473,14 +1457,14 @@ pub fn prepare_view_targets(
                     _ => &[],
                 },
             };
-            let a = texture_cache.get(
+            let a = texture_cache.reserve(
                 &render_device,
                 TextureDescriptor {
                     label: Some("main_texture_a"),
                     ..descriptor
                 },
             );
-            let b = texture_cache.get(
+            let b = texture_cache.reserve(
                 &render_device,
                 TextureDescriptor {
                     label: Some("main_texture_b"),
@@ -1521,17 +1505,89 @@ pub fn prepare_view_targets(
             (a, b, sampled, main_texture)
         });
 
-        let main_textures = MainTargetTextures {
-            a: ColorAttachment::new(a.clone(), sampled.clone(), None, converted_clear_color),
-            b: ColorAttachment::new(b.clone(), sampled.clone(), None, converted_clear_color),
+        let target = ViewTarget {
             main_texture: main_texture.clone(),
-        };
-
-        commands.entity(entity).insert(ViewTarget {
-            main_texture: main_textures.main_texture.clone(),
-            main_textures,
+            main_textures: Arc::new(MainTargetTextures {
+                textures: [a.clone(), b.clone()],
+                attachments: Default::default(),
+                sampled: sampled.clone(),
+                clear_color: converted_clear_color,
+            }),
             main_texture_format,
             out_texture: out_attachment.cloned(),
-        });
+        };
+        // Prepare the side left current by the last frame. Joined passes may
+        // write straight to the output without needing the other side at all.
+        target.current();
+        commands.entity(entity).insert(target);
     }
+}
+
+#[test]
+fn shared_views_keep_the_current_side_and_clear_independently() {
+    let (device, _queue) = crate::test_utils::create_dummy_device();
+    let mut cache = TextureCache::default();
+    let desc = TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 16,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba16Float,
+        mip_level_count: 1,
+        sample_count: 1,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    };
+    let textures = ["main_texture_a", "main_texture_b"].map(|label| {
+        cache.reserve(
+            &device,
+            TextureDescriptor {
+                label: Some(label),
+                ..desc
+            },
+        )
+    });
+    let sampled = cache.get(
+        &device,
+        TextureDescriptor {
+            sample_count: 4,
+            ..desc
+        },
+    );
+    let current = Arc::new(AtomicUsize::new(1));
+    let make_view = || ViewTarget {
+        main_texture: current.clone(),
+        main_textures: Arc::new(MainTargetTextures {
+            textures: textures.clone(),
+            attachments: Default::default(),
+            sampled: Some(sampled.clone()),
+            clear_color: Some(WgpuColor::BLACK),
+        }),
+        main_texture_format: TextureFormat::Rgba16Float,
+        out_texture: None,
+    };
+    let first = make_view();
+    let second = make_view();
+    let before = first.main_texture().id();
+    assert_eq!(second.main_texture().id(), before);
+    assert_eq!(
+        first.sampled_main_texture().unwrap().id(),
+        sampled.texture.id()
+    );
+    assert!(first.main_textures.attachments[0].get().is_none());
+    let _ = first.get_color_attachment();
+    assert!(first.clone().undrawn_clear_color().is_none());
+    assert!(second.undrawn_clear_color().is_some());
+
+    let pass = first.post_process_write();
+    assert_eq!(pass.source_texture.id(), before);
+    assert_ne!(pass.destination_texture.id(), before);
+    assert_eq!(pass.destination_texture.id(), second.main_texture().id());
+    assert!(first.undrawn_clear_color().is_none());
+    assert_eq!(first.main_texture_other().id(), before);
+    assert_eq!(second.post_process_write().destination_texture.id(), before);
+    assert_eq!(first.main_texture().id(), before);
 }
