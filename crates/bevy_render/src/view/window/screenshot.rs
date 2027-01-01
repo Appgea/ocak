@@ -117,6 +117,7 @@ impl Screenshot {
 struct ScreenshotPreparedState {
     pub texture: Texture,
     pub buffer: Buffer,
+    recycle: Option<async_channel::Sender<Buffer>>,
     pub bind_group: BindGroup,
     pub pipeline_id: CachedRenderPipelineId,
     pub size: Extent3d,
@@ -130,6 +131,25 @@ struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
 
 #[derive(Resource, Deref, DerefMut, Default)]
 struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
+
+#[derive(Resource, Default)]
+struct ImageTransfers(
+    Option<(
+        async_channel::Sender<Buffer>,
+        async_channel::Receiver<Buffer>,
+    )>,
+);
+
+impl ImageTransfers {
+    fn take(&mut self, size: u64) -> (Option<Buffer>, async_channel::Sender<Buffer>) {
+        let (sender, receiver) = self.0.get_or_insert_with(|| async_channel::bounded(1));
+        let buffer = receiver
+            .try_recv()
+            .ok()
+            .filter(|buffer| buffer.size() == size);
+        (buffer, sender.clone())
+    }
+}
 
 #[derive(Resource, Deref, DerefMut)]
 struct RenderScreenshotsSender(Sender<(Entity, Image)>);
@@ -331,6 +351,7 @@ fn extract_screenshots(
 
 fn prepare_screenshots(
     targets: Res<RenderScreenshotTargets>,
+    mut transfers: ResMut<ImageTransfers>,
     mut prepared: ResMut<RenderScreenshotsPrepared>,
     window_surfaces: Query<(MainEntity, &SurfaceData)>,
     render_device: Res<RenderDevice>,
@@ -342,6 +363,12 @@ fn prepare_screenshots(
     mut view_target_attachments: ResMut<ViewTargetAttachments>,
 ) {
     prepared.clear();
+    if !targets
+        .values()
+        .any(|target| matches!(target, NormalizedRenderTarget::Image(_)))
+    {
+        transfers.0 = None;
+    }
     for (entity, target) in targets.iter() {
         match target {
             NormalizedRenderTarget::Window(window) => {
@@ -362,6 +389,7 @@ fn prepare_screenshots(
                 let (texture_view, state) = prepare_screenshot_state(
                     size,
                     view_format,
+                    None,
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
@@ -382,6 +410,7 @@ fn prepare_screenshots(
                 let (texture_view, state) = prepare_screenshot_state(
                     gpu_image.texture_descriptor.size,
                     view_format,
+                    Some(&mut transfers),
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
@@ -406,6 +435,7 @@ fn prepare_screenshots(
                 let (texture_view, state) = prepare_screenshot_state(
                     size,
                     view_format,
+                    None,
                     &render_device,
                     &screenshot_pipeline,
                     &pipeline_cache,
@@ -427,6 +457,7 @@ fn prepare_screenshots(
 fn prepare_screenshot_state(
     size: Extent3d,
     format: TextureFormat,
+    transfers: Option<&mut ImageTransfers>,
     render_device: &RenderDevice,
     pipeline: &ScreenshotToScreenPipeline,
     pipeline_cache: &PipelineCache,
@@ -445,11 +476,22 @@ fn prepare_screenshot_state(
         view_formats: &[],
     });
     let texture_view = texture.create_view(&Default::default());
-    let buffer = render_device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("screenshot-transfer-buffer"),
-        size: gpu_readback::get_aligned_size(size, format.pixel_size().unwrap_or(0) as u32) as u64,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+    let bytes =
+        gpu_readback::get_aligned_size(size, format.pixel_size().unwrap_or(0) as u32) as u64;
+    let (available, recycle) = match transfers {
+        Some(pool) if bytes != 0 => {
+            let (buffer, sender) = pool.take(bytes);
+            (buffer, Some(sender))
+        }
+        _ => (None, None),
+    };
+    let buffer = available.unwrap_or_else(|| {
+        render_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot-transfer-buffer"),
+            size: bytes,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
     });
     let bind_group = render_device.create_bind_group(
         "screenshot-to-screen-bind-group",
@@ -463,6 +505,7 @@ fn prepare_screenshot_state(
         ScreenshotPreparedState {
             texture,
             buffer,
+            recycle,
             bind_group,
             pipeline_id,
             size,
@@ -496,6 +539,7 @@ impl Plugin for ScreenshotPlugin {
             .insert_resource(RenderScreenshotsSender(tx))
             .init_resource::<RenderScreenshotTargets>()
             .init_resource::<RenderScreenshotsPrepared>()
+            .init_gpu_resource::<ImageTransfers>()
             .init_gpu_resource::<SpecializedRenderPipelines<ScreenshotToScreenPipeline>>()
             .add_systems(RenderStartup, init_screenshot_to_screen_pipeline)
             .add_systems(ExtractSchedule, extract_screenshots.ambiguous_with_all())
@@ -725,6 +769,7 @@ pub(crate) fn collect_screenshots(world: &mut World) {
             continue;
         };
         let buffer = prepared.buffer.clone();
+        let recycle = prepared.recycle.clone();
 
         let mapped = map_screenshot(&buffer);
         let finish = async move {
@@ -732,6 +777,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
             let data = buffer.slice(..).get_mapped_range().unwrap();
             let result = pack_screenshot_rows(&data, width as usize * pixel_size, height as usize);
             drop(data);
+            if let Some(sender) = recycle {
+                buffer.unmap();
+                let _ = sender.try_send(buffer);
+            }
 
             if let Err(e) = sender.send((
                 entity,
@@ -764,6 +813,28 @@ fn map_screenshot(buffer: &Buffer) -> async_channel::Receiver<()> {
             let _ = tx.try_send(());
         });
     rx
+}
+
+#[test]
+fn image_transfers_only_reuse_completed_buffers_of_the_requested_size() {
+    let (device, _) = crate::test_utils::create_dummy_device();
+    let mut pool = ImageTransfers::default();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let (first, complete) = pool.take(256);
+    assert!(first.is_none());
+    assert!(pool.take(256).0.is_none());
+    complete.try_send(buffer.clone()).unwrap();
+    let reused = pool.take(256).0.unwrap();
+    assert_eq!(reused.id(), buffer.id());
+    complete.try_send(reused).unwrap();
+    assert!(pool.take(512).0.is_none());
+    pool.0 = None;
+    assert!(complete.try_send(buffer).is_err());
 }
 
 #[test]
