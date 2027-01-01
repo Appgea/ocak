@@ -1,12 +1,17 @@
 use crate::{blit::BlitPipeline, joined_passes::JoinedViews, upscaling::ViewUpscalingPipeline};
-use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
+use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig, NormalizedRenderTarget};
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_resource::{BindGroup, PipelineCache, RenderPassDescriptor, TextureViewId},
+    render_asset::RenderAssets,
+    render_resource::{
+        BindGroup, PipelineCache, RenderPassDescriptor, TextureDimension, TextureFormat,
+        TextureUsages, TextureViewId,
+    },
     renderer::{RenderContext, ViewQuery},
-    view::ViewTarget,
+    texture::GpuImage,
+    view::{Tonemapping, ViewTarget},
 };
 
 #[derive(Default)]
@@ -14,12 +19,36 @@ pub struct UpscalingBindGroupCache {
     cached: Option<(TextureViewId, BindGroup)>,
 }
 
+// A copy addresses the whole texture, not the attachment's view. Require the image's
+// own default view and a single subresource, including when a screenshot redirects it.
+fn can_copy_hdr(target: &ViewTarget, image: &GpuImage) -> bool {
+    let source = target.main_texture();
+    let destination = &image.texture;
+    image.texture_view_descriptor.is_none()
+        && target
+            .out_texture()
+            .is_some_and(|view| view.id() == image.texture_view.id())
+        && target.out_texture_view_format() == Some(TextureFormat::Rgba16Float)
+        && source.format() == TextureFormat::Rgba16Float
+        && destination.format() == TextureFormat::Rgba16Float
+        && source.id() != destination.id()
+        && source.size() == destination.size()
+        && destination.dimension() == TextureDimension::D2
+        && destination.depth_or_array_layers() == 1
+        && destination.mip_level_count() == 1
+        && destination.sample_count() == 1
+        && source.usage().contains(TextureUsages::COPY_SRC)
+        && destination.usage().contains(TextureUsages::COPY_DST)
+}
+
 pub fn upscaling(
     view: ViewQuery<(
         &ViewTarget,
         &ViewUpscalingPipeline,
         Option<&ExtractedCamera>,
+        Option<&Tonemapping>,
     )>,
+    images: Option<Res<RenderAssets<GpuImage>>>,
     pipeline_cache: Res<PipelineCache>,
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
@@ -29,7 +58,7 @@ pub fn upscaling(
 ) {
     let draws_into_output = joined.output.contains(&view.entity());
     let is_empty = joined.empty.contains(&view.entity());
-    let (target, upscaling_target, camera) = view.into_inner();
+    let (target, upscaling_target, camera, tonemapping) = view.into_inner();
     if draws_into_output && target.needs_present() {
         // The picture is there already, see `JoinedPasses`.
         return;
@@ -50,6 +79,28 @@ pub fn upscaling(
     };
     let empty_color = target.undrawn_clear_color().filter(|_| is_empty);
     let converted_clear_color = empty_color.or(clear_color.map(Into::into));
+
+    // Joined output guarantees one full, unblended view in linear space. A mirror
+    // without tonemapping only has a nearest-neighbor copy left to do.
+    if draws_into_output
+        && !is_empty
+        && tonemapping == Some(&Tonemapping::None)
+        && let Some(NormalizedRenderTarget::Image(handle)) = camera.and_then(|c| c.target.as_ref())
+        && let Some(image) = images
+            .as_ref()
+            .and_then(|images| images.get(&handle.handle))
+        && can_copy_hdr(target, image)
+    {
+        let source = target.main_texture();
+        ctx.command_encoder().copy_texture_to_texture(
+            source.as_image_copy(),
+            image.texture.as_image_copy(),
+            source.size(),
+        );
+        // Mark the output written just as opening the draw pass would.
+        let _ = target.out_texture_color_attachment(converted_clear_color);
+        return;
+    }
 
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
