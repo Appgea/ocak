@@ -24,8 +24,8 @@ use crate::{
     render_asset::{prepare_assets, ExtractedAssets},
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
-        Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabId, SlabItem,
-        SlabItemLayout,
+        AllocationStage, Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings,
+        SlabId, SlabItem, SlabItemLayout,
     },
     GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
@@ -257,10 +257,7 @@ pub fn allocate_and_free_meshes(
     // Clear the list of meshes displaced by last frame's slab growth.
     mesh_allocator.clear_displaced_keys();
 
-    // Process removed or modified meshes.
-    mesh_allocator.free_meshes(&extracted_meshes);
-
-    // Process newly-added or modified meshes.
+    // Retire old ranges and place their replacements in the same transaction.
     mesh_allocator.allocate_meshes(
         &mesh_allocator_settings,
         &extracted_meshes,
@@ -425,7 +422,9 @@ impl MeshAllocator {
         render_device: &RenderDevice,
         render_queue: &RenderQueue,
     ) {
-        let mut allocation_stage = self.slab_allocator.stage_allocation();
+        let general_vertex_slabs_supported = self.general_vertex_slabs_supported;
+        let mut allocation_stage = self.free_meshes(extracted_meshes);
+        allocation_stage.retain_baseline_slabs(mesh_allocator_settings);
 
         // Loop over each mesh that was extracted this frame.
         for (mesh_id, mesh) in &extracted_meshes.extracted {
@@ -456,7 +455,7 @@ impl MeshAllocator {
             // Allocate vertex data. Note that we can only pack mesh vertex data
             // together if the platform supports it.
             let vertex_element_layout = ElementLayout::vertex(mesh_vertex_buffer_layouts, mesh);
-            if self.general_vertex_slabs_supported {
+            if general_vertex_slabs_supported {
                 allocation_stage.allocate(
                     &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
                     vertex_buffer_size,
@@ -626,11 +625,11 @@ impl MeshAllocator {
 
     /// Frees allocations for meshes that were removed, modified, or re-extracted
     /// this frame.
-    fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>) {
-        let mut deallocation_stage = self.slab_allocator.stage_deallocation();
-
-        // TODO: Consider explicitly reusing allocations for changed meshes of
-        // the same size
+    fn free_meshes(
+        &mut self,
+        extracted_meshes: &ExtractedAssets<RenderMesh>,
+    ) -> AllocationStage<'_, MeshSlabItem> {
+        let mut stage = self.slab_allocator.stage_allocation();
 
         // Free every mesh that `allocate_meshes` is about to reallocate. Despite
         // its name, `added` holds every mesh extracted this frame rather than only
@@ -649,14 +648,14 @@ impl MeshAllocator {
         meshes_to_free.sort_unstable();
 
         for mesh_id in meshes_to_free {
-            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Metadata));
-            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Vertex));
-            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Index));
+            stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Metadata));
+            stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Vertex));
+            stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::Index));
             #[cfg(feature = "morph")]
-            deallocation_stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::MorphTarget));
+            stage.free(&MeshAllocationKey::new(mesh_id, ElementClass::MorphTarget));
         }
 
-        deallocation_stage.commit();
+        stage
     }
 }
 
@@ -915,7 +914,9 @@ mod tests {
 
         // Being present in `added` alone must be enough to release the previous
         // allocation.
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator
+            .free_meshes(&extracted_meshes)
+            .commit(&render_device, &render_queue);
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -948,7 +949,9 @@ mod tests {
 
         let mut extracted_meshes = ExtractedAssets::<RenderMesh>::default();
         extracted_meshes.modified.insert(mesh_id);
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator
+            .free_meshes(&extracted_meshes)
+            .commit(&render_device, &render_queue);
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -998,7 +1001,9 @@ mod tests {
             ElementClass::MorphTarget
         ));
 
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator
+            .free_meshes(&extracted_meshes)
+            .commit(&render_device, &render_queue);
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -1032,7 +1037,6 @@ mod tests {
 
         // The same ID comes back as a bare vertex-only mesh.
         let extracted_meshes = extracted_mesh(mesh_id, test_mesh());
-        mesh_allocator.free_meshes(&extracted_meshes);
         mesh_allocator.allocate_meshes(
             &settings,
             &extracted_meshes,
@@ -1085,7 +1089,6 @@ mod tests {
         // Adding a normal attribute widens the vertex, which needs a slab with a
         // different element layout.
         let extracted_meshes = extracted_mesh(mesh_id, wider_vertex_mesh());
-        mesh_allocator.free_meshes(&extracted_meshes);
         mesh_allocator.allocate_meshes(
             &settings,
             &extracted_meshes,
@@ -1106,6 +1109,48 @@ mod tests {
             "the slab the mesh moved out of was not reclaimed"
         );
         assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_some());
+    }
+
+    #[test]
+    fn modified_mesh_reuses_baseline_buffers_but_releases_a_burst() {
+        let (device, queue) = create_dummy_device();
+        let mut layouts = MeshVertexBufferLayouts::default();
+        let mut allocator = mesh_allocator(true);
+        let mut settings = small_slab_settings();
+        settings.large_threshold = settings.max_slab_size;
+        let id = mesh_id(1);
+        let mut upload = |count: usize| {
+            let mut mesh = test_mesh();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; count]);
+            mesh.insert_indices(Indices::U16(vec![0, 1, 2]));
+            allocator.allocate_meshes(
+                &settings,
+                &modified_mesh(id, mesh),
+                &mut layouts,
+                &device,
+                &queue,
+            );
+            let vertices = allocator.mesh_vertex_slice(&id).unwrap();
+            let indices = allocator.mesh_index_slice(&id).unwrap();
+            assert_eq!(vertices.range, 0..count as u32);
+            assert_eq!(indices.range, 0..3);
+            (
+                vertices.buffer.id(),
+                indices.buffer.id(),
+                allocator.slabs_size(),
+            )
+        };
+        let initial = upload(64);
+        assert_eq!(initial, upload(3));
+        let burst = upload(192);
+        assert_ne!(burst.0, initial.0);
+        assert_eq!(burst.1, initial.1);
+        assert!(burst.2 > initial.2);
+        let small = upload(9);
+        assert_ne!(small.0, burst.0);
+        assert_eq!(small.1, initial.1);
+        assert_eq!(small.2, initial.2);
+        assert_eq!(small, upload(64));
     }
 
     /// One frame-loop scenario for [`assert_steady_state`].
@@ -1147,7 +1192,6 @@ mod tests {
         let mut baseline = None;
         for _ in 0..rounds {
             let extracted_meshes = build(mesh_id, build_mesh());
-            mesh_allocator.free_meshes(&extracted_meshes);
             mesh_allocator.allocate_meshes(
                 &settings,
                 &extracted_meshes,

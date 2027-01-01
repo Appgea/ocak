@@ -439,6 +439,36 @@ impl<'a, I> AllocationStage<'a, I>
 where
     I: SlabItem,
 {
+    /// Retire the old allocations before placing any replacements. The stage
+    /// keeps empty slabs available until commit, which drops any left unused.
+    pub(crate) fn free(&mut self, key: &I::Key) {
+        self.allocator
+            .free_existing_allocation(key, &mut self.empty_slabs);
+    }
+
+    /// Keep only the baseline slab for an otherwise empty layout. Reclaim
+    /// oversized buffers on shrink and preserve first-fit order in shared layouts.
+    pub(crate) fn retain_baseline_slabs(&mut self, settings: &SlabAllocatorSettings) {
+        let allocator = &mut self.allocator;
+        let release: Vec<_> = self
+            .empty_slabs
+            .extract_if(|id| {
+                if let Some(Slab::General(slab)) = allocator.slabs.get(id) {
+                    let size = slab.element_layout.slot_size();
+                    if u64::from(slab.current_slot_capacity)
+                        == settings.min_slab_size.div_ceil(size)
+                        && slab.compact_capacity == Some((settings.max_slab_size / size) as u32)
+                        && allocator.slab_layouts[&slab.element_layout].len() == 1
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        allocator.free_empty_slabs(release.into_iter());
+    }
+
     /// Allocates space for an object of the given size with the given key and layout.
     ///
     /// If the key already corresponds to a live allocation, that allocation is
@@ -454,6 +484,21 @@ where
     ) {
         self.allocator
             .free_existing_allocation(key, &mut self.empty_slabs);
+        // If the first replacement would outgrow the empty slab, start
+        // fresh rather than applying a growth factor to an unused buffer.
+        if data_byte_len > settings.min_slab_size
+            && !self.empty_slabs.is_empty()
+            && let Some(&id) = self
+                .allocator
+                .slab_layouts
+                .get(&layout)
+                .and_then(|ids| ids.first())
+            && self.empty_slabs.contains(&id)
+            && self.allocator.slabs[&id].buffer_size() < data_byte_len
+        {
+            self.empty_slabs.remove(&id);
+            self.allocator.free_empty_slabs(core::iter::once(id));
+        }
         self.allocator.allocate(
             key,
             data_byte_len,
@@ -876,7 +921,12 @@ where
             return;
         };
 
-        let old_buffer = slab.buffer.take();
+        // Pending allocations are uploaded after commit. If none of the
+        // old residents survived, there are no bytes to migrate.
+        let old_buffer = slab
+            .buffer
+            .take()
+            .filter(|_| !slab.resident_allocations.is_empty());
 
         if old_buffer.is_some() {
             self.displaced_keys
