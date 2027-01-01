@@ -1,4 +1,4 @@
-use core::{any::TypeId, mem};
+use core::any::TypeId;
 
 use bevy_ecs::{
     change_detection::Tick,
@@ -285,12 +285,34 @@ impl RenderVisibleEntitiesClass {
         #[cfg(feature = "trace")]
         let _update_from = info_span!("update_from", name = "update_from").entered();
 
-        let old_entities_cpu_culling = mem::take(&mut self.entities_cpu_culling);
+        // A newly active camera has no previous list. Every entity is new.
+        if self.entities_cpu_culling.is_empty() {
+            self.added_entities
+                .extend_from_slice(visible_mesh_entities_cpu_culling);
+        } else {
+            self.diff_cpu_culled_entities(visible_mesh_entities_cpu_culling);
+        }
 
+        // Reuse the list across full extractions without retaining a large
+        // scene's allocation after switching to a much smaller one.
+        let visible = &mut self.entities_cpu_culling;
+        let len = visible_mesh_entities_cpu_culling.len();
+        if visible.capacity() < len || visible.capacity() > 2 * len {
+            *visible = visible_mesh_entities_cpu_culling.to_vec();
+        } else {
+            visible.clear();
+            visible.extend_from_slice(visible_mesh_entities_cpu_culling);
+        }
+    }
+
+    fn diff_cpu_culled_entities(
+        &mut self,
+        visible_mesh_entities_cpu_culling: &[(Entity, MainEntity)],
+    ) {
         // March over the old and new visible CPU culling entity lists in
         // lockstep, diffing as we go to determine the added and removed
         // entities. The lists must be sorted.
-        let mut old_entity_cpu_culling_iter = old_entities_cpu_culling.iter().peekable();
+        let mut old_entity_cpu_culling_iter = self.entities_cpu_culling.iter().peekable();
         {
             #[cfg(feature = "trace")]
             let _old_entity_cpu_culling_span =
@@ -304,10 +326,6 @@ impl RenderVisibleEntitiesClass {
                     self.removed_entities
                         .push(*old_entity_cpu_culling_iter.next().unwrap());
                 }
-
-                // Add the visible entity to the list.
-                self.entities_cpu_culling
-                    .push((*render_entity, *visible_main_entity));
 
                 // If the next entity in the old list isn't equal to the entity we
                 // just marked visible, then our entity is newly visible this frame.
@@ -582,6 +600,40 @@ fn collect_visible_cpu_culled_entities_for_subview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_visibility_rebuild_reuses_the_list_until_the_scene_shrinks() {
+        let pairs = (1..=197)
+            .map(|n| {
+                (
+                    Entity::from_bits(198 - n),
+                    MainEntity::from(Entity::from_bits(n)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut view = RenderVisibleEntitiesClass::default();
+        view.update_cpu_culled_entities(&pairs);
+        assert_eq!(view.added_entities, pairs);
+        let allocation = view.entities_cpu_culling.as_ptr();
+
+        view.prepare_for_new_frame();
+        view.update_cpu_culled_entities(&pairs[1..]);
+        assert_eq!(view.entities_cpu_culling.as_ptr(), allocation);
+        assert_eq!(view.removed_entities, pairs[..1]);
+        assert!(view.added_entities.is_empty());
+
+        view.prepare_for_new_frame();
+        view.update_cpu_culled_entities(&pairs[..2]);
+        assert_eq!(view.entities_cpu_culling, pairs[..2]);
+        assert_eq!(view.added_entities, pairs[..1]);
+        assert_eq!(view.removed_entities, pairs[2..]);
+        assert!(view.entities_cpu_culling.capacity() <= 4);
+
+        view.prepare_for_new_frame();
+        view.update_cpu_culled_entities(&[]);
+        assert_eq!(view.removed_entities, pairs[..2]);
+        assert_eq!(view.entities_cpu_culling.capacity(), 0);
+    }
 
     #[test]
     fn cpu_visible_entity_pair_lookup_uses_main_entity_sort_order() {
