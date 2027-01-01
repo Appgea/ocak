@@ -1,5 +1,6 @@
 use crate::{blit::BlitPipeline, joined_passes::JoinedViews, upscaling::ViewUpscalingPipeline};
 use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig, NormalizedRenderTarget};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
@@ -17,6 +18,7 @@ use bevy_render::{
 #[derive(Default)]
 pub struct UpscalingBindGroupCache {
     cached: Option<(TextureViewId, BindGroup)>,
+    last_used: u32,
 }
 
 // A copy addresses the whole texture, not the attachment's view. Require the image's
@@ -53,9 +55,17 @@ pub fn upscaling(
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
     joined: Res<JoinedViews>,
+    frame: Option<Res<FrameCount>>,
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
+    // Joined views and direct copies can bypass the blit indefinitely. Keep the
+    // previous frame's group for other views, but release older source textures.
+    if let Some(frame) = &frame
+        && frame.0.wrapping_sub(cache.last_used) > 1
+    {
+        cache.cached = None;
+    }
     let draws_into_output = joined.output.contains(&view.entity());
     let is_empty = joined.empty.contains(&view.entity());
     let (target, upscaling_target, camera, tonemapping) = view.into_inner();
@@ -105,6 +115,9 @@ pub fn upscaling(
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
 
+    if let Some(frame) = frame {
+        cache.last_used = frame.0;
+    }
     let bind_group = match &mut cache.cached {
         Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
         cached => {

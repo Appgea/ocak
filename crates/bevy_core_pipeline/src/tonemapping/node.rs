@@ -9,6 +9,7 @@ use crate::{
 };
 
 use bevy_color::LinearRgba;
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{prelude::*, system::SystemParam};
 use bevy_render::{
     camera::ExtractedCamera,
@@ -31,6 +32,7 @@ use super::{get_lut_bindings, Tonemapping};
 pub struct TonemappingBindGroupCache {
     cached: Option<(BufferId, TextureViewId, TextureViewId, BindGroup)>,
     last_tonemapping: Option<Tonemapping>,
+    last_used: u32,
 }
 
 /// What tonemapping needs to know about a view.
@@ -60,6 +62,7 @@ pub struct Tonemapper<'w, 's> {
     added_blooms: Res<'w, ComponentUniforms<AddedBloom>>,
     blit_pipeline: Res<'w, BlitPipeline>,
     joined: Res<'w, JoinedViews>,
+    frame: Option<Res<'w, FrameCount>>,
     cache: Local<'s, TonemappingBindGroupCache>,
 }
 
@@ -86,6 +89,16 @@ impl TonemappingDraw<'_> {
 }
 
 impl Tonemapper<'_, '_> {
+    // A joined or blooming view can bypass the plain group indefinitely.
+    // Allow other views in this frame to reuse the previous frame's group.
+    fn expire_unused(&mut self) {
+        if let Some(frame) = &self.frame
+            && frame.0.wrapping_sub(self.cache.last_used) > 1
+        {
+            self.cache.cached = None;
+        }
+    }
+
     /// Draws the main texture into the output as it is.
     pub fn copy<'a>(
         &'a self,
@@ -137,6 +150,7 @@ impl Tonemapper<'_, '_> {
             Option<&ViewUpscalingPipeline>,
         ),
     ) -> Option<TonemappingDraw<'a>> {
+        self.expire_unused();
         if !tonemapping.is_enabled() || !camera.hdr {
             return None;
         }
@@ -177,8 +191,12 @@ impl Tonemapper<'_, '_> {
 
         let cache = &mut *self.cache;
         let tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
-        if tonemapping_changed {
+        // The bloom group is transient and must not relabel the cached LUT.
+        if bloom.is_none() {
             cache.last_tonemapping = Some(*tonemapping);
+            if let Some(frame) = &self.frame {
+                cache.last_used = frame.0;
+            }
         }
 
         let bind_group_with_bloom = bloom.as_ref().map(|((texture, _), uniform)| {
@@ -271,6 +289,7 @@ pub fn tonemapping(
 ) {
     if joined.tonemapping.contains(&view.entity()) {
         // The UI pass draws it, see `JoinedPasses`.
+        tonemapper.expire_unused();
         return;
     }
     let Some(draw) = tonemapper.prepare(ctx.render_device(), view.into_inner()) else {
