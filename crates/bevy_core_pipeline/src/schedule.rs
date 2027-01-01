@@ -272,15 +272,17 @@ pub(crate) fn submit_pending_command_buffers(
     state: &mut SystemState<(ResMut<PendingCommandBuffers>, Res<RenderQueue>)>,
 ) {
     let (mut pending, queue) = state.get_mut(world).unwrap();
+    // An embedded renderer can have submitted the batch already to retain
+    // its completion fence. Avoid opening a worker scope for an empty batch.
+    if pending.is_empty() {
+        return;
+    }
     #[cfg(feature = "trace")]
     let buffer_count = pending.len();
-    let mut buffers = pending.finish().peekable();
-
-    if buffers.peek().is_some() {
-        #[cfg(feature = "trace")]
-        let _span = info_span!("queue_submit", count = buffer_count).entered();
-        queue.submit(buffers);
-    }
+    let buffers = pending.finish();
+    #[cfg(feature = "trace")]
+    let _span = info_span!("queue_submit", count = buffer_count).entered();
+    queue.submit(buffers);
 }
 
 pub(crate) fn handle_uncovered_swap_chains(world: &mut World) {
