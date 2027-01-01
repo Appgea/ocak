@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::{iter, num::NonZero};
 
 use bevy_camera::Camera;
@@ -153,6 +154,9 @@ pub struct GlobalClusterableObjectMeta {
     /// What [`prepare_lights`](crate::prepare_lights) knows about the lights
     /// it last wrote. `None` means that it has to write them all again.
     pub(crate) last_light_build: Option<LightBuild>,
+
+    // RenderStartup replaces this resource on device recovery, even for retained views.
+    cpu_buffer_owner: Arc<()>,
 }
 
 /// The point and spot lights of one build of the light buffer, kept so that a
@@ -283,6 +287,7 @@ pub struct ViewClusterBindings {
     n_indices: usize,
     n_offsets: usize,
     buffers: ViewClusterBuffers,
+    cpu_buffer_owner: Option<Arc<()>>,
 }
 
 pub fn init_global_clusterable_object_meta(
@@ -300,6 +305,7 @@ impl GlobalClusterableObjectMeta {
             gpu_clustered_lights: GpuClusteredLights::new(buffer_binding_type),
             entity_to_index: EntityHashMap::default(),
             last_light_build: None,
+            cpu_buffer_owner: Arc::new(()),
         }
     }
 }
@@ -520,9 +526,11 @@ pub fn prepare_clusters_for_cpu_clustering(
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
     global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
-    views: Query<(
+    mut views: Query<(
         Entity,
         &ExtractedClusterableObjects,
+        &ExtractedClusterConfig,
+        Option<&mut ViewClusterBindings>,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
     )>,
@@ -532,9 +540,35 @@ pub fn prepare_clusters_for_cpu_clustering(
         mesh_pipeline.clustered_forward_buffer_binding_type,
         BufferBindingType::Storage { .. }
     );
-    for (entity, extracted_clusters, maybe_environment_maps, maybe_irradiance_volumes) in &views {
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
+    for (
+        entity,
+        extracted_clusters,
+        config,
+        mut previous,
+        maybe_environment_maps,
+        maybe_irradiance_volumes,
+    ) in &mut views
+    {
+        // A single cluster has one header and one index per object. Keep both
+        // allocations when their lengths match, but always rebuild their contents.
+        let owner = &global_clusterable_object_meta.cpu_buffer_owner;
+        let mut fresh = None;
+        let view_clusters_bindings = previous
+            .as_deref_mut()
+            .filter(|bindings| {
+                config.dimensions == UVec3::ONE
+                    && bindings.can_reuse_cpu(
+                        owner,
+                        supports_storage_buffers,
+                        extracted_clusters.data.len(),
+                    )
+            })
+            .unwrap_or_else(|| {
+                let mut bindings =
+                    ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
+                bindings.cpu_buffer_owner = Some(owner.clone());
+                fresh.insert(bindings)
+            });
         view_clusters_bindings.clear();
 
         for record in &extracted_clusters.data {
@@ -616,7 +650,9 @@ pub fn prepare_clusters_for_cpu_clustering(
 
         view_clusters_bindings.write_buffers(render_device, &render_queue);
 
-        commands.entity(entity).insert(view_clusters_bindings);
+        if let Some(bindings) = fresh {
+            commands.entity(entity).insert(bindings);
+        }
     }
 }
 
@@ -630,10 +666,23 @@ impl ViewClusterBindings {
             n_indices: 0,
             n_offsets: 0,
             buffers: ViewClusterBuffers::new(buffer_binding_type),
+            cpu_buffer_owner: None,
         }
     }
 
+    fn can_reuse_cpu(&self, owner: &Arc<()>, storage: bool, records: usize) -> bool {
+        self.n_offsets == 1
+            && self.n_indices + 1 == records
+            && matches!(self.buffers, ViewClusterBuffers::Storage { .. }) == storage
+            && self
+                .cpu_buffer_owner
+                .as_ref()
+                .is_some_and(|last| Arc::ptr_eq(last, owner))
+    }
+
     pub fn clear(&mut self) {
+        self.n_indices = 0;
+        self.n_offsets = 0;
         match &mut self.buffers {
             ViewClusterBuffers::Uniform {
                 clusterable_object_index_lists,
@@ -936,6 +985,82 @@ impl Default for GpuClusterOffsetsAndCountsUniform {
     fn default() -> Self {
         Self {
             data: Box::new([UVec4::ZERO; ViewClusterBindings::MAX_UNIFORM_ITEMS]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_cluster_reuse_requires_the_same_device_backend_and_shape() {
+        let owner = Arc::new(());
+        let mut bindings = ViewClusterBindings::new(BufferBindingType::Storage { read_only: true });
+        bindings.push_offset_and_counts(0, &ClusterableObjectCounts::default());
+        // GPU clustering can also produce a single empty cluster.
+        assert!(!bindings.can_reuse_cpu(&owner, true, 1));
+        bindings.cpu_buffer_owner = Some(owner.clone());
+        assert!(bindings.can_reuse_cpu(&owner, true, 1));
+        assert!(!bindings.can_reuse_cpu(&Arc::new(()), true, 1));
+        assert!(!bindings.can_reuse_cpu(&owner, false, 1));
+        assert!(!bindings.can_reuse_cpu(&owner, true, 2));
+        bindings.push_offset_and_counts(0, &ClusterableObjectCounts::default());
+        assert!(!bindings.can_reuse_cpu(&owner, true, 1));
+    }
+
+    #[test]
+    fn single_cluster_rewrites_indices_and_counts() {
+        for kind in [
+            BufferBindingType::Uniform,
+            BufferBindingType::Storage { read_only: true },
+        ] {
+            let mut bindings = ViewClusterBindings::new(kind);
+            for index in [Some(7), Some(2), None] {
+                bindings.clear();
+                let count = u32::from(index.is_some());
+                bindings.push_offset_and_counts(
+                    0,
+                    &ClusterableObjectCounts {
+                        point_lights: count,
+                        ..Default::default()
+                    },
+                );
+                if let Some(i) = index {
+                    bindings.push_index(i);
+                }
+                assert_eq!(
+                    (bindings.n_offsets, bindings.n_indices),
+                    (1, count as usize)
+                );
+                match &bindings.buffers {
+                    ViewClusterBuffers::Uniform {
+                        clusterable_object_index_lists,
+                        cluster_offsets_and_counts,
+                    } => {
+                        assert_eq!(
+                            clusterable_object_index_lists.get().data[0].x,
+                            index.unwrap_or(0) as u32
+                        );
+                        assert_eq!(
+                            cluster_offsets_and_counts.get().data[0].x,
+                            pack_offset_and_counts(0, count, 0)
+                        );
+                    }
+                    ViewClusterBuffers::Storage {
+                        clusterable_object_index_lists,
+                        cluster_offsets_and_counts,
+                    } => {
+                        let indices = &clusterable_object_index_lists.get().data;
+                        assert_eq!(indices.len(), count as usize);
+                        assert_eq!(indices.first().copied(), index.map(|i| i as u32));
+                        assert_eq!(
+                            cluster_offsets_and_counts.get().data,
+                            [[uvec4(0, count, 0, 0), UVec4::ZERO]]
+                        );
+                    }
+                }
+            }
         }
     }
 }
