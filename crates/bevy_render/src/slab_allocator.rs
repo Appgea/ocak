@@ -356,6 +356,9 @@ where
     /// This may be `None` if the buffer hasn't been created yet.
     buffer: Option<Buffer>,
 
+    /// Logical elements in the buffer, excluding any mapping alignment padding.
+    element_count: u32,
+
     /// The layout of a single element (vertex or index).
     element_layout: I::Layout,
 }
@@ -849,6 +852,7 @@ where
             new_slab_id,
             Slab::LargeObject(LargeObjectSlab {
                 buffer: None,
+                element_count: 0,
                 element_layout: layout,
             }),
         );
@@ -1010,7 +1014,7 @@ where
                 let buffer = large_object_slab.buffer.as_ref()?;
                 Some(SlabAllocationBufferSlice {
                     buffer,
-                    range: 0..((buffer.size() / large_object_slab.element_layout.size()) as u32),
+                    range: 0..large_object_slab.element_count,
                     phantom: PhantomData,
                 })
             }
@@ -1115,7 +1119,10 @@ where
                         slab_id,
                         buffer_usages_to_str(buffer_usages)
                     )),
-                    size: len as u64,
+                    // An odd number of u16 indices needs two bytes of padding.
+                    size: (len as u64)
+                        .max(1)
+                        .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
                     usage: buffer_usages,
                     mapped_at_creation: true,
                 });
@@ -1125,6 +1132,8 @@ where
                     fill_data(slice.slice(..len));
                 }
                 buffer.unmap();
+                large_object_slab.element_count =
+                    (len as u64 / large_object_slab.element_layout.size()) as u32;
                 large_object_slab.buffer = Some(buffer);
             }
         }

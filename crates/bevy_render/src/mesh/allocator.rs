@@ -1112,6 +1112,28 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_index_buffer_padding_is_excluded_from_the_draw_range() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = mesh_allocator(true);
+        let mut settings = small_slab_settings();
+        settings.large_threshold = 8;
+        let id = mesh_id(1);
+        let mut mesh = test_mesh();
+        mesh.insert_indices(Indices::U16(vec![0, 1, 2]));
+        allocator.allocate_meshes(
+            &settings,
+            &extracted_mesh(id, mesh),
+            &mut MeshVertexBufferLayouts::default(),
+            &device,
+            &queue,
+        );
+
+        let indices = allocator.mesh_index_slice(&id).unwrap();
+        assert_eq!(indices.buffer.size(), 8);
+        assert_eq!(indices.range, 0..3);
+    }
+
+    #[test]
     fn modified_mesh_reuses_baseline_buffers_but_releases_a_burst() {
         let (device, queue) = create_dummy_device();
         let mut layouts = MeshVertexBufferLayouts::default();
