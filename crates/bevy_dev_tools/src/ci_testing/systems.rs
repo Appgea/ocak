@@ -4,7 +4,7 @@ use super::config::*;
 use bevy_app::AppExit;
 use bevy_camera::Camera;
 use bevy_ecs::prelude::*;
-use bevy_render::view::screenshot::{save_to_disk, Screenshot};
+use bevy_render::view::screenshot::{save_to_disk, Screenshot, ScreenshotFailed};
 use tracing::{debug, info};
 
 pub(crate) fn send_events(world: &mut World, mut current_frame: Local<u32>) {
@@ -26,15 +26,22 @@ pub(crate) fn send_events(world: &mut World, mut current_frame: Local<u32>) {
             }
             CiTestingEvent::ScreenshotAndExit => {
                 let this_frame = *current_frame;
-                world.spawn(Screenshot::primary_window()).observe(
-                    move |captured: On<bevy_render::view::screenshot::ScreenshotCaptured>,
-                          mut app_exit_writer: MessageWriter<AppExit>| {
-                        let path = format!("./screenshot-{this_frame}.png");
-                        save_to_disk(path)(captured);
-                        info!("Exiting. Test successful!");
-                        app_exit_writer.write(AppExit::Success);
-                    },
-                );
+                world
+                    .spawn(Screenshot::primary_window())
+                    .observe(
+                        move |captured: On<bevy_render::view::screenshot::ScreenshotCaptured>,
+                              mut app_exit_writer: MessageWriter<AppExit>| {
+                            let path = format!("./screenshot-{this_frame}.png");
+                            save_to_disk(path)(captured);
+                            info!("Exiting. Test successful!");
+                            app_exit_writer.write(AppExit::Success);
+                        },
+                    )
+                    .observe(
+                        |_: On<ScreenshotFailed>, mut exit: MessageWriter<AppExit>| {
+                            exit.write(AppExit::error());
+                        },
+                    );
                 info!("Took a screenshot at frame {}.", *current_frame);
             }
             CiTestingEvent::Screenshot => {
@@ -84,4 +91,26 @@ pub(crate) fn send_events(world: &mut World, mut current_frame: Local<u32>) {
     }
 
     *current_frame += 1;
+}
+
+#[test]
+fn failed_screenshot_and_exit_stops_ci() {
+    use bevy_ecs::system::RunSystemOnce;
+
+    let mut app = bevy_app::App::new();
+    app.insert_resource(CiTestingConfig {
+        events: vec![CiTestingEventOnFrame(0, CiTestingEvent::ScreenshotAndExit)],
+        ..Default::default()
+    });
+    let world = app.world_mut();
+    world.run_system_once(send_events).unwrap();
+    let entity = world
+        .query_filtered::<Entity, With<Screenshot>>()
+        .single(world)
+        .unwrap();
+    world.trigger(ScreenshotFailed {
+        entity,
+        reason: "mapping failed".into(),
+    });
+    assert!(matches!(app.should_exit(), Some(AppExit::Error(_))));
 }

@@ -22,7 +22,7 @@ use crate::{
     },
     render::{
         diagnostic::RenderDiagnosticsPlugin,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
+        view::screenshot::{Screenshot, ScreenshotCaptured, ScreenshotFailed},
     },
     time::TimeSystems,
 };
@@ -553,6 +553,17 @@ fn request_capture(world: &mut World, target: RenderTarget, ticket: u64) -> Enti
     world
         .spawn(Screenshot(target))
         .observe(
+            move |event: On<ScreenshotFailed>, mut capture: ResMut<Capture>| {
+                if capture.ticket == ticket
+                    && let Some(job) = capture.pending.as_mut()
+                    && job.submitted == Some(event.entity)
+                {
+                    job.submitted = None;
+                    capture.result = Some(Err(event.reason.clone()));
+                }
+            },
+        )
+        .observe(
             move |event: On<ScreenshotCaptured>,
                   mut capture: ResMut<Capture>,
                   stats: Res<FrameStats>| {
@@ -598,6 +609,34 @@ mod tests {
         world.init_resource::<FrameStats>();
         world.init_resource::<Assets<Image>>();
         world
+    }
+
+    #[test]
+    fn failed_readback_returns_an_error_and_restores_the_window() {
+        let mut world = capture_world();
+        let id = world.spawn(Camera::default()).id();
+        let reply = screenshot(In(Some(json!({"offscreen":true}))), &mut world).unwrap();
+        for _ in 0..3 {
+            advance_capture(&mut world);
+        }
+        let entity = world
+            .resource::<Capture>()
+            .pending
+            .as_ref()
+            .unwrap()
+            .submitted
+            .unwrap();
+        world.trigger(ScreenshotFailed {
+            entity,
+            reason: "mapping failed".into(),
+        });
+        advance_capture(&mut world);
+        assert!(screenshot(In(Some(reply)), &mut world).is_err());
+        assert!(world.resource::<Capture>().pending.is_none());
+        assert!(matches!(
+            world.get::<RenderTarget>(id),
+            Some(RenderTarget::Window(_))
+        ));
     }
 
     #[test]

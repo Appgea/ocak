@@ -56,6 +56,14 @@ pub struct ScreenshotCaptured {
     pub image: Image,
 }
 
+/// Sent to the requesting entity if GPU readback fails. The entity is then despawned.
+#[derive(EntityEvent, Reflect, Debug)]
+#[reflect(Debug, Event)]
+pub struct ScreenshotFailed {
+    pub entity: Entity,
+    pub reason: String,
+}
+
 /// A component that signals to the renderer to capture a screenshot this frame.
 ///
 /// This component should be spawned on a new entity with an observer that will trigger
@@ -63,7 +71,7 @@ pub struct ScreenshotCaptured {
 ///
 /// Screenshots are captured asynchronously and may not be available immediately after the frame
 /// that the component is spawned on. The observer should be used to handle the screenshot when it
-/// is ready.
+/// is ready. Observe [`ScreenshotFailed`] to handle a failed readback.
 ///
 /// Note that the screenshot entity will be despawned after the screenshot is captured and the
 /// observer is triggered.
@@ -151,8 +159,26 @@ impl ImageTransfers {
     }
 }
 
-#[derive(Resource, Deref, DerefMut)]
-struct RenderScreenshotsSender(Sender<(Entity, Image)>);
+#[derive(Resource, Clone)]
+struct RenderScreenshotsSender {
+    ready: Sender<(Entity, Image)>,
+    failed: async_channel::Sender<ScreenshotFailed>,
+}
+
+#[derive(Resource)]
+struct FailedScreenshots(async_channel::Receiver<ScreenshotFailed>);
+
+fn trigger_failures(mut commands: Commands, failures: Res<FailedScreenshots>) {
+    while let Ok(failure) = failures.0.try_recv() {
+        commands
+            .entity(failure.entity)
+            .queue_silenced(move |mut target: EntityWorldMut| {
+                error!("Screenshot failed: {}", failure.reason);
+                target.trigger(|_| failure);
+            })
+            .try_despawn();
+    }
+}
 
 /// Saves the captured screenshot to disk at the provided path.
 ///
@@ -520,7 +546,10 @@ impl Plugin for ScreenshotPlugin {
         embedded_asset!(app, "screenshot.wesl");
 
         let (tx, rx) = std::sync::mpsc::channel();
+        let (failed, failures) = async_channel::unbounded();
         app.register_type::<Screenshot>()
+            .register_type::<ScreenshotFailed>()
+            .insert_resource(FailedScreenshots(failures))
             .register_type::<ScreenshotCaptured>()
             .insert_resource(CapturedScreenshots(Arc::new(Mutex::new(rx))))
             .add_systems(
@@ -529,14 +558,14 @@ impl Plugin for ScreenshotPlugin {
                     .after(message_update_system)
                     .before(ApplyDeferred),
             )
-            .add_systems(Update, trigger_screenshots);
+            .add_systems(Update, (trigger_screenshots, trigger_failures));
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
 
         render_app
-            .insert_resource(RenderScreenshotsSender(tx))
+            .insert_resource(RenderScreenshotsSender { ready: tx, failed })
             .init_resource::<RenderScreenshotTargets>()
             .init_resource::<RenderScreenshotsPrepared>()
             .init_gpu_resource::<ImageTransfers>()
@@ -756,7 +785,7 @@ pub(crate) fn collect_screenshots(world: &mut World) {
     #[cfg(feature = "trace")]
     let _span = bevy_log::info_span!("collect_screenshots").entered();
 
-    let sender = world.resource::<RenderScreenshotsSender>().deref().clone();
+    let sender = world.resource::<RenderScreenshotsSender>();
     let prepared = world.resource::<RenderScreenshotsPrepared>();
 
     for (entity, prepared) in prepared.iter() {
@@ -766,6 +795,10 @@ pub(crate) fn collect_screenshots(world: &mut World) {
         let height = prepared.size.height;
         let texture_format = prepared.texture.format();
         let Ok(pixel_size) = texture_format.pixel_size() else {
+            let _ = sender.failed.try_send(ScreenshotFailed {
+                entity,
+                reason: format!("Unsupported screenshot format {texture_format:?}"),
+            });
             continue;
         };
         let buffer = prepared.buffer.clone();
@@ -773,16 +806,26 @@ pub(crate) fn collect_screenshots(world: &mut World) {
 
         let mapped = map_screenshot(&buffer);
         let finish = async move {
-            mapped.recv().await.unwrap();
-            let data = buffer.slice(..).get_mapped_range().unwrap();
-            let result = pack_screenshot_rows(&data, width as usize * pixel_size, height as usize);
-            drop(data);
+            let result = match read_screenshot(
+                &buffer,
+                mapped,
+                width as usize * pixel_size,
+                height as usize,
+            )
+            .await
+            {
+                Ok(pixels) => pixels,
+                Err(reason) => {
+                    let _ = sender.failed.try_send(ScreenshotFailed { entity, reason });
+                    return;
+                }
+            };
             if let Some(sender) = recycle {
                 buffer.unmap();
                 let _ = sender.try_send(buffer);
             }
 
-            if let Err(e) = sender.send((
+            if let Err(e) = sender.ready.send((
                 entity,
                 Image::new(
                     Extent3d {
@@ -804,15 +847,61 @@ pub(crate) fn collect_screenshots(world: &mut World) {
     }
 }
 
-fn map_screenshot(buffer: &Buffer) -> async_channel::Receiver<()> {
+fn map_screenshot(buffer: &Buffer) -> async_channel::Receiver<Result<(), wgpu::BufferAsyncError>> {
     let (tx, rx) = async_channel::bounded(1);
     buffer
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            result.expect("Failed to map screenshot buffer");
-            let _ = tx.try_send(());
+            let _ = tx.try_send(result);
         });
     rx
+}
+
+async fn read_screenshot(
+    buffer: &Buffer,
+    mapped: async_channel::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    row_bytes: usize,
+    height: usize,
+) -> Result<Vec<u8>, String> {
+    mapped
+        .recv()
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let data = buffer
+        .slice(..)
+        .get_mapped_range()
+        .map_err(|e| e.to_string())?;
+    Ok(pack_screenshot_rows(&data, row_bytes, height))
+}
+
+#[test]
+fn failed_readbacks_notify_only_live_requests_and_despawn_them() {
+    use bevy_ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    let (tx, rx) = async_channel::unbounded();
+    world.insert_resource(FailedScreenshots(rx));
+    let cancelled = world.spawn(Capturing).id();
+    world.despawn(cancelled);
+    let request = world.spawn(Capturing).id();
+    let other = world.spawn(Capturing).id();
+    let (seen, delivered) = std::sync::mpsc::channel();
+    world.add_observer(move |failure: On<ScreenshotFailed>| {
+        seen.send((failure.entity, failure.reason.clone())).unwrap();
+    });
+    for entity in [cancelled, request] {
+        tx.try_send(ScreenshotFailed {
+            entity,
+            reason: "cancelled".into(),
+        })
+        .unwrap();
+    }
+    world.run_system_once(trigger_failures).unwrap();
+    assert_eq!(delivered.try_recv().unwrap(), (request, "cancelled".into()));
+    assert!(delivered.try_recv().is_err());
+    assert!(world.get_entity(request).is_err());
+    assert!(world.get::<Capturing>(other).is_some());
 }
 
 #[test]
@@ -850,7 +939,7 @@ fn screenshot_can_finish_after_one_poll_even_if_the_worker_starts_late() {
     queue.submit([]);
     let mapped = map_screenshot(&buffer);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    mapped.try_recv().unwrap();
+    mapped.try_recv().unwrap().unwrap();
     assert_eq!(
         &*buffer.slice(..).get_mapped_range().unwrap(),
         &[1, 2, 3, 4]
@@ -884,4 +973,24 @@ fn screenshot_discards_padding_and_preserves_row_order() {
             assert!(row.iter().all(|&byte| byte == index as u8));
         }
     }
+}
+
+#[test]
+fn failed_or_abandoned_map_cannot_deliver_pixels() {
+    use bevy_platform::future::block_on;
+
+    let (device, _) = crate::test_utils::create_dummy_device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let (tx, rx) = async_channel::bounded(1);
+    tx.try_send(Err(wgpu::BufferAsyncError)).unwrap();
+    assert!(block_on(read_screenshot(&buffer, rx, 4, 1)).is_err());
+
+    let (tx, rx) = async_channel::bounded(1);
+    drop(tx);
+    assert!(block_on(read_screenshot(&buffer, rx, 4, 1)).is_err());
 }
